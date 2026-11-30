@@ -1976,10 +1976,14 @@ int main(int argc, char** argv) {
     bool hasNew = false;
     std::mutex frameMutex;
 
-    std::condition_variable cvUiSlotFree;
+    // Never block the capture thread. The old version waited up to 150 ms for the
+    // UI to free the slot, which stalled the camera's read loop and backed frames
+    // up inside the driver - both the preview and the virtual camera then
+    // stuttered in lockstep, with no single stage looking slow in the logs.
+    // Newest-wins is enough here: the UI consumes at 30 fps and the camera
+    // delivers at 30 fps, so the slot is only ever overwritten now and then.
     auto frameCallback = [&](Frame& f) {
-        std::unique_lock<std::mutex> lock(frameMutex);
-        cvUiSlotFree.wait_for(lock, std::chrono::milliseconds(150), [&] { return !hasNew; });
+        std::lock_guard<std::mutex> lock(frameMutex);
         latest = std::move(f);
         hasNew = true;
     };
@@ -2175,7 +2179,6 @@ int main(int argc, char** argv) {
                     gotFrame = true;
                 }
             }
-            if (gotFrame) cvUiSlotFree.notify_one();
             nextPresentMs += 1000.0 / (double)EffectiveFps(capture, cfg.fps);
             if (nextPresentMs < NowMs()) nextPresentMs = NowMs();
         }
