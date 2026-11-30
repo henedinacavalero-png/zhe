@@ -40,7 +40,8 @@ struct UiState {
     int outW = 0;            // engine output size, shown in the status pill
     int outH = 0;
     float fps = 0.0f;
-    bool aspect43 = false;   // 4:3 960x720 capture request
+    int capW = 1920;         // requested capture size (1080p default)
+    int capH = 1080;
     bool restartNeeded = false;  // capture setting changed; needs a restart
 };
 

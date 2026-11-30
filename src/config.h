@@ -2,7 +2,7 @@
 // config.h - config.json next to the executable
 //
 // Flat schema on purpose (no third-party JSON dependency):
-//   { "device": "...", "width": 960, "height": 720, "fps": 30,
+//   { "device": "...", "width": 1920, "height": 1080, "fps": 30,
 //     "smooth": 4, "white": 3, "brightness": 0, "sharpen": 2,
 //     "mirror": false, "preset": "natural",
 //     "push": true, "minimized": false,
@@ -49,8 +49,8 @@ Preset MatchPreset(const BeautyParams& params);
 
 struct AppConfig {
     std::string deviceName;      // empty = use the first camera
-    int width = 960;
-    int height = 720;
+    int width = 1920;   // 1080p by default: this HP UVC exposes 720p and 1080p
+    int height = 1080;  // only, and 1080p still runs at 30 fps here.
     int fps = 30;
     BeautyParams beauty;
     std::string preset = "natural";  // informational; explicit sliders win

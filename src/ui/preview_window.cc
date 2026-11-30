@@ -766,27 +766,41 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             dl->AddText(fontSmall_, 11.0f * S, ImVec2(dx, dy), colInkDim, "这里不放空壳滑块。");
         } else if (ui.drawer == 3) {
             char res[96];
-            std::snprintf(res, sizeof(res), "采集 %dx%d · %d fps", imgWidth, imgHeight,
+            std::snprintf(res, sizeof(res), "当前采集 %dx%d · %d fps", imgWidth, imgHeight,
                           (int)(ui.fps + 0.5f));
-            dl->AddText(fontBody_, 13.0f * S, ImVec2(dx, dy), colInk, res);
-            dy += 28.0f * S;
-            const ImVec2 bMin(dx, dy);
-            const ImVec2 bMax(dx + dw, dy + 36.0f * S);
-            auto hit = probe("##aspect43", bMin, bMax);
-            if (ui.aspect43) {
-                dl->AddRectFilled(bMin, bMax, colSelBg, 8.0f * S);
-                dl->AddRect(bMin, bMax, colSelBorder, 8.0f * S, 0, 1.5f);
-            } else {
-                dl->AddRectFilled(bMin, bMax, colWhite, 8.0f * S);
-                dl->AddRect(bMin, bMax, hit.first ? colInkDim : colLine, 8.0f * S, 0, 1.0f);
+            dl->AddText(fontSmall_, 12.0f * S, ImVec2(dx, dy), colInkDim, res);
+            dy += 26.0f * S;
+
+            // The camera only exposes 720p and 1080p (a 4:3 request silently
+            // comes back as 1080p 16:9), so the drawer offers exactly those two.
+            struct ResOpt {
+                const char* label;
+                int w, h;
+            };
+            const ResOpt opts[2] = {{"1080p  1920x1080", 1920, 1080}, {"720p  1280x720", 1280, 720}};
+            for (int i = 0; i < 2; ++i) {
+                const ImVec2 bMin(dx, dy);
+                const ImVec2 bMax(dx + dw, dy + 34.0f * S);
+                char id[32];
+                std::snprintf(id, sizeof(id), "##res%d", i);
+                auto hit = probe(id, bMin, bMax);
+                const bool sel = (ui.capW == opts[i].w && ui.capH == opts[i].h);
+                if (sel) {
+                    dl->AddRectFilled(bMin, bMax, colSelBg, 8.0f * S);
+                    dl->AddRect(bMin, bMax, colSelBorder, 8.0f * S, 0, 1.5f);
+                } else {
+                    dl->AddRectFilled(bMin, bMax, colWhite, 8.0f * S);
+                    dl->AddRect(bMin, bMax, hit.first ? colInkDim : colLine, 8.0f * S, 0, 1.0f);
+                }
+                dl->AddText(fontBody_, 13.0f * S, ImVec2(bMin.x + 12.0f * S, bMin.y + 8.0f * S),
+                            colInk, opts[i].label);
+                if (hit.second && !sel) {
+                    ui.capW = opts[i].w;
+                    ui.capH = opts[i].h;
+                    ui.restartNeeded = true;
+                }
+                dy += 40.0f * S;
             }
-            dl->AddText(fontBody_, 13.0f * S, ImVec2(bMin.x + 12.0f * S, bMin.y + 9.0f * S),
-                        colInk, "4:3 高清 (960x720)");
-            if (hit.second) {
-                ui.aspect43 = !ui.aspect43;
-                ui.restartNeeded = true;
-            }
-            dy += 50.0f * S;
             if (ui.restartNeeded) {
                 dl->AddText(fontSmall_, 11.0f * S, ImVec2(dx, dy), JellyU32(theme_.amber),
                             "采集参数已改，同一进程无法重开摄像头。");
@@ -806,12 +820,14 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         const float bh = botH;
         struct BotBtn {
             const char* label;
-            int kind;  // 0 mirror, 1 aspect, 2 hold, 3 props
+            int kind;  // 0 mirror, 1 hold
         };
-        const BotBtn btns[4] = {{"水平镜像", 0}, {"4:3 高清", 1}, {"按住对比原画", 2},
-                                {"硬件属性", 3}};
+        // 4:3 was dropped: this UVC has no 4:3 mode (a 1440x1080 request comes
+        // back as 1080p). "硬件属性" was dropped too - the rail's 硬件 does the
+        // same thing.
+        const BotBtn btns[2] = {{"水平镜像", 0}, {"按住对比原画", 1}};
         float bx = 16.0f * S;
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 2; ++i) {
             const float w2 = textW(btns[i].label) + 24.0f * S;
             const ImVec2 mn(bx, by + 11.0f * S);
             const ImVec2 mx(bx + w2, by + bh - 11.0f * S);
@@ -820,20 +836,14 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             auto hit = probe(id, mn, mx);
             bool active = false;
             if (btns[i].kind == 0) active = ui.params.mirror;
-            if (btns[i].kind == 1) active = ui.aspect43;
-            if (btns[i].kind == 2) active = ui.params.bypass;
+            if (btns[i].kind == 1) active = ui.params.bypass;
             if (active) dl->AddRectFilled(mn, mx, colSelBg, 8.0f * S);
             else if (hit.first) dl->AddRectFilled(mn, mx, JellyU32(theme_.pillBg), 8.0f * S);
             dl->AddRect(mn, mx, active ? colSelBorder : colLine, 8.0f * S, 0, 1.0f);
             dl->AddText(fontBody_, 13.0f * S, ImVec2(mn.x + 12.0f * S, mn.y + 7.0f * S),
                         active ? colInk : colInkDim, btns[i].label);
             if (btns[i].kind == 0 && hit.second) ui.params.mirror = !ui.params.mirror;
-            if (btns[i].kind == 1 && hit.second) {
-                ui.aspect43 = !ui.aspect43;
-                ui.restartNeeded = true;
-            }
-            if (btns[i].kind == 2) ui.params.bypass = ImGui::IsItemActive();
-            if (btns[i].kind == 3 && hit.second) ui.nativePropsRequested = true;
+            if (btns[i].kind == 1) ui.params.bypass = ImGui::IsItemActive();
             bx += w2 + 10.0f * S;
         }
 

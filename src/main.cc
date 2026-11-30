@@ -2095,8 +2095,10 @@ int main(int argc, char** argv) {
             out.deviceName = devices.empty() ? "" : devices[ui.deviceIndex];
             // 4:3 高清 persists the *requested* capture size; the running session
             // keeps its current mode, hence the "保存并重启生效" hint in the UI.
-            out.width = ui.aspect43 ? 960 : (capture.Width() > 0 ? capture.Width() : cfg.width);
-            out.height = ui.aspect43 ? 720 : (capture.Height() > 0 ? capture.Height() : cfg.height);
+            // The drawer's 1080p/720p choice is what gets written; the running
+            // session keeps its current mode, hence the "重启生效" hint.
+            out.width = ui.capW > 0 ? ui.capW : (capture.Width() > 0 ? capture.Width() : cfg.width);
+            out.height = ui.capH > 0 ? ui.capH : (capture.Height() > 0 ? capture.Height() : cfg.height);
             out.fps = cfg.fps;
             out.beauty = ui.params;
             out.beauty.bypass = false;  // the button state is never persisted
@@ -2228,7 +2230,8 @@ int main(int argc, char** argv) {
         ui.fps = (float)fps;
 ui.pushEnabled = pushEnabled;
     ui.props = capture.Props();
-    ui.aspect43 = (cfg.width > 0 && cfg.height > 0 && cfg.width * 3 == cfg.height * 4);
+    ui.capW = cfg.width > 0 ? cfg.width : 1920;
+    ui.capH = cfg.height > 0 ? cfg.height : 1080;
         ui.pushConnected = pushEnabled && sink.IsConnected();
         ui.sentFrames = sink.Stats().sent;
 
