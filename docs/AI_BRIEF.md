@@ -46,13 +46,17 @@ OpenGL（GPUPixel 内核，跑在自己的隐藏上下文）/ DirectX11 + ImGui�
 
 ```
 SourceImage(输入 RGBA)
-  → FaceReshapeFilter   (瘦脸 / 大眼，原生曲线变形)
-  → BeautyFaceFilter    (磨皮 / 美白 / 锐化)
-  → LipstickFilter      (口红，原生贴图 + 三角网格)
-  → BlusherFilter       (腮红，同上)
+  → BeautyFaceFilter    (磨皮 / 美白 / 锐化)      ← 默认链只有这三段
   → BrightnessFilter
   → SinkRawData         (回读 RGBA)
 ```
+
+`FaceReshapeFilter` / `LipstickFilter` / `BlusherFilter` 代码保留但**默认不创建、不接入链路**：
+reshape 的外轮廓映射还没做对（见 §5），lipstick/blusher 在没有静默版本之前也不参与。
+设环境变量 `BEAUTY_FACE_FILTERS=1` 才会挂上旧链
+（`reshape → beauty → lipstick → blusher → brightness`），仅用于实验。
+
+**这一版的实际保证：整条链里没有任何能改变人脸几何的算子，所以点任何预设都不会让脸变形。**
 
 硬约束（踩过坑，别改）：
 
@@ -85,7 +89,7 @@ MediaPipe FaceMesh 给 468 点，GPUPixel 的滤镜要的是 **111 点**的美�
 
 ---
 
-## 5. FaceReshapeFilter 的 17 个点（刚标定完，重点看）
+## 5. FaceReshapeFilter 的 17 个点（已标定，但当前默认关闭）
 
 它的 shader 只读 17 个槽位（见 `third_party/gpupixel/src/filter/face_reshape_filter.cc`）：
 
@@ -167,14 +171,38 @@ beauty_vcam.exe --dump-cam-props           :: 18 项硬件属性当前值
 
 ## 9. 已知问题 / 下一步
 
-1. **推理 34–42 ms**，目标是 ≤10 ms（可换 DirectML / 降频推理）。
-2. **遮挡跳变未处理**：手挡脸时关键点会飞，口红/腮红会画到背景上。需要做跳变拒绝
-   （比对上一帧关键点位移，超阈值就沿用上一帧或淡出）。
-3. 消费端兼容性（钉钉 / 微信 / 腾讯会议）**没有实测**。
-4. 长跑稳定性（>1 小时）没测过，只有内存稳态检查。
-5. `third_party\softcam` 是个有本地改动的子模块，提交时注意别把它带进去。
+1. **脸部几何效果全部关闭**：瘦脸 / 大眼 / 下巴 / 瘦鼻 需要先把 reshape 的外轮廓 9 个点
+   （3,7,10,14,16,18,22,25,29）从「额头」改到真正的「左耳 → 下巴 → 右耳」下颌线，
+   才允许重新打开（见 §5）。口红 / 腮红同理，需要遮挡时不画到背景的跳变拒绝。
+2. **采集帧率略低于相机**：相机给 31 fps，主循环按 30 fps 取帧，`STAT` 显示 25–27 fps。
+   观感流畅，但如果要补回来，把 `nextPresentMs` 的间隔改成实测帧率即可。
+3. 推理 34–42 ms（已降到 4 线程 + 关闭自旋，仍远高于 10 ms 目标）。
+4. 消费端（钉钉 / 微信 / 腾讯会议）只验证过「能打开、能出画面」，没有长时间实测。
+5. 软摄像头只有一种尺寸（当前 1920×1080），强行要 640×480 的软件会打不开。
+6. `third_party\softcam` 是有本地改动的子模块，提交时注意别带进去。
 
----
+## 9b. 性能：三个已经踩过并修掉的坑
+
+这三个问题都会表现成「预览和推流一起卡」，排查时先看这里，别再从渲染链找：
+
+1. **采集回调阻塞采集线程**（最狠的一个）
+   `frameCallback` 里曾 `cvUiSlotFree.wait_for(150ms)` 等 UI 取走上一帧。
+   采集线程一堵，摄像头读循环停住 → 驱动里堆帧 → 预览和推流**同步**卡，端到端延迟 90 ms。
+   现在回调只做 `latest = std::move(f)`，最新帧覆盖旧的，永不等待。延迟降到 36 ms。
+
+2. **Windows 定时器量化**
+   `Sleep(8)` 实际睡 15.6 ms，`sleep_until(33ms)` 会变 46 ms —— UI 只有 39 fps，
+   推送间隔抖动到 46 ms，消费端看来就是掉帧。用 `src/precise_sleep.h`
+   （`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`）替代所有 Sleep。
+
+3. **ONNX 自旋线程抢 CPU**
+   `SetIntraOpNumThreads(8)` + 默认自旋，开美颜后 `BeautyEngine::Process` 从 7 ms 涨到 25 ms。
+   改成 4 线程并 `session.intra_op.allow_spinning=0`，同时把提交给跟踪器的帧
+   **先降到 640 宽再拷贝**（原来每 2 帧 memcpy 8 MB 全尺寸图）。
+
+另外：预览纹理改成**只在有新帧时上传**（UI 60 Hz × 8 MB 的重复上传是纯浪费）。
+
+诊断开关：`LOOP_TRACE=1` 打印每阶段耗时、`SOFTCAM_TRACE=1` 打印推送节奏与 repeats。
 
 ## 10. 别做的事
 
