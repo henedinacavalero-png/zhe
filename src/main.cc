@@ -2267,6 +2267,7 @@ int main(int argc, char** argv) {
         ui.outW = engine.OutputWidth();
         ui.outH = engine.OutputHeight();
         ui.fps = (float)fps;
+        ui.frameStamp = processedFrames;
 ui.pushEnabled = pushEnabled;
     ui.props = capture.Props();
     ui.capW = cfg.width > 0 ? cfg.width : 1920;

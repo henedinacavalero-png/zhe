@@ -43,6 +43,7 @@ struct UiState {
     int capW = 1920;         // requested capture size (1080p default)
     int capH = 1080;
     bool restartNeeded = false;  // capture setting changed; needs a restart
+    uint64_t frameStamp = 0;     // bumped by the app once per processed frame
 };
 
 class PreviewWindow {
@@ -89,6 +90,7 @@ private:
     ID3D11RenderTargetView*     renderTarget_ = nullptr;
     ID3D11Texture2D*            frameTexture_ = nullptr;
     ID3D11ShaderResourceView*   frameSrv_ = nullptr;
+    uint64_t                    lastFrameStamp_ = 0;
     int                         texWidth_ = 0;
     int                         texHeight_ = 0;
     int                         clientWidth_ = 0;

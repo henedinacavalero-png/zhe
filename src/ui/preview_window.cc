@@ -406,7 +406,14 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         HandleResize();
     }
 
-    if (rgba && imgWidth > 0) UpdateTexture(rgba, imgWidth, imgHeight);
+    // Upload only when a new video frame actually arrived. The UI runs at up to
+    // 60 Hz while the camera delivers 30 fps, and every redundant upload copies
+    // 8 MB into a dynamic D3D11 texture - bandwidth that showed up as dropped
+    // frames and freezes once a consumer app also competed for the GPU.
+    if (rgba && imgWidth > 0 && ui.frameStamp != lastFrameStamp_) {
+        UpdateTexture(rgba, imgWidth, imgHeight);
+        lastFrameStamp_ = ui.frameStamp;
+    }
 
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();

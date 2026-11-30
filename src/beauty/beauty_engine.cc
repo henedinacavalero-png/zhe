@@ -99,11 +99,19 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
         return false;
     }
 
-    // GPUPixel's own reshape / lipstick / blusher filters. They take nothing
-    // but a landmark array, so we feed our 468 points through kGpu111To468.
-    reshape_ = gpupixel::FaceReshapeFilter::Create();
-    lipstick_ = gpupixel::LipstickFilter::Create();
-    blusher_ = gpupixel::BlusherFilter::Create();
+    // Face-shape / makeup filters are BUILT but kept OFF the default chain.
+    // Reason: FaceReshapeFilter's outer contour (3,7,10,...,29) still maps to
+    // the hairline instead of the left ear -> chin -> right ear jaw line, so any
+    // non-zero slim/eye warps the whole picture. Until that mapping is rewritten
+    // the shipped chain stays Source -> BeautyFace -> Brightness -> Sink, which
+    // cannot distort anything. Re-enable for experiments with
+    // BEAUTY_FACE_FILTERS=1 (chain: reshape -> beauty -> lipstick -> blusher).
+    const bool faceFiltersOn = std::getenv("BEAUTY_FACE_FILTERS") != nullptr;
+    if (faceFiltersOn) {
+        reshape_ = gpupixel::FaceReshapeFilter::Create();
+        lipstick_ = gpupixel::LipstickFilter::Create();
+        blusher_ = gpupixel::BlusherFilter::Create();
+    }
     if (reshape_ && lipstick_ && blusher_) {
         reshape_->AddSink(beauty_);
         beauty_->AddSink(lipstick_);
@@ -114,7 +122,6 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
         lipstick_.reset();
         blusher_.reset();
         beauty_->AddSink(brightness_);
-        lastError_ = "gpupixel face filters unavailable, classic chain in use";
     }
     // The sink must always be terminated by the last filter, otherwise
     // SinkRawData::RenderToOutput activates a null framebuffer and faults.

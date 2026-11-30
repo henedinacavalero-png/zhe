@@ -171,18 +171,23 @@ Preset PresetFromKey(const std::string& key) {
 void ApplyPreset(Preset p, BeautyParams& params) {
     switch (p) {
         case Preset::Natural:
+            // Presets only touch the stable skin pipeline (smooth/white/sharpen/
+            // ruddy/brightness). Face-shape and makeup stay at 0 until the
+            // reshape outer contour is mapped correctly - clicking a preset must
+            // never distort the picture.
             params.smooth = 4.0f;
             params.white = 3.0f;
             params.brightness = 0.00f;
             params.sharpen = 2.0f;
             params.ruddy = 0.5f;
-            params.slimFace = 1.5f;
-            params.bigEye = 0.8f;
-            params.noseSlim = 0.5f;
-            params.lipstick = 0.6f;
+            params.slimFace = 0.0f;
+            params.bigEye = 0.0f;
+            params.chin = 0.0f;
+            params.noseSlim = 0.0f;
+            params.lipstick = 0.0f;
             params.lipstickColor = 0;
-            params.blusher = 0.3f;
-            params.brightEye = 0.4f;
+            params.blusher = 0.0f;
+            params.brightEye = 0.0f;
             break;
         case Preset::Fresh:
             params.smooth = 4.5f;
@@ -190,13 +195,14 @@ void ApplyPreset(Preset p, BeautyParams& params) {
             params.brightness = 0.05f;
             params.sharpen = 2.5f;
             params.ruddy = 2.0f;
-            params.slimFace = 2.0f;
-            params.bigEye = 1.2f;
-            params.noseSlim = 0.8f;
-            params.lipstick = 2.5f;
+            params.slimFace = 0.0f;
+            params.bigEye = 0.0f;
+            params.chin = 0.0f;
+            params.noseSlim = 0.0f;
+            params.lipstick = 0.0f;
             params.lipstickColor = 0;
-            params.blusher = 1.5f;
-            params.brightEye = 0.8f;
+            params.blusher = 0.0f;
+            params.brightEye = 0.0f;
             break;
         case Preset::Backlight:
             params.smooth = 3.5f;
@@ -206,6 +212,7 @@ void ApplyPreset(Preset p, BeautyParams& params) {
             params.ruddy = 0.8f;
             params.slimFace = 0.0f;
             params.bigEye = 0.0f;
+            params.chin = 0.0f;
             params.noseSlim = 0.0f;
             params.lipstick = 0.0f;
             params.blusher = 0.0f;
