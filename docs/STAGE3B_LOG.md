@@ -317,3 +317,26 @@ exception 0xC0000005 at gpupixel.dll+0x151c6
 1. 性能：34 ms → 10 ms（抽帧 1/3 或 DirectML）
 2. 打包：`make_dist.bat` / `verify_dist.ps1` 加 `onnxruntime.dll` 与 `models\`
 3. 人工验收：瘦脸/大眼/口红/腮红的实际观感
+
+### Reshape calibration (native FaceReshapeFilter enabled)
+
+FaceReshapeFilter reads only 17 slots of the landmark array:
+thinFace (3,44) (29,44) (7,45) (25,45) (10,46) (22,46) (14,49) (18,49) (16,49)
+bigEye (74,72) (77,75) with radius = |corner - centre| * 5.
+
+Feeding it kGpu111To468 melted the face because that table was derived for the
+makeup mesh: 44..49 resolve to nose points and 46/49 even collided on the same
+468 vertex, so curveWarp() divided by a zero radius; 74/77 resolved to the
+temples, so the eye discs covered the whole mid-face.
+
+src/beauty/reshape_points.h now owns a *separate* mapping (lipstick/blusher keep
+kGpu111To468 untouched):
+  44 = 168 nose root, 45 = 4 nose tip, 46 = 0 philtrum, 49 = 175 chin centre
+  74 / 77 = geometric centre of each eye ring (mean of 4 ring vertices)
+  72 / 75 = synthesised: centre + 0.45 * (inner corner - centre)
+            -> ~45 px radius; a real corner gave 95 px (bulge), a lid point 20 px
+            (no visible effect).
+
+Levels: thin 0..0.15 (shader's documented range), eye 0..0.18 (kEyeZoomScale).
+Verified with --face-probe --image=testdata\lena.bmp at slider 10: face diff
+14.2, worst corner 0.00, flip(mirror on) vs unmirrored 0.00.

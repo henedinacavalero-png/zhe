@@ -586,6 +586,10 @@ int RunFaceImageProbe(const std::string& root, const std::string& imagePath) {
         printf("[face] cannot read %s (24/32-bit BMP expected)\n", imagePath.c_str());
         return 2;
     }
+    // Pristine copy: the debug overlay below is drawn into `img`, and the
+    // effect renders must not carry red boxes / green dots or they cannot be
+    // judged by eye.
+    const std::vector<uint8_t> pristine = img;
     FaceTracker tracker;
     std::string err;
     if (!tracker.Init(root + "\\models", err)) {
@@ -609,6 +613,13 @@ int RunFaceImageProbe(const std::string& root, const std::string& imagePath) {
         printf("landmark 1 (nose tip): %.3f, %.3f\n", lm.pts[2], lm.pts[3]);
         printf("landmark 33 (left eye): %.3f, %.3f\n", lm.pts[66], lm.pts[67]);
         printf("landmark 61 (mouth L): %.3f, %.3f\n", lm.pts[122], lm.pts[123]);
+        {   // reshape calibration: eye ring points used by the big-eye pass
+            const int eyeIds[8] = {33, 133, 159, 145, 263, 362, 386, 374};
+            printf("eye points (x,y in 0..1):\n");
+            for (int e = 0; e < 8; ++e)
+                printf("  %3d  %.3f %.3f\n", eyeIds[e], lm.pts[eyeIds[e] * 2],
+                       lm.pts[eyeIds[e] * 2 + 1]);
+        }
     }
     // overlay: box + every 4th landmark, so the mapping can be eyeballed
     int bx0 = (int)(lm.boxX * w), by0 = (int)(lm.boxY * h);
@@ -678,14 +689,15 @@ int RunFaceImageProbe(const std::string& root, const std::string& imagePath) {
         if (engOk) {
             eng.SetLandmarks(lm);
             BeautyParams p;
-            p.slimFace = 8.0f; p.bigEye = 6.0f; p.chin = 5.0f; p.noseSlim = 6.0f;
+            // Slider 10 on purpose: the ticket was that max settings melted the face.
+            p.slimFace = 10.0f; p.bigEye = 10.0f; p.chin = 5.0f; p.noseSlim = 6.0f;
             p.lipstick = 7.0f; p.blusher = 5.0f; p.brightEye = 4.0f;
             const size_t n = (size_t)w * h * 4;
             std::vector<uint8_t> plain, mirrored, plainNoFx;
             auto run = [&](const BeautyParams& bp, std::vector<uint8_t>& out) {
                 Frame f;
                 f.Allocate(w, h, PixelFormat::BGRA);
-                std::memcpy(f.data.data(), img.data(), (size_t)stride * h);
+                std::memcpy(f.data.data(), pristine.data(), (size_t)stride * h);
                 if (!eng.Process(f, bp)) return false;
                 out.assign(eng.Output(), eng.Output() + n);
                 return true;
@@ -698,6 +710,20 @@ int RunFaceImageProbe(const std::string& root, const std::string& imagePath) {
             BeautyParams offMirror = off;
             offMirror.mirror = true;
             if (run(off, plainNoFx) && run(p, plain) && run(pMirror, mirrored)) {
+                // Visual records for the reshape calibration tickets: one run per
+                // effect family, written next to the overlay so they are easy to
+                // flip through.
+                BeautyParams slimOnly;
+                slimOnly.slimFace = p.slimFace;
+                BeautyParams eyeOnly;
+                eyeOnly.bigEye = p.bigEye;
+                std::vector<uint8_t> slimImg, eyeImg;
+                if (run(slimOnly, slimImg))
+                    SaveBmpBgra(root + "\\logs\\probe_slim.bmp", slimImg, w, h, w * 4);
+                if (run(eyeOnly, eyeImg))
+                    SaveBmpBgra(root + "\\logs\\probe_eye.bmp", eyeImg, w, h, w * 4);
+                SaveBmpBgra(root + "\\logs\\probe_all.bmp", plain, w, h, w * 4);
+                SaveBmpBgra(root + "\\logs\\probe_off.bmp", plainNoFx, w, h, w * 4);
                 auto diffAt = [&](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b,
                                   int x0, int y0, int x1, int y1) {
                     double s = 0; int cnt = 0;

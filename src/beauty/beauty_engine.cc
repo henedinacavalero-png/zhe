@@ -9,10 +9,12 @@
 #include <gpupixel/gpupixel.h>
 
 #include "beauty/gpu111_table.h"
+#include "beauty/reshape_points.h"
 
 #include "log.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -59,6 +61,11 @@ float BeautyEngine::MapRuddy(float sliderValue) {
     const float t = Clamp01(sliderValue / 10.0f);
     return std::pow(t, 0.75f);
 }
+
+// FaceReshapeFilter documents thinFace in [0, 0.15]; the eye term has the same
+// shape but is far weaker at that scale, so it gets its own gain (~3.5x) to be
+// clearly visible at slider 10 without a hard seam.
+static const float kEyeZoomScale = 0.18f;
 
 float BeautyEngine::MapFace(float sliderValue) {
     if (sliderValue <= 0.0f) return 0.0f;
@@ -227,18 +234,77 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
             lmGl[q] = lm111[q];
             lmGl[q + 1] = 1.0f - lm111[q + 1];
         }
-        reshape_->SetFaceLandmarks(lmGl);
+        // Reshape reads the same 0..1 space but through its own index table.
+        // Its shader declares facePoints[106*2], so hand it exactly that many
+        // floats (passing 222 made the uniform upload mismatch the array size).
+        static std::vector<float> lmReshape;
+        static int reshapeFlip = -1;
+        if (reshapeFlip < 0) {
+            const char* env = std::getenv("BW_RESHAPE_Y");
+            reshapeFlip = (env && std::strcmp(env, "raw") == 0) ? 0 : 1;
+        }
+        if (hasFace) {
+            lmReshape.assign(kReshapeSlots * 2, 0.0f);
+            // Eye zoom wants the *centre* of the eye ring, which MediaPipe does
+            // not provide as a single point (468 has no iris), so average the
+            // ring vertices instead of borrowing an eyelid point.
+            auto meanXY = [&](std::initializer_list<int> ids, float& x, float& y) {
+                x = 0.0f;
+                y = 0.0f;
+                for (int id : ids) {
+                    x += landmarks_.pts[id * 2 + 0];
+                    y += landmarks_.pts[id * 2 + 1];
+                }
+                const float n = (float)ids.size();
+                x /= n;
+                y /= n;
+            };
+            auto pull = [&](int idx, float& x, float& y) {
+                if (idx == 74) {  // right eye centre
+                    meanXY({33, 133, 159, 145}, x, y);
+                } else if (idx == 77) {  // left eye centre
+                    meanXY({362, 263, 386, 374}, x, y);
+                } else if (idx == 72 || idx == 75) {
+                    // enlargeEye() derives its radius from |radius point - centre|
+                    // times 5, so this point is synthesised: a real corner gives a
+                    // 95 px disc that bulges the whole mid-face, a real lid point a
+                    // 20 px disc that does nothing. 45% of the way to the inner
+                    // corner lands at ~45 px, one eye-and-a-bit wide.
+                    float cx = 0.0f, cy = 0.0f, kx = 0.0f, ky = 0.0f;
+                    if (idx == 72) {
+                        meanXY({33, 133, 159, 145}, cx, cy);
+                        kx = landmarks_.pts[133 * 2 + 0];
+                        ky = landmarks_.pts[133 * 2 + 1];
+                    } else {
+                        meanXY({362, 263, 386, 374}, cx, cy);
+                        kx = landmarks_.pts[362 * 2 + 0];
+                        ky = landmarks_.pts[362 * 2 + 1];
+                    }
+                    x = cx + (kx - cx) * 0.45f;
+                    y = cy + (ky - cy) * 0.45f;
+                } else {
+                    const int m = ReshapePoint468(idx);
+                    x = landmarks_.pts[m * 2 + 0];
+                    y = landmarks_.pts[m * 2 + 1];
+                }
+                if (params.mirror) x = 1.0f - x;
+            };
+            for (int i = 0; i < kReshapeSlots; ++i) {
+                float x = 0.0f, y = 0.0f;
+                pull(i, x, y);
+                lmReshape[i * 2 + 0] = x;
+                lmReshape[i * 2 + 1] = reshapeFlip ? 1.0f - y : y;
+            }
+        } else {
+            lmReshape.clear();
+        }
+        reshape_->SetFaceLandmarks(lmReshape);
         lipstick_->SetFaceLandmarks(lmGl);
         blusher_->SetFaceLandmarks(lmGl);
-        // Isolation test: the reshape filter melts the face with our landmark
-        // indices, so keep it neutral until its 17-point list is calibrated.
-        // FaceReshapeFilter uses GPUPixel's own 106-point indices; feeding it our
-        // table melts the face (verified), so it stays neutral until those 17
-        // points are calibrated. Lipstick/blusher are unaffected.
-        reshape_->SetFaceSlimLevel(0.0f);
-        reshape_->SetEyeZoomLevel(0.0f);
-        (void)slimFaceV;
-        (void)bigEyeV;
+        // FaceReshapeFilter has its own 17-point contract (see
+        // reshape_points.h); the makeup filters keep the validated table.
+        reshape_->SetFaceSlimLevel(MapFace(slimFaceV) * 0.15f * k);
+        reshape_->SetEyeZoomLevel(MapFace(bigEyeV) * kEyeZoomScale * k);
     }
 
     auto src =
