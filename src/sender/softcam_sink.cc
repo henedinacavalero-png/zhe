@@ -6,6 +6,7 @@
 #include <softcam/softcam.h>
 
 #include "log.h"
+#include "precise_sleep.h"
 
 #include <chrono>
 #include <cstdio>
@@ -140,7 +141,9 @@ void SoftcamSink::ThreadMain() {
     // buffer at a fixed cadence keeps the client smooth and keeps the freshest
     // content, at the cost of repeating a frame while the source is idle.
     auto next = std::chrono::steady_clock::now();
-    double convMs = 0.0, sendMs = 0.0;
+    double convMs = 0.0, sendMs = 0.0, maxGap = 0.0;
+    int repeatCount = 0;
+    auto lastSendAt = std::chrono::steady_clock::now();
     int traceFrames = 0;
     auto traceStart = std::chrono::steady_clock::now();
 
@@ -157,7 +160,10 @@ void SoftcamSink::ThreadMain() {
 
         const auto now = std::chrono::steady_clock::now();
         if (now < next) {
-            std::this_thread::sleep_until(next);
+            // std::this_thread::sleep_until rounds up to the system tick, which
+            // spaced frames up to 46 ms apart; the consumer renders that as a
+            // freeze. The high-resolution timer keeps the cadence at ~33 ms.
+            precise::SleepUntil(next);
         }
         next += std::chrono::milliseconds(intervalMs_);
         if (next < std::chrono::steady_clock::now()) {
@@ -173,15 +179,23 @@ void SoftcamSink::ThreadMain() {
         convMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
         sendMs += std::chrono::duration<double, std::milli>(t2 - t1).count();
         ++stats_.sent;
-        (void)fresh;
+        if (!fresh) ++repeatCount;  // same pixels as the previous send
+        if (traceFrames > 0) {
+            const double gap =
+                std::chrono::duration<double, std::milli>(t1 - lastSendAt).count();
+            if (gap > maxGap) maxGap = gap;
+        }
+        lastSendAt = t1;
 
         if (TraceEnabled() && ++traceFrames >= 30) {
             const double span =
                 std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - traceStart).count();
-            Logf("[PUSH] fps=%.1f conv=%.1fms send=%.1fms", 30000.0 / span, convMs / 30.0,
-                 sendMs / 30.0);
+            Logf("[PUSH] fps=%.1f conv=%.1fms send=%.1fms repeats=%d gapMax=%.0fms",
+                 30000.0 / span, convMs / 30.0, sendMs / 30.0, repeatCount, maxGap);
             traceFrames = 0;
+            repeatCount = 0;
+            maxGap = 0.0;
             convMs = sendMs = 0.0;
             traceStart = std::chrono::steady_clock::now();
         }

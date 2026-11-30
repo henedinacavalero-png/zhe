@@ -33,6 +33,7 @@
 #include "config.h"
 #include "frame_pipeline.h"
 #include "log.h"
+#include "precise_sleep.h"
 #include "sender/softcam_sink.h"
 #include "ui/preview_window.h"
 #include "face/face_tracker.h"
@@ -2284,7 +2285,9 @@ ui.pushEnabled = pushEnabled;
             if (nextPresentMs > t0 && nextPresentMs < wakeMs) wakeMs = nextPresentMs;
             const double waitMs = wakeMs - t0;
             const auto tSleep0 = std::chrono::steady_clock::now();
-            if (waitMs > 1.0) Sleep((DWORD)(waitMs > 8.0 ? 8.0 : waitMs));
+            // Sleep the whole remainder: the 8 ms cap combined with a 1 ms timer
+            // made the loop overshoot to ~90 fps and burn GPU time for nothing.
+            if (waitMs > 0.8) precise::SleepMs(waitMs);
             if (loopTrace)
                 accSleep += std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - tSleep0).count();
