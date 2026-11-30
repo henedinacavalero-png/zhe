@@ -34,6 +34,14 @@ struct UiState {
     unsigned long long sentFrames = 0;
     std::string status;
     CameraProps* props = nullptr;   // hardware controls of the live camera (may be null)
+
+    // --- minimal layout state ---
+    int drawer = 0;          // 0 = collapsed, 1 美颜, 2 色彩, 3 基础
+    int outW = 0;            // engine output size, shown in the status pill
+    int outH = 0;
+    float fps = 0.0f;
+    bool aspect43 = false;   // 4:3 960x720 capture request
+    bool restartNeeded = false;  // capture setting changed; needs a restart
 };
 
 class PreviewWindow {

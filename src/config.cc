@@ -152,8 +152,8 @@ const char* PresetKey(Preset p) {
 
 const char* PresetLabelZh(Preset p) {
     switch (p) {
-        case Preset::Natural: return "自然课堂";
-        case Preset::Fresh: return "提气色";
+        case Preset::Natural: return "自然通透";
+        case Preset::Fresh: return "清冷白皙";
         case Preset::Backlight: return "逆光补光";
         case Preset::Original: return "原画";
         default: return "自定义";

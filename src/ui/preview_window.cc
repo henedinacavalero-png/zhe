@@ -379,6 +379,22 @@ void PreviewWindow::UpdateTexture(const uint8_t* rgba, int width, int height) {
             }
         }
     }
+    // Diagnostic (BEAUTY_PREVIEW_PROBE=1): compare the source bytes with what
+    // actually landed in the D3D11 texture, at two positions. Equal triplets
+    // prove the upload is channel-transparent whatever the scene colour is.
+    static bool probeDone = false;
+    if (!probeDone && getenv("BEAUTY_PREVIEW_PROBE")) {
+        probeDone = true;
+        const uint8_t* dst0 = static_cast<uint8_t*>(mapped.pData);
+        const int my = height / 2, mx = width / 2;
+        const uint8_t* dstc = dst0 + (size_t)my * mapped.RowPitch + (size_t)mx * 4;
+        const uint8_t* srcc = rgba + (size_t)my * rowBytes + (size_t)mx * 4;
+        printf("[preview] UpdateTexture %dx%d fmt=R8G8B8A8\n", width, height);
+        printf("[preview]  (0,0)   src %u %u %u %u -> gpu %u %u %u %u\n", rgba[0], rgba[1],
+               rgba[2], rgba[3], dst0[0], dst0[1], dst0[2], dst0[3]);
+        printf("[preview]  centre  src %u %u %u %u -> gpu %u %u %u %u\n", srcc[0], srcc[1],
+               srcc[2], srcc[3], dstc[0], dstc[1], dstc[2], dstc[3]);
+    }
     context_->Unmap(frameTexture_, 0);
 }
 
@@ -395,35 +411,84 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
-    // Jelly canvas: vertical ice-blue gradient behind every window.
-    {
-        ImDrawList* bg = ImGui::GetBackgroundDrawList();
-        const ImVec2 a(0, 0);
-        const ImVec2 b((float)clientWidth_, (float)clientHeight_);
-        bg->AddRectFilledMultiColor(a, b, JellyU32(theme_.canvasTop), JellyU32(theme_.canvasTop),
-                                    JellyU32(theme_.canvasBottom), JellyU32(theme_.canvasBottom));
+// ---- 5-zone minimal layout ----------------------------------------
+    // White chrome (#FFF) around a grey canvas (#E5E7EB). Everything is drawn
+    // with the draw list; interaction comes from invisible buttons so the look
+    // is not constrained by stock ImGui widget geometry.
+    // imgui.h keeps ImMax/ImClamp in imgui_internal.h; these local twins keep
+    // this file free of internal headers.
+    auto bwmax = [](float a, float b) { return a > b ? a : b; };
+    auto bwclamp = [](float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); };
+    const float S = theme_.s;
+    const float topH = 48.0f * S;
+    const float botH = 54.0f * S;
+    const float leftW = 220.0f * S;
+    const float railW = 56.0f * S;
+    const float drawerW = 280.0f * S;
+    const bool drawerOpen = (ui.drawer != 0);
+    // Use ImGui's own viewport size: clientWidth_/clientHeight_ are only updated
+    // on WM_SIZE, so after a programmatic restore they can lag and push the rail
+    // and the bottom bar outside the drawable area.
+    const float cw = ImGui::GetIO().DisplaySize.x;
+    const float ch = ImGui::GetIO().DisplaySize.y;
+
+    if (getenv("UI_DEBUG_LAYOUT")) {
+        static int once = 0;
+        if (once++ < 3)
+            Logf("[LAYOUT] display=%.0fx%.0f client=%dx%d S=%.2f canvasX1=%.0f", cw, ch,
+                 clientWidth_, clientHeight_, S, cw - railW);
     }
 
-    // The panel is a fixed number of rows; at 150% DPI those rows are 1.5x
-    // taller, so the height has to scale too or the last row gets clipped.
-    float panelHeight = (float)clientHeight_ * 0.45f;
-    const float panelMax = 330.0f * theme_.s;
-    const float panelMin = 230.0f * theme_.s;
-    if (panelHeight > panelMax) panelHeight = panelMax;
-    if (panelHeight < panelMin) panelHeight = panelMin;
-    if (panelHeight > (float)clientHeight_ - 200.0f) panelHeight = (float)clientHeight_ - 200.0f;
-    const float previewHeight = (float)clientHeight_ - panelHeight;
+    ImDrawList* bg = ImGui::GetBackgroundDrawList();
+    const ImU32 colWhite = JellyU32(theme_.white);
+    const ImU32 colCanvas = JellyU32(theme_.canvas);
+    const ImU32 colLine = JellyU32(theme_.line);
+    const ImU32 colInk = JellyU32(theme_.ink);
+    const ImU32 colInkDim = JellyU32(theme_.inkDim);
+    const ImU32 colAccent = JellyU32(theme_.accent);
+    const ImU32 colAccentHover = JellyU32(theme_.accentHover);
+    const ImU32 colSelBg = JellyU32(theme_.selBg);
+    const ImU32 colSelBorder = JellyU32(theme_.selBorder);
 
+    const float canvasX0 = leftW;
+    const float canvasX1 = cw - railW - (drawerOpen ? drawerW : 0.0f);
+    const float canvasY0 = topH;
+    const float canvasY1 = ch - botH;
+
+    // canvas
+    bg->AddRectFilled(ImVec2(canvasX0, canvasY0), ImVec2(canvasX1, canvasY1), colCanvas);
+    // chrome panels
+    bg->AddRectFilled(ImVec2(0, 0), ImVec2(cw, topH), colWhite);
+    bg->AddRectFilled(ImVec2(0, canvasY1), ImVec2(cw, ch), colWhite);
+    bg->AddRectFilled(ImVec2(0, topH), ImVec2(leftW, canvasY1), colWhite);
+    bg->AddRectFilled(ImVec2(cw - railW, topH), ImVec2(cw, canvasY1), colWhite);
+    if (drawerOpen) {
+        bg->AddRectFilled(ImVec2(canvasX1, topH), ImVec2(canvasX1 + drawerW, canvasY1), colWhite);
+        bg->AddLine(ImVec2(canvasX1, topH), ImVec2(canvasX1, canvasY1), colLine, 1.0f);
+    }
+    // separators
+    bg->AddLine(ImVec2(0, topH), ImVec2(cw, topH), colLine, 1.0f);
+    bg->AddLine(ImVec2(0, canvasY1), ImVec2(cw, canvasY1), colLine, 1.0f);
+    bg->AddLine(ImVec2(leftW, topH), ImVec2(leftW, canvasY1), colLine, 1.0f);
+    bg->AddLine(ImVec2(cw - railW, topH), ImVec2(cw - railW, canvasY1), colLine, 1.0f);
+
+    // Root window: no chrome, hosts every invisible button.
     ImGui::SetNextWindowPos(ImVec2(0, 0));
-    ImGui::SetNextWindowSize(ImVec2((float)clientWidth_, previewHeight));
-    ImGui::Begin("##preview", nullptr,
+    ImGui::SetNextWindowSize(ImVec2(cw, ch));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::Begin("##root", nullptr,
                  ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
-                     ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoBackground);
+                     ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBackground |
+                     ImGuiWindowFlags_NoBringToFrontOnFocus);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
 
+    // ---- video, fitted inside the canvas and centred -------------------
     if (frameSrv_ && imgWidth > 0 && imgHeight > 0) {
-        const float availW = (float)clientWidth_ - 8.0f;
-        const float availH = previewHeight - 8.0f;
+        const float pad = 12.0f * S;
+        const float availW = bwmax(1.0f, canvasX1 - canvasX0 - pad * 2);
+        const float availH = bwmax(1.0f, canvasY1 - canvasY0 - pad * 2);
         const float imgAspect = (float)imgWidth / (float)imgHeight;
         float drawW = availW;
         float drawH = drawW / imgAspect;
@@ -431,163 +496,367 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             drawH = availH;
             drawW = drawH * imgAspect;
         }
-        const float offX = ((float)clientWidth_ - drawW) * 0.5f;
-        const float offY = (previewHeight - drawH) * 0.5f;
-        ImGui::SetCursorPos(ImVec2(offX, offY));
-        // GPUPixel's readback buffer is top-down, which is what DXGI expects
-        ImGui::Image((ImTextureID)(intptr_t)frameSrv_, ImVec2(drawW, drawH));
-    } else {
-        ImGui::SetCursorPos(ImVec2(20, 20));
-        ImGui::TextUnformatted("等待摄像头画面 ...");
+        const float offX = canvasX0 + (canvasX1 - canvasX0 - drawW) * 0.5f;
+        const float offY = canvasY0 + (canvasY1 - canvasY0 - drawH) * 0.5f;
+        dl->AddImage((ImTextureID)(intptr_t)frameSrv_, ImVec2(offX, offY),
+                     ImVec2(offX + drawW, offY + drawH));
     }
-    ImGui::End();
 
-    ImGui::SetNextWindowPos(ImVec2(0, previewHeight));
-    ImGui::SetNextWindowSize(ImVec2((float)clientWidth_, panelHeight));
-    ImGui::Begin("##panel", nullptr,
-                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-                     ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBringToFrontOnFocus);
+    // ---- helpers -------------------------------------------------------
+    auto probe = [&](const char* id, ImVec2 mn, ImVec2 mx) {
+        ImGui::SetCursorScreenPos(mn);
+        ImGui::InvisibleButton(id, ImVec2(bwmax(1.0f, mx.x - mn.x), bwmax(1.0f, mx.y - mn.y)));
+        return std::make_pair(ImGui::IsItemHovered(), ImGui::IsItemClicked());
+    };
+    auto textAt = [&](ImVec2 p, ImU32 col, const char* s) {
+        dl->AddText(fontBody_, 15.0f * S, p, col, s);
+    };
+    auto textW = [&](const char* s) {
+        return fontBody_ ? fontBody_->CalcTextSizeA(15.0f * S, 10000.0f, 0.0f, s).x : 0.0f;
+    };
+    // Fake bold: the atlas has a single weight, so paint the glyphs twice with a
+    // half-pixel offset instead of shipping another font.
+    auto textBold = [&](ImVec2 p, ImU32 col, float size, const char* s) {
+        dl->AddText(fontBody_, size, p, col, s);
+        dl->AddText(fontBody_, size, ImVec2(p.x + 0.7f, p.y), col, s);
+    };
 
-    // ---- control panel (jelly palette, stock ImGui controls) ----
-    // NOTE: the hand-drawn jelly widgets in ui/jelly_widgets.cc are compiled but
-    // not wired yet: the first integration crashed in the panel (fault offset
-    // 0x25188) and needs a separate debugging pass. Stock controls + the jelly
-    // style already give the light look without that risk.
-    ImGui::TextUnformatted(ui.status.c_str());
-    ImGui::Spacing();
+    // ---- top bar -------------------------------------------------------
+    {
+        const float ty = (topH - 20.0f * S) * 0.5f;
+        textBold(ImVec2(20.0f * S, ty), colInk, 20.0f * S, "清颜相机");
+        const float tw = textW("清颜相机") * 1.34f;
+        const ImVec2 tagMin(20.0f * S + tw + 10.0f * S, ty + 2.0f * S);
+        const ImVec2 tagMax(tagMin.x + 62.0f * S, ty + 23.0f * S);
+        dl->AddRectFilled(tagMin, tagMax, JellyU32(theme_.tagBg), 6.0f * S);
+        dl->AddText(fontSmall_, 12.0f * S, ImVec2(tagMin.x + 10.0f * S, tagMin.y + 4.0f * S),
+                    colInkDim, "课堂模式");
 
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("摄像头");
-    ImGui::SameLine(88.0f * theme_.s);
-    ImGui::SetNextItemWidth(300.0f * theme_.s);
-    const char* current = (ui.deviceIndex >= 0 && ui.deviceIndex < (int)ui.devices.size())
-                              ? ui.devices[ui.deviceIndex].c_str()
-                              : "(未找到摄像头)";
-    if (ImGui::BeginCombo("##device", current)) {
-        for (int i = 0; i < (int)ui.devices.size(); ++i) {
-            const bool selected = (i == ui.deviceIndex);
-            if (ImGui::Selectable(ui.devices[i].c_str(), selected)) {
-                if (i != ui.deviceIndex) {
-                    ui.deviceIndex = i;
-                    ui.deviceChanged = true;
+        // live status pill, right aligned
+        char pill[128];
+        std::snprintf(pill, sizeof(pill), "%dx%d · %d fps", ui.outW > 0 ? ui.outW : imgWidth,
+                      ui.outH > 0 ? ui.outH : imgHeight, (int)(ui.fps + 0.5f));
+        const float pw = textW(pill);
+        const ImVec2 pMax(cw - 20.0f * S, topH * 0.5f + 13.0f * S);
+        const ImVec2 pMin(pMax.x - pw - 28.0f * S, pMax.y - 26.0f * S);
+        dl->AddRectFilled(pMin, pMax, JellyU32(theme_.pillBg), 13.0f * S);
+        dl->AddCircleFilled(ImVec2(pMin.x + 13.0f * S, (pMin.y + pMax.y) * 0.5f), 3.5f * S,
+                            JellyU32(theme_.mintB));
+        dl->AddText(fontBody_, 13.0f * S, ImVec2(pMin.x + 22.0f * S, pMin.y + 6.0f * S), colInk,
+                    pill);
+    }
+
+    // ---- left column: camera, presets, save ----------------------------
+    {
+        const float lx = 18.0f * S;
+        const float lw = leftW - 36.0f * S;
+        dl->AddText(fontSmall_, 12.0f * S, ImVec2(lx, topH + 16.0f * S), colInkDim, "当前摄像头");
+
+        const ImVec2 cbMin(lx, topH + 38.0f * S);
+        const ImVec2 cbMax(lx + lw, topH + 76.0f * S);
+        auto cam = probe("##camcombo", cbMin, cbMax);
+        dl->AddRectFilled(cbMin, cbMax, colWhite, 8.0f * S);
+        dl->AddRect(cbMin, cbMax, cam.first ? colInkDim : colLine, 8.0f * S, 0, 1.0f);
+        const char* devName = (ui.deviceIndex >= 0 && ui.deviceIndex < (int)ui.devices.size())
+                                  ? ui.devices[ui.deviceIndex].c_str()
+                                  : "(未找到摄像头)";
+        dl->AddText(fontBody_, 13.0f * S, ImVec2(cbMin.x + 12.0f * S, cbMin.y + 9.0f * S), colInk,
+                    devName);
+        dl->AddCircleFilled(ImVec2(cbMax.x - 14.0f * S, (cbMin.y + cbMax.y) * 0.5f), 4.0f * S,
+                            imgWidth > 0 ? JellyU32(theme_.mintB) : JellyU32(theme_.inkDim));
+        if (cam.second) ImGui::OpenPopup("##devlist");
+        if (ImGui::BeginPopup("##devlist")) {
+            for (int i = 0; i < (int)ui.devices.size(); ++i) {
+                if (ImGui::Selectable(ui.devices[i].c_str(), i == ui.deviceIndex)) {
+                    if (i != ui.deviceIndex) {
+                        ui.deviceIndex = i;
+                        ui.deviceChanged = true;
+                    }
                 }
             }
-            if (selected) ImGui::SetItemDefaultFocus();
+            ImGui::EndPopup();
         }
-        ImGui::EndCombo();
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("保存为默认配置")) ui.saveRequested = true;
-    ImGui::SameLine();
-    if (ImGui::Button("画面调整")) ui.nativePropsRequested = true;
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("打开摄像头驱动自带的属性页");
 
-    const Preset activePreset = MatchPreset(ui.params);
-    const Preset kPresetButtons[] = {Preset::Natural, Preset::Fresh, Preset::Backlight,
-                                     Preset::Original};
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("预设");
-    ImGui::SameLine(88.0f * theme_.s);
-    for (int i = 0; i < 4; ++i) {
-        const Preset p = kPresetButtons[i];
-        const bool active = (activePreset == p);
-        if (JellyPill(PresetLabelZh(p), active, theme_)) {
-            ApplyPreset(p, ui.params);
-            ui.params.bypass = false;
+        dl->AddText(fontSmall_, 12.0f * S, ImVec2(lx, topH + 96.0f * S), colInkDim, "快捷预设");
+
+        const Preset activePreset = MatchPreset(ui.params);
+        const Preset kPresetButtons[] = {Preset::Natural, Preset::Fresh, Preset::Backlight,
+                                         Preset::Original};
+        const float gap = 10.0f * S;
+        const float cardW = (lw - gap) * 0.5f;
+        const float cardH = 72.0f * S;
+        for (int i = 0; i < 4; ++i) {
+            const int cx = i % 2, cy = i / 2;
+            const ImVec2 mn(lx + cx * (cardW + gap), topH + 116.0f * S + cy * (cardH + gap));
+            const ImVec2 mx(mn.x + cardW, mn.y + cardH);
+            char id[32];
+            std::snprintf(id, sizeof(id), "##preset%d", i);
+            auto hit = probe(id, mn, mx);
+            const bool sel = (activePreset == kPresetButtons[i]);
+            if (sel) {
+                dl->AddRectFilled(mn, mx, colSelBg, 8.0f * S);
+                dl->AddRect(mn, mx, colSelBorder, 8.0f * S, 0, 1.5f);
+            } else {
+                dl->AddRectFilled(mn, mx, colWhite, 8.0f * S);
+                dl->AddRect(mn, mx, hit.first ? colInkDim : colLine, 8.0f * S, 0, 1.0f);
+            }
+            const char* lbl = PresetLabelZh(kPresetButtons[i]);
+            if (lbl && lbl[0]) {
+                const float w2 = textW(lbl);
+                dl->AddText(fontBody_, 14.0f * S,
+                            ImVec2(mn.x + (cardW - w2) * 0.5f, mn.y + cardH * 0.5f - 9.0f * S),
+                            colInk, lbl);
+            }
+            if (hit.second) {
+                ApplyPreset(kPresetButtons[i], ui.params);
+                ui.params.bypass = false;
+            }
         }
-        ImGui::SameLine();
+
+        // saved toast
+        static double toastUntil = 0.0;
+        const double nowS = (double)GetTickCount64() / 1000.0;
+        const ImVec2 sbMin(lx, canvasY1 - 18.0f * S - 40.0f * S);
+        const ImVec2 sbMax(lx + lw, sbMin.y + 40.0f * S);
+        auto save = probe("##savecfg", sbMin, sbMax);
+        dl->AddRectFilled(sbMin, sbMax, save.first ? JellyU32(theme_.pillBg) : colWhite,
+                          8.0f * S);
+        dl->AddRect(sbMin, sbMax, colLine, 8.0f * S, 0, 1.0f);
+        const char* saveLbl = (nowS < toastUntil) ? "已保存" : "保存默认配置";
+        const float sw = textW(saveLbl);
+        dl->AddText(fontBody_, 14.0f * S,
+                    ImVec2(sbMin.x + (lw - sw) * 0.5f, sbMin.y + 10.0f * S),
+                    (nowS < toastUntil) ? JellyU32(theme_.mintB) : colInk, saveLbl);
+        if (save.second) {
+            ui.saveRequested = true;
+            toastUntil = nowS + 2.0;
+        }
     }
-    JellyButton("按住对比原画", JellyKind::Yellow, theme_);
-    ui.params.bypass = ImGui::IsItemActive();
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("按住看未经美颜的原画面，松开恢复");
-    if (ui.params.bypass) {
-        ImGui::SameLine();
-        ImGui::TextColored(theme_.amber, "正在显示原画");
-    }
 
-    ImGui::Spacing();
-    ImGui::TextDisabled("美颜与画质");
-    ImGui::SetNextItemWidth(240.0f * theme_.s);
-    JellySlider("磨皮", &ui.params.smooth, 0.0f, 10.0f, "%.1f", theme_);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(240.0f * theme_.s);
-    JellySlider("美白", &ui.params.white, 0.0f, 10.0f, "%.1f", theme_);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(240.0f * theme_.s);
-    JellySlider("锐化补偿", &ui.params.sharpen, 0.0f, 10.0f, "%.1f", theme_);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("磨皮让五官发糊时用它找回细节");
-
-    ImGui::SetNextItemWidth(240.0f * theme_.s);
-    JellySlider("亮度", &ui.params.brightness, -1.0f, 1.0f, "%.2f", theme_);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(240.0f * theme_.s);
-    JellySlider("红润", &ui.params.ruddy, 0.0f, 10.0f, "%.1f", theme_);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("提气色：只给皮肤加暖调，灰白背景不变");
-    ImGui::SameLine();
-    ImGui::Checkbox("水平镜像##mirror", &ui.params.mirror);
-    ImGui::Spacing();
-    ImGui::TextDisabled("美型");
-    ImGui::SetNextItemWidth(240.0f * theme_.s);
-    JellySlider("瘦脸", &ui.params.slimFace, 0.0f, 10.0f, "%.1f", theme_);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(240.0f * theme_.s);
-    JellySlider("大眼", &ui.params.bigEye, 0.0f, 10.0f, "%.1f", theme_);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(240.0f * theme_.s);
-    JellySlider("下巴", &ui.params.chin, 0.0f, 10.0f, "%.1f", theme_);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(240.0f * theme_.s);
-    JellySlider("瘦鼻", &ui.params.noseSlim, 0.0f, 10.0f, "%.1f", theme_);
-
-    ImGui::Spacing();
-    ImGui::TextDisabled("淡妆");
-    ImGui::SetNextItemWidth(240.0f * theme_.s);
-    JellySlider("口红", &ui.params.lipstick, 0.0f, 10.0f, "%.1f", theme_);
-    ImGui::SameLine();
-    for (int i = 0; i < 4; ++i) {
-        const bool sel = (ui.params.lipstickColor == i);
-        if (sel) ImGui::PushStyleColor(ImGuiCol_Button, theme_.blueB);
-        char lbl[24];
-        std::snprintf(lbl, sizeof(lbl), "%s##lip%d", kLipNames[i], i);
-        if (ImGui::Button(lbl)) ui.params.lipstickColor = i;
-        if (sel) ImGui::PopStyleColor();
-        if (i < 3) ImGui::SameLine();
-    }
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(240.0f * theme_.s);
-    JellySlider("腮红", &ui.params.blusher, 0.0f, 10.0f, "%.1f", theme_);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(240.0f * theme_.s);
-    JellySlider("亮眼", &ui.params.brightEye, 0.0f, 10.0f, "%.1f", theme_);
-
-    if (ui.pushEnabled) {
-        ImGui::SameLine(520.0f * theme_.s);
-        ImGui::TextColored(ui.pushConnected ? theme_.mintB : theme_.amber, "%s（已发送 %llu 帧）",
-                           ui.pushConnected ? "推流中：客户端已连接" : "推流中：等待客户端连接",
-                           ui.sentFrames);
-    } else {
-        ImGui::SameLine(520.0f * theme_.s);
-        ImGui::TextDisabled("推流已关闭");
-    }
-    ImGui::TextDisabled("美型与淡妆依赖 468 点关键点，未检测到人脸时自动淡出");
-
-    // Diagnostic: prove the sliders actually write the params the engine reads.
+    // ---- right rail ----------------------------------------------------
     {
-        static BeautyParams lastLogged{};
-        static bool loggedOnce = false;
-        const BeautyParams& q = ui.params;
-        const bool changed = !loggedOnce || fabsf(q.smooth - lastLogged.smooth) > 0.02f ||
-                             fabsf(q.white - lastLogged.white) > 0.02f ||
-                             fabsf(q.brightness - lastLogged.brightness) > 0.02f ||
-                             fabsf(q.sharpen - lastLogged.sharpen) > 0.02f || q.mirror != lastLogged.mirror;
-        if (changed) {
-            Logf("[UI] params smooth=%.2f white=%.2f bright=%.3f sharpen=%.2f mirror=%d", q.smooth,
-                 q.white, q.brightness, q.sharpen, (int)q.mirror);
-            lastLogged = q;
-            loggedOnce = true;
+        struct RailItem {
+            const char* label;
+            int drawer;
+            bool isProps;
+        };
+        const RailItem items[4] = {{"美颜", 1, false}, {"色彩", 2, false},
+                                   {"硬件", 0, true},  {"基础", 3, false}};
+        for (int i = 0; i < 4; ++i) {
+            const float y = topH + 14.0f * S + i * 68.0f * S;
+            const ImVec2 mn(cw - railW + 6.0f * S, y);
+            const ImVec2 mx(cw - 6.0f * S, y + 58.0f * S);
+            char id[32];
+            std::snprintf(id, sizeof(id), "##rail%d", i);
+            auto hit = probe(id, mn, mx);
+            const bool sel = !items[i].isProps && ui.drawer == items[i].drawer;
+            if (sel) dl->AddRectFilled(mn, mx, colSelBg, 8.0f * S);
+            else if (hit.first) dl->AddRectFilled(mn, mx, JellyU32(theme_.pillBg), 8.0f * S);
+
+            // glyph: three strokes is enough to read as an icon at 56 px wide
+            const ImVec2 g(mn.x + (mx.x - mn.x) * 0.5f, mn.y + 17.0f * S);
+            const ImU32 gcol = sel ? colInk : colInkDim;
+            if (i == 0) {  // 美颜: face
+                dl->AddCircle(g, 8.0f * S, gcol, 20, 1.4f);
+                dl->AddCircleFilled(ImVec2(g.x - 3.0f * S, g.y - 2.0f * S), 1.1f * S, gcol);
+                dl->AddCircleFilled(ImVec2(g.x + 3.0f * S, g.y - 2.0f * S), 1.1f * S, gcol);
+                dl->PathArcTo(ImVec2(g.x, g.y + 1.0f * S), 4.0f * S, 0.6f, 2.5f, 12);
+                dl->PathStroke(gcol, 0, 1.2f);
+            } else if (i == 1) {  // 色彩: three bars
+                dl->AddLine(ImVec2(g.x - 7.0f * S, g.y - 5.0f * S),
+                            ImVec2(g.x + 7.0f * S, g.y - 5.0f * S), gcol, 1.4f);
+                dl->AddLine(ImVec2(g.x - 7.0f * S, g.y), ImVec2(g.x + 7.0f * S, g.y), gcol, 1.4f);
+                dl->AddLine(ImVec2(g.x - 7.0f * S, g.y + 5.0f * S),
+                            ImVec2(g.x + 7.0f * S, g.y + 5.0f * S), gcol, 1.4f);
+                dl->AddCircleFilled(ImVec2(g.x + 3.0f * S, g.y - 5.0f * S), 2.2f * S, gcol);
+                dl->AddCircleFilled(ImVec2(g.x - 3.0f * S, g.y), 2.2f * S, gcol);
+                dl->AddCircleFilled(ImVec2(g.x + 1.0f * S, g.y + 5.0f * S), 2.2f * S, gcol);
+            } else if (i == 2) {  // 硬件: camera body
+                dl->AddRect(ImVec2(g.x - 8.0f * S, g.y - 5.0f * S),
+                            ImVec2(g.x + 8.0f * S, g.y + 5.0f * S), gcol, 2.0f * S, 0, 1.4f);
+                dl->AddCircle(ImVec2(g.x, g.y), 2.6f * S, gcol, 14, 1.2f);
+            } else {  // 基础: sliders
+                dl->AddLine(ImVec2(g.x - 7.0f * S, g.y - 4.0f * S),
+                            ImVec2(g.x + 7.0f * S, g.y - 4.0f * S), gcol, 1.4f);
+                dl->AddLine(ImVec2(g.x - 7.0f * S, g.y + 4.0f * S),
+                            ImVec2(g.x + 7.0f * S, g.y + 4.0f * S), gcol, 1.4f);
+                dl->AddCircleFilled(ImVec2(g.x + 2.0f * S, g.y - 4.0f * S), 2.4f * S, gcol);
+                dl->AddCircleFilled(ImVec2(g.x - 3.0f * S, g.y + 4.0f * S), 2.4f * S, gcol);
+            }
+
+            const float lw2 = textW(items[i].label);
+            dl->AddText(fontSmall_, 12.0f * S,
+                        ImVec2(mn.x + (mx.x - mn.x - lw2) * 0.5f, mx.y - 20.0f * S),
+                        sel ? colInk : colInkDim, items[i].label);
+
+            if (hit.second) {
+                if (items[i].isProps) {
+                    ui.nativePropsRequested = true;
+                } else {
+                    ui.drawer = (ui.drawer == items[i].drawer) ? 0 : items[i].drawer;
+                }
+            }
         }
     }
+
+    // ---- drawer --------------------------------------------------------
+    if (drawerOpen) {
+        const float dx = canvasX1 + 20.0f * S;
+        const float dw = drawerW - 40.0f * S;
+        float dy = topH + 18.0f * S;
+        const char* titles[4] = {"", "美颜", "色彩", "基础"};
+        dl->AddText(fontBody_, 16.0f * S, ImVec2(dx, dy), colInk, titles[ui.drawer]);
+        dy += 34.0f * S;
+        dl->AddLine(ImVec2(dx, dy), ImVec2(dx + dw, dy), colLine, 1.0f);
+        dy += 18.0f * S;
+
+        // one minimal slider: label left, value right, 3 px track below
+        auto slider = [&](const char* id, const char* label, float* v, float lo, float hi,
+                          const char* fmt, bool dimHint) {
+            const float rowH = 48.0f * S;
+            const ImVec2 mn(dx, dy);
+            const ImVec2 mx(dx + dw, dy + rowH - 10.0f * S);
+            char val[32];
+            std::snprintf(val, sizeof(val), fmt, *v);
+            dl->AddText(fontBody_, 13.0f * S, ImVec2(dx, dy), dimHint ? colInkDim : colInk, label);
+            const float vw = textW(val);
+            dl->AddText(fontSmall_, 12.0f * S, ImVec2(dx + dw - vw, dy + 1.0f * S), colInkDim, val);
+
+            const float trackY = dy + 26.0f * S;
+            const float trackX0 = dx;
+            const float trackX1 = dx + dw;
+            ImGui::SetCursorScreenPos(ImVec2(trackX0, trackY - 8.0f * S));
+            ImGui::InvisibleButton(id, ImVec2(trackX1 - trackX0, 18.0f * S));
+            if (ImGui::IsItemActive() && !dimHint) {
+                const float mxp = ImGui::GetIO().MousePos.x;
+                float t = (mxp - trackX0) / bwmax(1.0f, trackX1 - trackX0);
+                t = bwclamp(t, 0.0f, 1.0f);
+                *v = lo + (hi - lo) * t;
+            }
+            const float t = bwclamp((*v - lo) / (hi - lo), 0.0f, 1.0f);
+            dl->AddRectFilled(ImVec2(trackX0, trackY - 1.5f * S),
+                              ImVec2(trackX1, trackY + 1.5f * S), colLine, 2.0f * S);
+            dl->AddRectFilled(ImVec2(trackX0, trackY - 1.5f * S),
+                              ImVec2(trackX0 + (trackX1 - trackX0) * t, trackY + 1.5f * S),
+                              dimHint ? colInkDim : colInk, 2.0f * S);
+            const ImVec2 hp(trackX0 + (trackX1 - trackX0) * t, trackY);
+            dl->AddCircleFilled(hp, 7.0f * S, colWhite, 20);
+            dl->AddCircle(hp, 7.0f * S, dimHint ? colInkDim : colInk, 20, 1.4f);
+            (void)mn;
+            (void)mx;
+            dy += rowH;
+        };
+
+        if (ui.drawer == 1) {
+            slider("##s_smooth", "磨皮", &ui.params.smooth, 0.0f, 10.0f, "%.1f", false);
+            slider("##s_white", "美白", &ui.params.white, 0.0f, 10.0f, "%.1f", false);
+            slider("##s_sharp", "锐化补偿", &ui.params.sharpen, 0.0f, 10.0f, "%.1f", false);
+            slider("##s_ruddy", "红润", &ui.params.ruddy, 0.0f, 10.0f, "%.1f", false);
+            dy += 8.0f * S;
+            dl->AddText(fontSmall_, 11.0f * S, ImVec2(dx, dy), colInkDim,
+                        "美型与淡妆在「色彩」页调整前保持默认");
+        } else if (ui.drawer == 2) {
+            slider("##s_bright", "亮度", &ui.params.brightness, -1.0f, 1.0f, "%.2f", false);
+            dy += 8.0f * S;
+            dl->AddLine(ImVec2(dx, dy), ImVec2(dx + dw, dy), colLine, 1.0f);
+            dy += 14.0f * S;
+            dl->AddText(fontSmall_, 11.0f * S, ImVec2(dx, dy), colInkDim,
+                        "阴影补光 / 对比度 / 色温 尚未接入渲染链，");
+            dy += 16.0f * S;
+            dl->AddText(fontSmall_, 11.0f * S, ImVec2(dx, dy), colInkDim, "这里不放空壳滑块。");
+        } else if (ui.drawer == 3) {
+            char res[96];
+            std::snprintf(res, sizeof(res), "采集 %dx%d · %d fps", imgWidth, imgHeight,
+                          (int)(ui.fps + 0.5f));
+            dl->AddText(fontBody_, 13.0f * S, ImVec2(dx, dy), colInk, res);
+            dy += 28.0f * S;
+            const ImVec2 bMin(dx, dy);
+            const ImVec2 bMax(dx + dw, dy + 36.0f * S);
+            auto hit = probe("##aspect43", bMin, bMax);
+            if (ui.aspect43) {
+                dl->AddRectFilled(bMin, bMax, colSelBg, 8.0f * S);
+                dl->AddRect(bMin, bMax, colSelBorder, 8.0f * S, 0, 1.5f);
+            } else {
+                dl->AddRectFilled(bMin, bMax, colWhite, 8.0f * S);
+                dl->AddRect(bMin, bMax, hit.first ? colInkDim : colLine, 8.0f * S, 0, 1.0f);
+            }
+            dl->AddText(fontBody_, 13.0f * S, ImVec2(bMin.x + 12.0f * S, bMin.y + 9.0f * S),
+                        colInk, "4:3 高清 (960x720)");
+            if (hit.second) {
+                ui.aspect43 = !ui.aspect43;
+                ui.restartNeeded = true;
+            }
+            dy += 50.0f * S;
+            if (ui.restartNeeded) {
+                dl->AddText(fontSmall_, 11.0f * S, ImVec2(dx, dy), JellyU32(theme_.amber),
+                            "采集参数已改，同一进程无法重开摄像头。");
+                dy += 16.0f * S;
+                dl->AddText(fontSmall_, 11.0f * S, ImVec2(dx, dy), colInkDim,
+                            "保存后重启程序生效。");
+            } else {
+                dl->AddText(fontSmall_, 11.0f * S, ImVec2(dx, dy), colInkDim,
+                            "修改会写入 config.json，重启后生效。");
+            }
+        }
+    }
+
+    // ---- bottom bar ----------------------------------------------------
+    {
+        const float by = canvasY1;
+        const float bh = botH;
+        struct BotBtn {
+            const char* label;
+            int kind;  // 0 mirror, 1 aspect, 2 hold, 3 props
+        };
+        const BotBtn btns[4] = {{"水平镜像", 0}, {"4:3 高清", 1}, {"按住对比原画", 2},
+                                {"硬件属性", 3}};
+        float bx = 16.0f * S;
+        for (int i = 0; i < 4; ++i) {
+            const float w2 = textW(btns[i].label) + 24.0f * S;
+            const ImVec2 mn(bx, by + 11.0f * S);
+            const ImVec2 mx(bx + w2, by + bh - 11.0f * S);
+            char id[32];
+            std::snprintf(id, sizeof(id), "##bot%d", i);
+            auto hit = probe(id, mn, mx);
+            bool active = false;
+            if (btns[i].kind == 0) active = ui.params.mirror;
+            if (btns[i].kind == 1) active = ui.aspect43;
+            if (btns[i].kind == 2) active = ui.params.bypass;
+            if (active) dl->AddRectFilled(mn, mx, colSelBg, 8.0f * S);
+            else if (hit.first) dl->AddRectFilled(mn, mx, JellyU32(theme_.pillBg), 8.0f * S);
+            dl->AddRect(mn, mx, active ? colSelBorder : colLine, 8.0f * S, 0, 1.0f);
+            dl->AddText(fontBody_, 13.0f * S, ImVec2(mn.x + 12.0f * S, mn.y + 7.0f * S),
+                        active ? colInk : colInkDim, btns[i].label);
+            if (btns[i].kind == 0 && hit.second) ui.params.mirror = !ui.params.mirror;
+            if (btns[i].kind == 1 && hit.second) {
+                ui.aspect43 = !ui.aspect43;
+                ui.restartNeeded = true;
+            }
+            if (btns[i].kind == 2) ui.params.bypass = ImGui::IsItemActive();
+            if (btns[i].kind == 3 && hit.second) ui.nativePropsRequested = true;
+            bx += w2 + 10.0f * S;
+        }
+
+        // push pill, right aligned
+        const char* pushLbl = !ui.pushEnabled ? "已暂停推流"
+                              : ui.pushConnected ? "推流中 · 已连接"
+                                                 : "推流中 · 等待连接";
+        const float pw = textW(pushLbl) + 44.0f * S;
+        const ImVec2 mn(cw - 16.0f * S - pw, by + 9.0f * S);
+        const ImVec2 mx(cw - 16.0f * S, by + bh - 9.0f * S);
+        auto hit = probe("##push", mn, mx);
+        const ImU32 pcol = !ui.pushEnabled ? JellyU32(theme_.pillBg)
+                          : hit.first      ? colAccentHover
+                                           : colAccent;
+        dl->AddRectFilled(mn, mx, pcol, 18.0f * S);
+        dl->AddText(fontBody_, 13.0f * S,
+                    ImVec2(mn.x + 22.0f * S, (mn.y + mx.y) * 0.5f - 8.0f * S),
+                    JellyU32(theme_.ink), pushLbl);
+        if (hit.second) ui.pushEnabled = !ui.pushEnabled;
+    }
+
     ImGui::End();
+    ImGui::PopStyleVar(2);
 
     ImGui::Render();
 

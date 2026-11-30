@@ -2093,8 +2093,10 @@ int main(int argc, char** argv) {
             ui.saveRequested = false;
             AppConfig out;
             out.deviceName = devices.empty() ? "" : devices[ui.deviceIndex];
-            out.width = capture.Width() > 0 ? capture.Width() : cfg.width;
-            out.height = capture.Height() > 0 ? capture.Height() : cfg.height;
+            // 4:3 高清 persists the *requested* capture size; the running session
+            // keeps its current mode, hence the "保存并重启生效" hint in the UI.
+            out.width = ui.aspect43 ? 960 : (capture.Width() > 0 ? capture.Width() : cfg.width);
+            out.height = ui.aspect43 ? 720 : (capture.Height() > 0 ? capture.Height() : cfg.height);
             out.fps = cfg.fps;
             out.beauty = ui.params;
             out.beauty.bypass = false;  // the button state is never persisted
@@ -2221,8 +2223,12 @@ int main(int argc, char** argv) {
                   engine.OutputWidth(), engine.OutputHeight(), fps,
                   capture.DeviceName().empty() ? "-" : capture.DeviceName().c_str());
         ui.status = status;
-        ui.pushEnabled = pushEnabled;
+        ui.outW = engine.OutputWidth();
+        ui.outH = engine.OutputHeight();
+        ui.fps = (float)fps;
+ui.pushEnabled = pushEnabled;
     ui.props = capture.Props();
+    ui.aspect43 = (cfg.width > 0 && cfg.height > 0 && cfg.width * 3 == cfg.height * 4);
         ui.pushConnected = pushEnabled && sink.IsConnected();
         ui.sentFrames = sink.Stats().sent;
 
@@ -2238,6 +2244,9 @@ int main(int argc, char** argv) {
         }
 
         window.Pump(ui, engine.Output(), engine.OutputWidth(), engine.OutputHeight());
+        // The bottom-bar pill owns push on/off. The sink stays initialised, so
+        // pausing and resuming only gates Sink::Push() - no restart, no re-register.
+        if (ui.pushEnabled != pushEnabled) pushEnabled = ui.pushEnabled;
         nextUiMs = NowMs() + 1000.0 / 60.0;
     }
 
