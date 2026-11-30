@@ -1,0 +1,23 @@
+# build products
+build/
+dist/
+logs/
+
+# third-party clones / binaries (recorded in third_party/PINS.txt instead)
+third_party/gpupixel/
+third_party/gpupixel_assets/
+
+# local test fixtures and generated artefacts
+testdata/
+*.bmp
+*.part
+
+# python venv / caches
+.venv/
+__pycache__/
+*.pyc
+
+# editor
+.vs/
+.vscode/
+*.user

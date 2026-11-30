@@ -1,0 +1,88 @@
+    // ---- control panel (jelly palette, stock ImGui controls) ----
+    // NOTE: the hand-drawn jelly widgets in ui/jelly_widgets.cc are compiled but
+    // not wired yet: the first integration crashed in the panel (fault offset
+    // 0x25188) and needs a separate debugging pass. Stock controls + the jelly
+    // style already give the light look without that risk.
+    ImGui::TextUnformatted(ui.status.c_str());
+    ImGui::Spacing();
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("摄像头");
+    ImGui::SameLine(88.0f);
+    ImGui::SetNextItemWidth(300.0f * theme_.s);
+    const char* current = (ui.deviceIndex >= 0 && ui.deviceIndex < (int)ui.devices.size())
+                              ? ui.devices[ui.deviceIndex].c_str()
+                              : "(未找到摄像头)";
+    if (ImGui::BeginCombo("##device", current)) {
+        for (int i = 0; i < (int)ui.devices.size(); ++i) {
+            const bool selected = (i == ui.deviceIndex);
+            if (ImGui::Selectable(ui.devices[i].c_str(), selected)) {
+                if (i != ui.deviceIndex) {
+                    ui.deviceIndex = i;
+                    ui.deviceChanged = true;
+                }
+            }
+            if (selected) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("保存为默认配置")) ui.saveRequested = true;
+    ImGui::SameLine();
+    if (ImGui::Button("画面调整")) ui.nativePropsRequested = true;
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("打开摄像头驱动自带的属性页");
+
+    const Preset activePreset = MatchPreset(ui.params);
+    const Preset kPresetButtons[] = {Preset::Natural, Preset::Fresh, Preset::Backlight,
+                                     Preset::Original};
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("预设");
+    ImGui::SameLine(88.0f);
+    for (int i = 0; i < 4; ++i) {
+        const Preset p = kPresetButtons[i];
+        const bool active = (activePreset == p);
+        if (active) {
+            ImGui::PushStyleColor(ImGuiCol_Button, theme_.blueB);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, 1));
+        }
+        if (ImGui::Button(PresetLabelZh(p))) {
+            ApplyPreset(p, ui.params);
+            ui.params.bypass = false;
+        }
+        if (active) ImGui::PopStyleColor(2);
+        ImGui::SameLine();
+    }
+    ImGui::Button("按住对比原画");
+    ui.params.bypass = ImGui::IsItemActive();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("按住看未经美颜的原画面，松开恢复");
+    if (ui.params.bypass) {
+        ImGui::SameLine();
+        ImGui::TextColored(theme_.amber, "正在显示原画");
+    }
+
+    ImGui::Spacing();
+    ImGui::TextDisabled("美颜与画质");
+    ImGui::SetNextItemWidth(220.0f * theme_.s);
+    ImGui::SliderFloat("磨皮##smooth", &ui.params.smooth, 0.0f, 10.0f, "%.1f");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(220.0f * theme_.s);
+    ImGui::SliderFloat("美白##white", &ui.params.white, 0.0f, 10.0f, "%.1f");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(220.0f * theme_.s);
+    ImGui::SliderFloat("锐化补偿##sharpen", &ui.params.sharpen, 0.0f, 10.0f, "%.1f");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("磨皮让五官发糊时用它找回细节");
+
+    ImGui::SetNextItemWidth(220.0f * theme_.s);
+    ImGui::SliderFloat("亮度##bright", &ui.params.brightness, -1.0f, 1.0f, "%.2f");
+    ImGui::SameLine();
+    ImGui::Checkbox("水平镜像##mirror", &ui.params.mirror);
+
+    if (ui.pushEnabled) {
+        ImGui::SameLine(520.0f * theme_.s);
+        ImGui::TextColored(ui.pushConnected ? theme_.mintB : theme_.amber, "%s（已发送 %llu 帧）",
+                           ui.pushConnected ? "推流中：客户端已连接" : "推流中：等待客户端连接",
+                           ui.sentFrames);
+    } else {
+        ImGui::SameLine(520.0f * theme_.s);
+        ImGui::TextDisabled("推流已关闭");
+    }

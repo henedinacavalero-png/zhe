@@ -1,0 +1,30 @@
+﻿beauty_vcam_v1 - Stage 0 environment report
+generated: 2026-11-26 18:08:59
+
+[system]
+  OS                               Microsoft Windows 11 企业版 (build 22631) 64-bit
+  Elevated shell                   no (UAC prompt will be needed for camera registration)
+  GPU                              OrayIddDriver Device; GameViewer Virtual Display Adapter; AMD Radeon (TM) Graphics
+  Free space on target drive       152.8 GB
+  Physical camera(s)               HP FHD Camera
+
+[required]
+  [OK  ] git
+         git version 2.55.0.windows.5  (C:\Program Files\Git\cmd\git.exe)
+  [OK  ] CMake
+         cmake version 4.4.4  (C:\Program Files\CMake\bin\cmake.exe)
+  [OK  ] Visual Studio (C++ workload)
+         C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools
+  [OK  ] MSVC cl.exe (x64 + x86)
+         toolset 19.44.35230.0  (x86 target available)
+  [OK  ] MSBuild
+         17.14.60.43110  (C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\MSBuild.exe)
+  [OK  ] Windows SDK
+         10.0.26100.0  dshow.h=True  qedit.h=False  strmiids.lib x64=True x86=True
+
+[summary] 6 passed, 0 missing -> READY
+
+Hints:
+  1. After installing anything, close and reopen the shell so PATH is refreshed.
+  2. Camera registration needs an elevated (Run as administrator) shell.
+  3. Keep every project path pure English with no spaces.

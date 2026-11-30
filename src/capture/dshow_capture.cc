@@ -1,0 +1,800 @@
+// ------------------------------------------------------------------
+// dshow_capture.cc
+//
+// Graph:  camera filter -> SampleGrabber (RGB32) -> Null Renderer
+// Frames arrive on the DirectShow streaming thread; each is copied into a
+// top-down BGRA Frame (DirectShow hands out bottom-up RGB32) and passed to the
+// app callback, which applies back-pressure so no frame is silently dropped.
+//
+// The open sequence deliberately mirrors a minimal, measured-good graph
+// (probe: 30 fps, 29-47 ms arrival deltas). Extra reconfiguration steps are
+// opt-in through environment variables while their effect is being verified.
+// ------------------------------------------------------------------
+#include "capture/dshow_capture.h"
+
+#include <windows.h>
+#include <dshow.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <new>
+
+#include "capture/camera_props.h"
+
+#pragma comment(lib, "strmiids.lib")
+#pragma comment(lib, "quartz.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
+
+// qedit.h is gone from modern SDKs, so the SampleGrabber bits live here.
+// {C1F400A0-3F08-11D3-9F0B-006008039E37}
+static const CLSID CLSID_SampleGrabber = {
+    0xc1f400a0, 0x3f08, 0x11d3, {0x9f, 0x0b, 0x00, 0x60, 0x08, 0x03, 0x9e, 0x37}};
+// {C1F400A4-3F08-11D3-9F0B-006008039E37}
+static const CLSID CLSID_NullRenderer = {
+    0xc1f400a4, 0x3f08, 0x11d3, {0x9f, 0x0b, 0x00, 0x60, 0x08, 0x03, 0x9e, 0x37}};
+// {6B652FFF-11FE-4FCE-92AD-0266B5D7C78F}
+static const IID IID_ISampleGrabber = {
+    0x6b652fff, 0x11fe, 0x4fce, {0x92, 0xad, 0x02, 0x66, 0xb5, 0xd7, 0xc7, 0x8f}};
+
+struct ISampleGrabberX : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE SetOneShot(BOOL oneShot) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetMediaType(const AM_MEDIA_TYPE* pmt) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetConnectedMediaType(AM_MEDIA_TYPE* pmt) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetBufferSamples(BOOL bufferThem) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetCurrentBuffer(long* pcb, long* pb) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetCurrentSample(IMediaSample** ppSample) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetCallback(IUnknown* cb, long which) = 0;
+};
+
+struct ISampleGrabberCBX : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE SampleCB(double sampleTime, IMediaSample* sample) = 0;
+    virtual HRESULT STDMETHODCALLTYPE BufferCB(double sampleTime, BYTE* buffer, long len) = 0;
+};
+
+namespace {
+
+CaptureFormat FormatFromSubtype(const GUID& g) {
+    if (g == MEDIASUBTYPE_MJPG) return CaptureFormat::Mjpeg;
+    if (g == MEDIASUBTYPE_NV12) return CaptureFormat::Nv12;
+    if (g == MEDIASUBTYPE_YUY2) return CaptureFormat::Yuy2;
+    if (g == MEDIASUBTYPE_RGB32) return CaptureFormat::Rgb32;
+    if (g == MEDIASUBTYPE_RGB24) return CaptureFormat::Rgb32;
+    return CaptureFormat::Auto;
+}
+
+std::string Utf8(const WCHAR* w) {
+    if (!w) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string s((size_t)n - 1, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+std::string HrText(HRESULT hr) {
+    char b[48];
+    sprintf_s(b, "0x%08lX", (unsigned long)hr);
+    return b;
+}
+
+int ReadFps(const VIDEOINFOHEADER* vih) {
+    return (vih && vih->AvgTimePerFrame) ? (int)(10000000.0 / (double)vih->AvgTimePerFrame) : 0;
+}
+
+}  // namespace
+
+// ------------------------------------------------------------------
+// Impl
+// ------------------------------------------------------------------
+struct DShowCapture::Impl : public ISampleGrabberCBX {
+    LONG refs = 1;
+
+    IGraphBuilder* graph = nullptr;
+    ICaptureGraphBuilder2* builder = nullptr;
+    IMediaControl* control = nullptr;
+    IBaseFilter* cam = nullptr;
+    IBaseFilter* grabber = nullptr;
+    IBaseFilter* nullRenderer = nullptr;
+    ISampleGrabberX* sg = nullptr;
+
+    std::unique_ptr<CameraProps> props;
+    FrameCallback callback;
+
+    std::mutex mtx;
+    std::mutex readyMtx;
+    std::condition_variable readyCv;
+    bool ready = false;
+    bool failed = false;
+    bool comInitialised = false;
+    bool running = false;
+
+    std::atomic<int> width{0};
+    std::atomic<int> height{0};
+    std::string deviceName;
+    std::string lastError;
+    AppliedCapture applied;
+
+    void SetError(const std::string& msg) {
+        std::lock_guard<std::mutex> lock(readyMtx);
+        lastError = msg;
+    }
+
+    // ---- ISampleGrabberCBX ----
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown) {
+            *ppv = static_cast<ISampleGrabberCBX*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs); }
+    ULONG STDMETHODCALLTYPE Release() override { return InterlockedDecrement(&refs); }
+    HRESULT STDMETHODCALLTYPE SampleCB(double, IMediaSample*) override { return S_OK; }
+
+    HRESULT STDMETHODCALLTYPE BufferCB(double, BYTE* buffer, long len) override {
+        if (!buffer || len <= 0) return S_OK;
+        const int w = width.load();
+        const int h = height.load();
+        if (w <= 0 || h <= 0) return S_OK;
+
+        const size_t rowBytes = (size_t)w * 4;
+        if ((size_t)len < rowBytes * (size_t)h) return S_OK;
+
+        Frame f;
+        f.Allocate(w, h, PixelFormat::BGRA);
+        for (int y = 0; y < h; ++y) {
+            const uint8_t* src = buffer + (size_t)(h - 1 - y) * rowBytes;  // bottom-up
+            std::memcpy(f.data.data() + (size_t)y * rowBytes, src, rowBytes);
+        }
+        f.captureTickMs = (int64_t)GetTickCount64();
+
+        FrameCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            cb = callback;
+        }
+        if (cb) cb(f);
+        return S_OK;
+    }
+
+    void ReleaseGraph() {
+        if (control) {
+            control->Stop();
+            control->Release();
+            control = nullptr;
+        }
+        if (sg) {
+            sg->SetCallback(nullptr, 0);
+            sg->Release();
+            sg = nullptr;
+        }
+        if (grabber) {
+            grabber->Release();
+            grabber = nullptr;
+        }
+        if (nullRenderer) {
+            nullRenderer->Release();
+            nullRenderer = nullptr;
+        }
+        if (cam) {
+            if (props) {
+                props->Detach();
+                props.reset();
+            }
+            cam->Release();
+            cam = nullptr;
+        }
+        if (builder) {
+            builder->Release();
+            builder = nullptr;
+        }
+        if (graph) {
+            graph->Release();
+            graph = nullptr;
+        }
+        running = false;
+        ready = false;
+    }
+};
+
+// ------------------------------------------------------------------
+DShowCapture::DShowCapture() : impl_(new Impl()) {}
+DShowCapture::~DShowCapture() {
+    Stop();
+}
+
+int DShowCapture::EnumerateDevices(std::vector<std::string>& names) {
+    names.clear();
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool uninit = SUCCEEDED(co);
+
+    ICreateDevEnum* devEnum = nullptr;
+    IEnumMoniker* enumMon = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_SystemDeviceEnum, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&devEnum))) &&
+        devEnum) {
+        if (SUCCEEDED(devEnum->CreateClassEnumerator(CLSID_VideoInputDeviceCategory, &enumMon, 0)) &&
+            enumMon) {
+            IMoniker* mon = nullptr;
+            while (enumMon->Next(1, &mon, nullptr) == S_OK && mon) {
+                IPropertyBag* bag = nullptr;
+                if (SUCCEEDED(mon->BindToStorage(nullptr, nullptr, IID_PPV_ARGS(&bag))) && bag) {
+                    VARIANT v;
+                    VariantInit(&v);
+                    if (SUCCEEDED(bag->Read(L"FriendlyName", &v, nullptr)) && v.bstrVal)
+                        names.push_back(Utf8(v.bstrVal));
+                    VariantClear(&v);
+                    bag->Release();
+                }
+                mon->Release();
+            }
+            enumMon->Release();
+        }
+        devEnum->Release();
+    }
+    if (uninit) CoUninitialize();
+    return (int)names.size();
+}
+
+int DShowCapture::EnumerateFormatsForDevice(int deviceIndex, std::vector<NativeFormat>& out) {
+    out.clear();
+
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool uninit = SUCCEEDED(co);
+
+    ICreateDevEnum* devEnum = nullptr;
+    IEnumMoniker* enumMon = nullptr;
+    IMoniker* mon = nullptr;
+    IBaseFilter* cam = nullptr;
+    IGraphBuilder* graph = nullptr;
+    ICaptureGraphBuilder2* builder = nullptr;
+    IPin* pin = nullptr;
+    IAMStreamConfig* config = nullptr;
+
+    do {
+        if (FAILED(CoCreateInstance(CLSID_SystemDeviceEnum, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(&devEnum))) ||
+            !devEnum)
+            break;
+        if (FAILED(devEnum->CreateClassEnumerator(CLSID_VideoInputDeviceCategory, &enumMon, 0)) ||
+            !enumMon)
+            break;
+        for (int i = 0; i <= deviceIndex; ++i) {
+            if (mon) {
+                mon->Release();
+                mon = nullptr;
+            }
+            if (enumMon->Next(1, &mon, nullptr) != S_OK) break;
+        }
+        if (!mon) break;
+        if (FAILED(mon->BindToObject(nullptr, nullptr, IID_PPV_ARGS(&cam))) || !cam) break;
+
+        if (FAILED(CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(&graph))) ||
+            !graph)
+            break;
+        if (FAILED(CoCreateInstance(CLSID_CaptureGraphBuilder2, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(&builder))) ||
+            !builder)
+            break;
+        builder->SetFiltergraph(graph);
+        graph->AddFilter(cam, L"Camera");
+
+        if (FAILED(builder->FindPin(cam, PINDIR_OUTPUT, &PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, TRUE,
+                                    0, &pin)) ||
+            !pin)
+            break;
+        if (FAILED(pin->QueryInterface(IID_PPV_ARGS(&config))) || !config) break;
+
+        int count = 0, size = 0;
+        if (FAILED(config->GetNumberOfCapabilities(&count, &size))) break;
+
+        for (int i = 0; i < count; ++i) {
+            BYTE* caps = new (std::nothrow) BYTE[size > 0 ? size : 1];
+            if (!caps) break;
+            AM_MEDIA_TYPE* pmt = nullptr;
+            if (SUCCEEDED(config->GetStreamCaps(i, &pmt, caps)) && pmt) {
+                if (pmt->pbFormat && pmt->formattype == FORMAT_VideoInfo) {
+                    const VIDEOINFOHEADER* vih = (const VIDEOINFOHEADER*)pmt->pbFormat;
+                    const int w = (int)vih->bmiHeader.biWidth;
+                    const int h = (int)vih->bmiHeader.biHeight;
+                    const int fps = ReadFps(vih);
+                    const CaptureFormat fmt = FormatFromSubtype(pmt->subtype);
+                    auto it = std::find_if(out.begin(), out.end(), [&](const NativeFormat& n) {
+                        return n.width == w && n.height == h;
+                    });
+                    if (it == out.end()) {
+                        NativeFormat n;
+                        n.width = w;
+                        n.height = h;
+                        if (fps > 0) n.fps.push_back(fps);
+                        if (fmt != CaptureFormat::Auto) n.formats.push_back(fmt);
+                        out.push_back(n);
+                    } else {
+                        if (fps > 0 &&
+                            std::find(it->fps.begin(), it->fps.end(), fps) == it->fps.end())
+                            it->fps.push_back(fps);
+                        if (fmt != CaptureFormat::Auto &&
+                            std::find(it->formats.begin(), it->formats.end(), fmt) ==
+                                it->formats.end())
+                            it->formats.push_back(fmt);
+                    }
+                }
+                if (pmt->pbFormat) CoTaskMemFree(pmt->pbFormat);
+                CoTaskMemFree(pmt);
+            }
+            delete[] caps;
+        }
+
+        for (NativeFormat& n : out) {
+            std::sort(n.fps.begin(), n.fps.end());
+            std::sort(n.formats.begin(), n.formats.end(),
+                      [](CaptureFormat a, CaptureFormat b) { return (int)a < (int)b; });
+        }
+        std::sort(out.begin(), out.end(), [](const NativeFormat& a, const NativeFormat& b) {
+            if (a.width != b.width) return a.width > b.width;
+            return a.height > b.height;
+        });
+    } while (false);
+
+    if (config) config->Release();
+    if (pin) pin->Release();
+    if (builder) builder->Release();
+    if (graph) graph->Release();
+    if (cam) cam->Release();
+    if (mon) mon->Release();
+    if (enumMon) enumMon->Release();
+    if (devEnum) devEnum->Release();
+    if (uninit) CoUninitialize();
+    return (int)out.size();
+}
+
+int DShowCapture::EnumerateFormats(std::vector<NativeFormat>& out) const {
+    (void)out;
+    return 0;  // use the static form with a device index
+}
+
+CaptureConfig DShowCapture::Recommend(const std::vector<NativeFormat>& formats) {
+    return RecommendCaptureConfig(formats);
+}
+
+// ------------------------------------------------------------------
+bool DShowCapture::Start(int deviceIndex, int reqWidth, int reqHeight, int reqFps,
+                         FrameCallback callback) {
+    CaptureConfig cfg;
+    cfg.width = reqWidth;
+    cfg.height = reqHeight;
+    cfg.fps = reqFps;
+    return Start(deviceIndex, cfg, std::move(callback));
+}
+
+bool DShowCapture::Start(int deviceIndex, const CaptureConfig& cfg, FrameCallback callback) {
+    Stop();
+    Impl& d = *impl_;
+
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    d.comInitialised = SUCCEEDED(co) || (co == RPC_E_CHANGED_MODE);
+    {
+        std::lock_guard<std::mutex> lock(d.readyMtx);
+        d.ready = false;
+        d.failed = false;
+        d.lastError.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(d.mtx);
+        d.callback = std::move(callback);
+    }
+
+    ICreateDevEnum* devEnum = nullptr;
+    IEnumMoniker* enumMon = nullptr;
+    IMoniker* mon = nullptr;
+
+    do {
+        if (FAILED(CoCreateInstance(CLSID_SystemDeviceEnum, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(&devEnum))) ||
+            !devEnum) {
+            d.SetError("CoCreateInstance(SystemDeviceEnum) failed");
+            break;
+        }
+        if (FAILED(devEnum->CreateClassEnumerator(CLSID_VideoInputDeviceCategory, &enumMon, 0)) ||
+            !enumMon) {
+            d.SetError("no video capture devices");
+            break;
+        }
+        for (int i = 0; i <= deviceIndex; ++i) {
+            if (mon) {
+                mon->Release();
+                mon = nullptr;
+            }
+            if (enumMon->Next(1, &mon, nullptr) != S_OK) break;
+        }
+        if (!mon) {
+            d.SetError("camera index out of range");
+            break;
+        }
+
+        {
+            IPropertyBag* bag = nullptr;
+            if (SUCCEEDED(mon->BindToStorage(nullptr, nullptr, IID_PPV_ARGS(&bag))) && bag) {
+                VARIANT v;
+                VariantInit(&v);
+                if (SUCCEEDED(bag->Read(L"FriendlyName", &v, nullptr)) && v.bstrVal)
+                    d.deviceName = Utf8(v.bstrVal);
+                VariantClear(&v);
+                bag->Release();
+            }
+        }
+
+        if (FAILED(mon->BindToObject(nullptr, nullptr, IID_PPV_ARGS(&d.cam))) || !d.cam) {
+            d.SetError("cannot open camera filter");
+            break;
+        }
+
+        if (FAILED(CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(&d.graph))) ||
+            !d.graph) {
+            d.SetError("cannot create filter graph");
+            break;
+        }
+        if (FAILED(CoCreateInstance(CLSID_CaptureGraphBuilder2, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(&d.builder))) ||
+            !d.builder) {
+            d.SetError("cannot create capture graph builder");
+            break;
+        }
+        d.builder->SetFiltergraph(d.graph);
+        if (FAILED(d.graph->QueryInterface(IID_PPV_ARGS(&d.control))) || !d.control) {
+            d.SetError("no IMediaControl");
+            break;
+        }
+        if (FAILED(d.graph->AddFilter(d.cam, L"Camera"))) {
+            d.SetError("cannot add camera filter");
+            break;
+        }
+
+        // Optional format selection (off by default: see BEAUTY_DSHOW_SETFORMAT).
+        CaptureFormat chosenFormat = CaptureFormat::Auto;
+        if (getenv("BEAUTY_DSHOW_SETFORMAT")) {
+            IPin* pin = nullptr;
+            if (SUCCEEDED(d.builder->FindPin(d.cam, PINDIR_OUTPUT, &PIN_CATEGORY_CAPTURE,
+                                             &MEDIATYPE_Video, TRUE, 0, &pin)) &&
+                pin) {
+                IAMStreamConfig* sc = nullptr;
+                if (SUCCEEDED(pin->QueryInterface(IID_PPV_ARGS(&sc))) && sc) {
+                    int count = 0, size = 0;
+                    if (SUCCEEDED(sc->GetNumberOfCapabilities(&count, &size))) {
+                        for (int i = 0; i < count; ++i) {
+                            BYTE* caps = new (std::nothrow) BYTE[size > 0 ? size : 1];
+                            if (!caps) break;
+                            AM_MEDIA_TYPE* pmt = nullptr;
+                            if (SUCCEEDED(sc->GetStreamCaps(i, &pmt, caps)) && pmt) {
+                                if (pmt->pbFormat && pmt->formattype == FORMAT_VideoInfo) {
+                                    const VIDEOINFOHEADER* vih = (const VIDEOINFOHEADER*)pmt->pbFormat;
+                                    const int w = (int)vih->bmiHeader.biWidth;
+                                    const int h = (int)vih->bmiHeader.biHeight;
+                                    const int fps = ReadFps(vih);
+                                    const CaptureFormat f = FormatFromSubtype(pmt->subtype);
+                                    const bool sizeOk = (w == cfg.width && h == cfg.height);
+                                    const bool fmtOk = (cfg.format == CaptureFormat::Auto)
+                                                           ? (f != CaptureFormat::Auto)
+                                                           : (f == cfg.format);
+                                    if (sizeOk && fmtOk && fps >= 15 && sc->SetFormat(pmt) == S_OK) {
+                                        chosenFormat = f;
+                                        d.applied.width = w;
+                                        d.applied.height = h;
+                                        d.applied.fpsNum = fps;
+                                        if (pmt->pbFormat) CoTaskMemFree(pmt->pbFormat);
+                                        CoTaskMemFree(pmt);
+                                        delete[] caps;
+                                        break;
+                                    }
+                                }
+                                if (pmt->pbFormat) CoTaskMemFree(pmt->pbFormat);
+                                CoTaskMemFree(pmt);
+                            }
+                            delete[] caps;
+                        }
+                    }
+                    sc->Release();
+                }
+                pin->Release();
+            }
+        }
+
+        if (FAILED(CoCreateInstance(CLSID_SampleGrabber, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(&d.grabber))) ||
+            !d.grabber) {
+            d.SetError("SampleGrabber unavailable");
+            break;
+        }
+        if (FAILED(d.grabber->QueryInterface(IID_ISampleGrabber, (void**)&d.sg)) || !d.sg) {
+            d.SetError("ISampleGrabber unavailable");
+            break;
+        }
+        if (FAILED(d.graph->AddFilter(d.grabber, L"Grabber"))) {
+            d.SetError("cannot add grabber");
+            break;
+        }
+
+        AM_MEDIA_TYPE mt = {};
+        mt.majortype = MEDIATYPE_Video;
+        mt.subtype = MEDIASUBTYPE_RGB32;
+        mt.formattype = FORMAT_VideoInfo;
+        d.sg->SetMediaType(&mt);
+        d.sg->SetBufferSamples(FALSE);
+
+        if (FAILED(CoCreateInstance(CLSID_NullRenderer, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(&d.nullRenderer))) ||
+            !d.nullRenderer) {
+            d.SetError("NullRenderer unavailable");
+            break;
+        }
+        d.graph->AddFilter(d.nullRenderer, L"Null");
+
+        HRESULT hr = d.builder->RenderStream(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, d.cam,
+                                             d.grabber, d.nullRenderer);
+        if (FAILED(hr)) {
+            d.SetError("RenderStream failed " + HrText(hr));
+            break;
+        }
+
+        AM_MEDIA_TYPE conn = {};
+        if (SUCCEEDED(d.sg->GetConnectedMediaType(&conn)) && conn.pbFormat &&
+            conn.formattype == FORMAT_VideoInfo) {
+            const VIDEOINFOHEADER* vih = (const VIDEOINFOHEADER*)conn.pbFormat;
+            d.width.store((int)vih->bmiHeader.biWidth);
+            d.height.store((int)vih->bmiHeader.biHeight);
+            d.applied.width = (int)vih->bmiHeader.biWidth;
+            d.applied.height = (int)vih->bmiHeader.biHeight;
+            d.applied.fpsNum = ReadFps(vih) > 0 ? ReadFps(vih) : cfg.fps;
+            d.applied.fpsDen = 1;
+            if (conn.pbFormat) CoTaskMemFree(conn.pbFormat);
+        }
+        if (d.width.load() <= 0 || d.height.load() <= 0) {
+            d.width.store(cfg.width);
+            d.height.store(cfg.height);
+            d.applied.width = cfg.width;
+            d.applied.height = cfg.height;
+        }
+        d.applied.format =
+            chosenFormat == CaptureFormat::Auto ? CaptureFormat::Mjpeg : chosenFormat;
+        d.applied.note = "dshow";
+        d.applied.fellBack =
+            (d.applied.width != cfg.width) || (d.applied.height != cfg.height);
+
+        // Hardware controls: filter or capture pin, whichever exposes them.
+        {
+            IPin* pin = nullptr;
+            const bool skipProps = getenv("BEAUTY_VCAM_NO_PROPS") != nullptr;
+            if (SUCCEEDED(d.builder->FindPin(d.cam, PINDIR_OUTPUT, &PIN_CATEGORY_CAPTURE,
+                                             &MEDIATYPE_Video, TRUE, 0, &pin)) &&
+                pin) {
+                if (!skipProps) {
+                    d.props.reset(new CameraProps());
+                    if (!d.props->Attach(d.cam, pin)) {
+                        printf("[CAM][WARN] DShow: no hardware control interface\n");
+                        fflush(stdout);
+                    }
+                }
+                pin->Release();
+            } else if (!skipProps) {
+                d.props.reset(new CameraProps());
+                d.props->Attach(d.cam, nullptr);
+            }
+        }
+
+        hr = d.sg->SetCallback(static_cast<ISampleGrabberCBX*>(&d), 1);  // 1 = BufferCB
+        if (FAILED(hr)) {
+            d.SetError("SetCallback failed " + HrText(hr));
+            break;
+        }
+
+        hr = d.control->Run();
+        if (FAILED(hr)) {
+            d.SetError("graph Run failed " + HrText(hr));
+            break;
+        }
+
+        d.running = true;
+        {
+            std::lock_guard<std::mutex> lock(d.readyMtx);
+            d.ready = true;
+        }
+        d.readyCv.notify_all();
+
+        if (mon) mon->Release();
+        if (enumMon) enumMon->Release();
+        if (devEnum) devEnum->Release();
+        return true;
+    } while (false);
+
+    if (mon) mon->Release();
+    if (enumMon) enumMon->Release();
+    if (devEnum) devEnum->Release();
+    d.ReleaseGraph();
+    {
+        std::lock_guard<std::mutex> lock(d.readyMtx);
+        d.failed = true;
+    }
+    d.readyCv.notify_all();
+    if (d.comInitialised) {
+        CoUninitialize();
+        d.comInitialised = false;
+    }
+    return false;
+}
+
+bool DShowCapture::WaitReady(int timeoutMs) {
+    std::unique_lock<std::mutex> lock(impl_->readyMtx);
+    impl_->readyCv.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+                            [this] { return impl_->ready || impl_->failed; });
+    return impl_->ready;
+}
+
+void DShowCapture::Stop() {
+    Impl& d = *impl_;
+    if (d.graph || d.cam) d.ReleaseGraph();
+    {
+        std::lock_guard<std::mutex> lock(d.readyMtx);
+        d.ready = false;
+        d.failed = false;
+    }
+    if (d.comInitialised) {
+        CoUninitialize();
+        d.comInitialised = false;
+    }
+}
+
+int DShowCapture::Width() const {
+    return impl_->width.load();
+}
+int DShowCapture::Height() const {
+    return impl_->height.load();
+}
+const std::string& DShowCapture::DeviceName() const {
+    return impl_->deviceName;
+}
+const std::string& DShowCapture::LastError() const {
+    return impl_->lastError;
+}
+CameraProps* DShowCapture::Props() {
+    return impl_->props.get();
+}
+const AppliedCapture& DShowCapture::Applied() const {
+    return impl_->applied;
+}
+
+// ------------------------------------------------------------------
+// Diagnostic raw probe: exactly the minimal graph that measured 30 fps on this
+// camera. If this is fast inside beauty_vcam.exe while DShowCapture is slow,
+// the difference is in the wrapper, not the process.
+// ------------------------------------------------------------------
+namespace {
+struct RawCb : public ISampleGrabberCBX {
+    std::vector<double>* deltas = nullptr;
+    double* last = nullptr;
+    LARGE_INTEGER* freq = nullptr;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown) {
+            *ppv = static_cast<ISampleGrabberCBX*>(this);
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 2; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE SampleCB(double, IMediaSample*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE BufferCB(double, BYTE*, long) override {
+        LARGE_INTEGER pc;
+        QueryPerformanceCounter(&pc);
+        const double now = (double)pc.QuadPart * 1000.0 / (double)freq->QuadPart;
+        if (*last > 0 && deltas->size() < 24) deltas->push_back(now - *last);
+        *last = now;
+        return S_OK;
+    }
+};
+}  // namespace
+
+int DShowRawProbe(int deviceIndex, int seconds) {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    ICreateDevEnum* devEnum = nullptr;
+    CoCreateInstance(CLSID_SystemDeviceEnum, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&devEnum));
+    IEnumMoniker* enumMon = nullptr;
+    devEnum->CreateClassEnumerator(CLSID_VideoInputDeviceCategory, &enumMon, 0);
+    IMoniker* mon = nullptr;
+    for (int i = 0; i <= deviceIndex; ++i) {
+        if (mon) {
+            mon->Release();
+            mon = nullptr;
+        }
+        if (!enumMon || enumMon->Next(1, &mon, nullptr) != S_OK) break;
+    }
+    if (!mon) return 2;
+
+    IBaseFilter* cam = nullptr;
+    mon->BindToObject(nullptr, nullptr, IID_PPV_ARGS(&cam));
+    mon->Release();
+    if (enumMon) enumMon->Release();
+    if (devEnum) devEnum->Release();
+    if (!cam) return 3;
+
+    IGraphBuilder* graph = nullptr;
+    CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&graph));
+    ICaptureGraphBuilder2* builder = nullptr;
+    CoCreateInstance(CLSID_CaptureGraphBuilder2, nullptr, CLSCTX_INPROC_SERVER,
+                     IID_PPV_ARGS(&builder));
+    IMediaControl* control = nullptr;
+    graph->QueryInterface(IID_PPV_ARGS(&control));
+    builder->SetFiltergraph(graph);
+    graph->AddFilter(cam, L"Camera");
+
+    IBaseFilter* grabber = nullptr;
+    CoCreateInstance(CLSID_SampleGrabber, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&grabber));
+    ISampleGrabberX* sg = nullptr;
+    grabber->QueryInterface(IID_ISampleGrabber, (void**)&sg);
+    graph->AddFilter(grabber, L"Grabber");
+
+    AM_MEDIA_TYPE mt = {};
+    mt.majortype = MEDIATYPE_Video;
+    mt.subtype = MEDIASUBTYPE_RGB32;
+    mt.formattype = FORMAT_VideoInfo;
+    sg->SetMediaType(&mt);
+    sg->SetBufferSamples(FALSE);
+
+    IBaseFilter* nullR = nullptr;
+    CoCreateInstance(CLSID_NullRenderer, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&nullR));
+    graph->AddFilter(nullR, L"Null");
+
+    HRESULT hr = builder->RenderStream(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, cam, grabber, nullR);
+    printf("[raw] RenderStream hr=0x%08lX\n", (unsigned long)hr);
+    if (FAILED(hr)) return 4;
+
+    AM_MEDIA_TYPE conn = {};
+    if (SUCCEEDED(sg->GetConnectedMediaType(&conn)) && conn.pbFormat) {
+        const VIDEOINFOHEADER* vih = (const VIDEOINFOHEADER*)conn.pbFormat;
+        printf("[raw] connected %ldx%ld %.1f fps\n", vih->bmiHeader.biWidth,
+               vih->bmiHeader.biHeight, vih->AvgTimePerFrame ? 1e7 / vih->AvgTimePerFrame : 0.0);
+        CoTaskMemFree(conn.pbFormat);
+    }
+
+    std::vector<double> deltas;
+    double last = -1;
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    RawCb cb;
+    cb.deltas = &deltas;
+    cb.last = &last;
+    cb.freq = &freq;
+    sg->SetCallback(reinterpret_cast<IUnknown*>(static_cast<ISampleGrabberCBX*>(&cb)), 1);
+
+    control->Run();
+    Sleep((DWORD)seconds * 1000);
+    control->Stop();
+
+    printf("[raw] deltas(ms):");
+    for (double v : deltas) printf(" %.0f", v);
+    printf("\n");
+    fflush(stdout);
+
+    sg->SetCallback(nullptr, 0);
+    sg->Release();
+    grabber->Release();
+    nullR->Release();
+    control->Release();
+    builder->Release();
+    graph->Release();
+    cam->Release();
+    CoUninitialize();
+    return deltas.empty() ? 5 : 0;
+}

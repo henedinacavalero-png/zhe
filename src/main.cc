@@ -1,0 +1,2177 @@
+// ------------------------------------------------------------------
+// main.cc - beauty virtual camera
+//   camera (MF) -> optional pre-processor hook -> GPUPixel beauty
+//   -> DirectShow Softcam  (+ ImGui control panel / tray)
+// ------------------------------------------------------------------
+#define NOMINMAX
+#include <windows.h>
+#include <psapi.h>
+#include <shellapi.h>
+#include <shlwapi.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "beauty/beauty_engine.h"
+#include "capture/dshow_capture.h"
+#include "capture/mf_capture.h"
+#include "capture/native_props.h"
+#include "config.h"
+#include "frame_pipeline.h"
+#include "log.h"
+#include "sender/softcam_sink.h"
+#include "ui/preview_window.h"
+#include "face/face_tracker.h"
+
+namespace {
+
+std::string ExeDir() {
+    char buf[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    PathRemoveFileSpecA(buf);
+    return std::string(buf);
+}
+
+double NowMs() {
+    using namespace std::chrono;
+    return (double)duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count() / 1000.0;
+}
+
+double PrivateBytesMB() {
+    PROCESS_MEMORY_COUNTERS_EX pmc = {};
+    pmc.cb = sizeof(pmc);
+    if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pmc, sizeof(pmc))) {
+        return pmc.PrivateUsage / (1024.0 * 1024.0);
+    }
+    return -1.0;
+}
+
+// GPUPixel returns a top-down RGBA buffer. A BMP stores rows bottom-up, so we
+// walk the source rows in reverse and swap R<->B while writing.
+bool SaveSnapshotBmp(const char* path, const uint8_t* rgba, int width, int height) {
+    if (!rgba || width <= 0 || height <= 0) return false;
+
+    const int rowBytes = width * 4;
+    const uint32_t pixelBytes = (uint32_t)rowBytes * (uint32_t)height;
+    const uint32_t fileSize = 54 + pixelBytes;
+
+    uint8_t header[54] = {};
+    header[0] = 'B';
+    header[1] = 'M';
+    memcpy(header + 2, &fileSize, 4);
+    const uint32_t offset = 54;
+    memcpy(header + 10, &offset, 4);
+    const uint32_t dibSize = 40;
+    memcpy(header + 14, &dibSize, 4);
+    memcpy(header + 18, &width, 4);
+    memcpy(header + 22, &height, 4);
+    const uint16_t planes = 1;
+    memcpy(header + 26, &planes, 2);
+    const uint16_t bpp = 32;
+    memcpy(header + 28, &bpp, 2);
+    memcpy(header + 34, &pixelBytes, 4);
+
+    FILE* f = nullptr;
+    if (fopen_s(&f, path, "wb") != 0 || !f) return false;
+    fwrite(header, 1, sizeof(header), f);
+
+    std::vector<uint8_t> row((size_t)rowBytes);
+    for (int y = height - 1; y >= 0; --y) {
+        const uint8_t* src = rgba + (size_t)y * rowBytes;
+        for (int x = 0; x < width; ++x) {
+            row[(size_t)x * 4 + 0] = src[(size_t)x * 4 + 2];
+            row[(size_t)x * 4 + 1] = src[(size_t)x * 4 + 1];
+            row[(size_t)x * 4 + 2] = src[(size_t)x * 4 + 0];
+            row[(size_t)x * 4 + 3] = 0xFF;
+        }
+        fwrite(row.data(), 1, row.size(), f);
+    }
+    fclose(f);
+    return true;
+}
+
+// Resolved once in main(): capture-side configuration (may differ from the
+// output size once 4:3 cropping lands in stage 2).
+CaptureConfig g_capCfg;
+
+// DirectShow needs its apartment pumped: without it the graph delivers frames
+// in bursts (measured 15 frames per ~450 ms) instead of evenly every 33 ms.
+void PumpMessages() {
+    MSG msg;
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+// Capture backend. DirectShow is the default: Media Foundation hands frames
+// over from this UVC camera in ~500 ms batches (measured), which forces either
+// 0.5 s of buffering or a stuttering picture, while DirectShow delivers every
+// 30-32 ms. MF stays available as a fallback.
+enum class CaptureBackend { Auto, Mf, DShow };
+// Default stays on Media Foundation for now: the DirectShow backend is
+// implemented (see DShowCapture) but inside this process it currently delivers
+// ~2 fps while the identical standalone graph reaches 30 fps, so it is not
+// ready to be the default. Enable with --capture-backend=dshow while debugging.
+CaptureBackend g_backend = CaptureBackend::Mf;
+
+bool UseDShow() {
+    return g_backend != CaptureBackend::Mf;
+}
+
+std::unique_ptr<ICaptureSource> CreateCaptureSource() {
+    if (UseDShow()) return std::unique_ptr<ICaptureSource>(new DShowCapture());
+    return std::unique_ptr<ICaptureSource>(new MfCapture());
+}
+
+int EnumerateCaptureDevices(std::vector<std::string>& names) {
+    return UseDShow() ? DShowCapture::EnumerateDevices(names) : MfCapture::EnumerateDevices(names);
+}
+
+int EnumerateFormatsSelected(int deviceIndex, std::vector<NativeFormat>& out) {
+    return UseDShow() ? DShowCapture::EnumerateFormatsForDevice(deviceIndex, out)
+                      : MfCapture::EnumerateFormatsForDevice(deviceIndex, out);
+}
+// DirectShow and Media Foundation enumerate devices in different orders
+// (DirectShow lists SplitCam's virtual camera first here), so an empty config
+// must not simply mean "index 0". Virtual cameras are skipped when no name is
+// configured.
+bool LooksVirtual(const std::string& name) {
+    static const char* kMarkers[] = {"splitcam", "obs",     "virtual", "yy",
+                                     "webcast",   "softcam", "vcam",    "manycam"};
+    std::string lower;
+    lower.reserve(name.size());
+    for (char c : name) lower += (char)tolower((unsigned char)c);
+    for (const char* m : kMarkers) {
+        if (lower.find(m) != std::string::npos) return true;
+    }
+    return false;
+}
+
+// Frame rate actually negotiated with the camera. The UI, the sink pacing and
+// the status line all use this instead of the configured value, so a device
+// that offers 60 fps runs at 60 while this one (30 max) stays at 30.
+int EffectiveFps(const ICaptureSource& capture, int fallback) {
+    const AppliedCapture& ap = capture.Applied();
+    if (ap.fpsNum > 0 && ap.fpsDen > 0) {
+        const int f = ap.fpsNum / ap.fpsDen;
+        if (f >= 5 && f <= 240) return f;
+    }
+    return fallback > 0 ? fallback : 30;
+}
+// ------------------------------------------------------------------
+// --engine-color-probe: feed a pure red frame through the real pipeline and
+// print the byte order of the readback buffer. This settles whether the engine
+// hands us RGBA or BGRA, which decides how the preview texture must be filled.
+// ------------------------------------------------------------------
+int RunEngineColorProbe(const std::string& root) {
+    BeautyEngine engine;
+    if (!engine.Init(root)) {
+        printf("[engcolor] FAIL engine init: %s\n", engine.LastError().c_str());
+        return 1;
+    }
+
+    Frame in;
+    // 640x480 matches the working --beauty-probe size; tiny frames upset the
+    // GPUPixel framebuffer pool.
+    in.Allocate(640, 480, PixelFormat::BGRA);
+    for (int y = 0; y < in.height; ++y) {
+        uint8_t* row = in.data.data() + (size_t)y * in.stride;
+        for (int x = 0; x < in.width; ++x) {
+            uint8_t* p = row + (size_t)x * 4;
+            p[0] = 0;    // B
+            p[1] = 0;    // G
+            p[2] = 255;  // R
+            p[3] = 255;  // A
+        }
+    }
+
+    printf("[engcolor] frame %dx%d, calling Process\n", in.width, in.height);
+    fflush(stdout);
+    BeautyParams params;
+    params.smooth = 0.0f;
+    params.white = 0.0f;
+    params.brightness = 0.0f;
+    params.sharpen = 0.0f;
+    if (!engine.Process(in, params)) {
+        printf("[engcolor] FAIL process: %s\n", engine.LastError().c_str());
+        return 2;
+    }
+
+    const uint8_t* o = engine.Output();
+    if (!o) {
+        printf("[engcolor] FAIL no output buffer\n");
+        return 2;
+    }
+    printf("[engcolor] readback first pixel = B?%u G?%u R?%u A?%u  (bytes %u %u %u %u)\n", o[0],
+           o[1], o[2], o[3], o[0], o[1], o[2], o[3]);
+    const char* verdict = (o[0] > 200 && o[2] < 50)   ? "BGRA (red in byte 0)"
+                          : (o[2] > 200 && o[0] < 50) ? "RGBA (red in byte 2)"
+                                                      : "unexpected (no clean red channel)";
+    printf("[engcolor] verdict: %s\n", verdict);
+    fflush(stdout);
+    engine.Shutdown();
+    return 0;
+}
+// Locates the standalone property-sheet helper: next to the exe in the green
+// package (tools\) or in the development tools\bin folder.
+std::string FindPropertyTool() {
+    char buf[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    PathRemoveFileSpecA(buf);
+    const std::string dir = buf;
+    const char* candidates[] = {"\\tools\\show_cam_props.exe", "\\show_cam_props.exe",
+                                "\\..\\..\\..\\tools\\bin\\show_cam_props.exe"};
+    for (const char* c : candidates) {
+        const std::string p = dir + c;
+        if (GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
+    }
+    return {};
+}
+// Re-read every supported property so the UI reflects changes made in the
+// driver's own property sheet.
+int CapturePropsRefresh(CameraProps* props) {
+    if (!props) return -1;
+    int n = 0;
+    for (int i = 0; i < static_cast<int>(CamProp::Count); ++i) {
+        const CameraPropInfo& info = props->Info(static_cast<CamProp>(i));
+        if (!info.supported) continue;
+        long v = 0;
+        bool a = false;
+        if (props->ReadValue(static_cast<CamProp>(i), v, a)) ++n;
+    }
+    return n;
+}
+
+// This HP camera exposes "low light compensation"; when it is on, the driver
+// pushes the exposure to its longest value and the sensor really produces only
+// ~3 distinct frames per second while the stream still claims 30 fps. The
+// picture judders and is badly overexposed (measured luma 248 vs 155).
+// Turning it off restores 30 real fps with auto exposure still enabled.
+void ApplyFrameRateSafeDefaults(CameraProps* props, const char* where) {
+    if (!props) return;
+    const CameraPropInfo& ll = props->Info(CamProp::LowLight);
+    if (ll.supported && ll.writable && ll.currentValue != 0) {
+        if (props->SetValue(CamProp::LowLight, 0, false)) {
+            printf("[CAM] low-light compensation disabled at %s (it forces long exposures: ~3 fps)\n",
+                   where);
+            fflush(stdout);
+            Logf("[CAM] low-light compensation disabled at %s", where);
+        }
+    }
+}
+int ResolveDeviceIndex(const std::vector<std::string>& names, const std::string& wanted) {
+    if (!wanted.empty()) {
+        for (int i = 0; i < (int)names.size(); ++i) {
+            if (names[i] == wanted) return i;
+        }
+    }
+    for (int i = 0; i < (int)names.size(); ++i) {
+        if (!LooksVirtual(names[i])) return i;
+    }
+    return 0;
+}
+
+int RunListFormats(int deviceIndex) {
+    std::vector<std::string> devices;
+    EnumerateCaptureDevices(devices);
+    if (deviceIndex < 0 || deviceIndex >= (int)devices.size()) {
+        printf("[formats] FAIL device index %d out of range (%d found)\n", deviceIndex,
+               (int)devices.size());
+        return 2;
+    }
+
+    std::vector<NativeFormat> formats;
+    const int groups = EnumerateFormatsSelected(deviceIndex, formats);
+    if (groups <= 0) {
+        printf("[formats] FAIL no native media types for device[%d] (camera busy?)\n", deviceIndex);
+        return 3;
+    }
+
+    const CaptureConfig rec = RecommendCaptureConfig(formats);
+    printf("[formats] device[%d] %s\n", deviceIndex, devices[deviceIndex].c_str());
+    printf("[formats] %d resolution group(s)\n", groups);
+    for (const NativeFormat& f : formats) {
+        printf("  %4dx%-4d  fps:", f.width, f.height);
+        for (int fps : f.fps) printf(" %d", fps);
+        printf("   formats:");
+        for (CaptureFormat cf : f.formats) printf(" %s", CaptureFormatKey(cf));
+        if (f.width == rec.width && f.height == rec.height)
+            printf("   <- recommended (%s@%d)", CaptureFormatKey(rec.format), rec.fps);
+        printf("\n");
+    }
+    printf("[formats] recommended: %dx%d %s @%d\n", rec.width, rec.height,
+           CaptureFormatKey(rec.format), rec.fps);
+    fflush(stdout);
+    return 0;
+}
+
+// ------------------------------------------------------------------
+// --capture-check: one capture session, steady-state frame rate.
+// Exit codes: 0 fps>=24, 3 too slow, 2 open failure.
+// ------------------------------------------------------------------
+int RunCaptureCheck(int deviceIndex, int seconds) {
+    auto captureOwned = CreateCaptureSource();
+    ICaptureSource& capture = *captureOwned;
+    Frame latest;
+    bool hasNew = false;
+    std::mutex m;
+    std::condition_variable cvFree;
+    std::atomic<uint64_t> frames{0};
+    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+    capture.Start(deviceIndex, g_capCfg, [&](Frame& f) {
+        std::unique_lock<std::mutex> lk(m);
+        cvFree.wait_for(lk, std::chrono::milliseconds(200), [&] { return !hasNew; });
+        latest = std::move(f);
+        hasNew = true;
+        frames.fetch_add(1);
+        SetEvent(ev);
+    });
+    if (!capture.WaitReady(10000)) {
+        printf("[capcheck] FAIL open: %s\n", capture.LastError().c_str());
+        CloseHandle(ev);
+        return 2;
+    }
+
+    // wait for the first frame, then let it settle for a second
+    const double w0 = NowMs();
+    while (NowMs() - w0 < 10000.0 && frames.load() == 0) {
+        WaitForSingleObject(ev, 10);
+        std::lock_guard<std::mutex> lk(m);
+        if (hasNew) {
+            hasNew = false;
+            cvFree.notify_one();
+        }
+    }
+    const double t0 = NowMs();
+    const uint64_t base = frames.load();
+    while (NowMs() - t0 < seconds * 1000.0) {
+        WaitForSingleObject(ev, 10);
+        std::lock_guard<std::mutex> lk(m);
+        if (hasNew) {
+            hasNew = false;
+            cvFree.notify_one();
+        }
+    }
+    const double sec = (NowMs() - t0) / 1000.0;
+    const uint64_t got = frames.load() - base;
+    const double fps = sec > 0.0 ? got / sec : 0.0;
+    const AppliedCapture& ap = capture.Applied();
+    capture.Stop();
+    CloseHandle(ev);
+
+    const bool ok = fps >= 24.0;
+    printf("[capcheck] %s %dx%d  frames=%llu in %.1fs -> %.1f fps  %s\n",
+           CaptureFormatKey(ap.format), ap.width, ap.height, (unsigned long long)got, sec, fps,
+           ok ? "PASS" : "FAIL");
+    fflush(stdout);
+    return ok ? 0 : 3;
+}
+
+// ------------------------------------------------------------------
+// --test-capture-modes: each mode is opened in its OWN child process.
+// This UVC device does not survive close->reopen inside one process (the
+// second open delivers a single burst and stalls), so hot switching is
+// deferred to stage 3 and the modes are validated the only way that works.
+// ------------------------------------------------------------------
+int RunTestCaptureModes(int deviceIndex) {
+    struct Step {
+        int w, h;
+        CaptureFormat fmt;
+        const char* name;
+    };
+    const Step steps[] = {{1920, 1080, CaptureFormat::Mjpeg, "1080p MJPEG"},
+                          {1280, 720, CaptureFormat::Mjpeg, "720p MJPEG"},
+                          {1920, 1080, CaptureFormat::Mjpeg, "1080p MJPEG"}};
+
+    char exe[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, exe, MAX_PATH);
+
+    int fail = 0;
+    for (int round = 1; round <= 3; ++round) {
+        for (const Step& s : steps) {
+            char cmd[1024];
+            sprintf_s(cmd, "\"%s\" --capture-check --device=%d --size=%dx%d --cap-format=%s --seconds=5",
+                      exe, deviceIndex, s.w, s.h, CaptureFormatKey(s.fmt));
+
+            STARTUPINFOA si = {};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi = {};
+            if (!CreateProcessA(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+                printf("[switch] r%d %-10s FAIL spawn (error %lu)\n", round, s.name, GetLastError());
+                ++fail;
+                continue;
+            }
+            const DWORD w = WaitForSingleObject(pi.hProcess, 40000);
+            DWORD code = 1;
+            GetExitCodeProcess(pi.hProcess, &code);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+
+            const bool ok = (w == WAIT_OBJECT_0) && (code == 0);
+            printf("[switch] r%d %-10s child exit=%lu -> %s\n", round, s.name,
+                   (unsigned long)code, ok ? "OK" : "FAIL");
+            fflush(stdout);
+            if (!ok) ++fail;
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+    }
+
+    printf("[switch] RESULT: %s (%d failure(s))\n", fail == 0 ? "PASS" : "FAIL", fail);
+    fflush(stdout);
+    return fail == 0 ? 0 : 3;
+}
+
+namespace {
+
+struct LumaStats {
+    double p1 = 0.0;
+    double p99 = 0.0;
+    double mean = 0.0;
+};
+
+LumaStats FrameLuma(const Frame& f) {
+    int hist[256] = {};
+    long long n = 0;
+    double sum = 0.0;
+    for (int y = 0; y < f.height; y += 3) {
+        const uint8_t* row = f.data.data() + (size_t)y * f.stride;
+        for (int x = 0; x < f.width; x += 3) {
+            const uint8_t* p = row + (size_t)x * 4;
+            const int l = (p[0] * 114 + p[1] * 587 + p[2] * 299) / 1000;
+            ++hist[l];
+            sum += l;
+            ++n;
+        }
+    }
+    if (n == 0) return {};
+    auto pct = [&](double q) {
+        const long long target = (long long)(n * q);
+        long long acc = 0;
+        for (int i = 0; i < 256; ++i) {
+            acc += hist[i];
+            if (acc >= target) return (double)i;
+        }
+        return 255.0;
+    };
+    LumaStats s;
+    s.p1 = pct(0.01);
+    s.p99 = pct(0.99);
+    s.mean = sum / (double)n;
+    return s;
+}
+
+}  // namespace
+
+// ------------------------------------------------------------------
+// --capture-cadence: pure capture, no GPUPixel and no softcam. Tells a
+// camera/MF problem apart from GPU or push-side contention.
+// ------------------------------------------------------------------
+// ------------------------------------------------------------------
+// --face-probe [--seconds=5]: measure detection rate, landmark validity,
+// inference cost and One-Euro jitter suppression on the live camera.
+// ------------------------------------------------------------------
+// Minimal 24/32-bit BMP loader for --face-probe --image=. Returns BGRA.
+static bool LoadBmpBgra(const std::string& path, std::vector<uint8_t>& out, int& w, int& h,
+                        int& stride) {
+    FILE* fp = nullptr;
+    if (fopen_s(&fp, path.c_str(), "rb") != 0 || !fp) return false;
+    uint8_t hdr[54] = {};
+    if (fread(hdr, 1, 54, fp) != 54 || hdr[0] != 0x42 || hdr[1] != 0x4D) { fclose(fp); return false; }
+    const int32_t bw = *(int32_t*)(hdr + 18);
+    const int32_t bhRaw = *(int32_t*)(hdr + 22);
+    const uint16_t bpp = *(uint16_t*)(hdr + 28);
+    const uint32_t off = *(uint32_t*)(hdr + 10);
+    if (bw <= 0 || bhRaw == 0 || (bpp != 24 && bpp != 32)) { fclose(fp); return false; }
+    const bool topDown = bhRaw < 0;
+    const int32_t ah = topDown ? -bhRaw : bhRaw;
+    const int srcStride = ((bw * (bpp / 8)) + 3) & ~3;
+    std::vector<uint8_t> src((size_t)srcStride * ah);
+    if (fseek(fp, (long)off, SEEK_SET) != 0 ||
+        fread(src.data(), 1, src.size(), fp) != src.size()) { fclose(fp); return false; }
+    fclose(fp);
+    w = bw;
+    h = ah;
+    stride = bw * 4;
+    out.assign((size_t)stride * ah, 0);
+    for (int y = 0; y < ah; ++y) {
+        const int sy = topDown ? y : (ah - 1 - y);
+        const uint8_t* s = src.data() + (size_t)sy * srcStride;
+        uint8_t* d = out.data() + (size_t)y * stride;
+        for (int x = 0; x < bw; ++x) {
+            d[x * 4 + 0] = s[x * (bpp / 8) + 0];
+            d[x * 4 + 1] = s[x * (bpp / 8) + 1];
+            d[x * 4 + 2] = s[x * (bpp / 8) + 2];
+            d[x * 4 + 3] = 255;
+        }
+    }
+    return true;
+}
+
+static bool SaveBmpBgra(const std::string& path, const std::vector<uint8_t>& img, int w, int h,
+                        int stride) {
+    FILE* fp = nullptr;
+    if (fopen_s(&fp, path.c_str(), "wb") != 0 || !fp) return false;
+    const int rowBytes = (w * 3 + 3) & ~3;
+    const uint32_t dataSize = (uint32_t)rowBytes * h;
+    uint8_t hdr[54] = {};
+    hdr[0] = 0x42; hdr[1] = 0x4D;
+    const uint32_t fileSize = 54 + dataSize;
+    memcpy(hdr + 2, &fileSize, 4);
+    const uint32_t off = 54;
+    memcpy(hdr + 10, &off, 4);
+    const uint32_t biSize = 40;
+    memcpy(hdr + 14, &biSize, 4);
+    memcpy(hdr + 18, &w, 4);
+    memcpy(hdr + 22, &h, 4);
+    const uint16_t planes = 1, bpp = 24;
+    memcpy(hdr + 26, &planes, 2);
+    memcpy(hdr + 28, &bpp, 2);
+    memcpy(hdr + 34, &dataSize, 4);
+    fwrite(hdr, 1, 54, fp);
+    std::vector<uint8_t> row(rowBytes, 0);
+    for (int y = h - 1; y >= 0; --y) {
+        for (int x = 0; x < w; ++x) {
+            const uint8_t* q = img.data() + (size_t)y * stride + (size_t)x * 4;
+            row[x * 3 + 0] = q[0];
+            row[x * 3 + 1] = q[1];
+            row[x * 3 + 2] = q[2];
+        }
+        fwrite(row.data(), 1, rowBytes, fp);
+    }
+    fclose(fp);
+    return true;
+}
+
+// --face-probe --image=<bmp>: deterministic single-image check (no camera).
+int RunFaceImageProbe(const std::string& root, const std::string& imagePath) {
+    std::vector<uint8_t> img;
+    int w = 0, h = 0, stride = 0;
+    if (!LoadBmpBgra(imagePath, img, w, h, stride)) {
+        printf("[face] cannot read %s (24/32-bit BMP expected)\n", imagePath.c_str());
+        return 2;
+    }
+    FaceTracker tracker;
+    std::string err;
+    if (!tracker.Init(root + "\\models", err)) {
+        printf("[face] init FAILED: %s\n", err.c_str());
+        return 2;
+    }
+    for (int i = 0; i < 12; ++i) {
+        tracker.Submit(img.data(), w, h, stride, (uint64_t)i + 1);
+        tracker.WaitIdle();
+    }
+    const FaceTracker::Stats st = tracker.TakeStats();
+    FaceLandmarks lm = tracker.Latest();
+    tracker.Shutdown();
+
+    printf("\n=========== face image probe (%s, %dx%d) ===========\n", imagePath.c_str(), w, h);
+    printf("runs %d, hits %d, bad coords %d, avg %.2f ms, p95 %.2f ms\n", st.frames, st.hits,
+           st.badCoords, st.avgMs, st.p95Ms);
+    printf("face box: x %.3f y %.3f  w %.3f h %.3f  valid=%d weight=%.2f\n", lm.boxX, lm.boxY,
+           lm.boxW, lm.boxH, (int)lm.valid, lm.weight);
+    if (lm.valid) {
+        printf("landmark 1 (nose tip): %.3f, %.3f\n", lm.pts[2], lm.pts[3]);
+        printf("landmark 33 (left eye): %.3f, %.3f\n", lm.pts[66], lm.pts[67]);
+        printf("landmark 61 (mouth L): %.3f, %.3f\n", lm.pts[122], lm.pts[123]);
+    }
+    // overlay: box + every 4th landmark, so the mapping can be eyeballed
+    int bx0 = (int)(lm.boxX * w), by0 = (int)(lm.boxY * h);
+    int bx1 = (int)((lm.boxX + lm.boxW) * w), by1 = (int)((lm.boxY + lm.boxH) * h);
+    auto put = [&](int x, int y, uint8_t b, uint8_t g, uint8_t r) {
+        if (x < 0 || y < 0 || x >= w || y >= h) return;
+        uint8_t* q = img.data() + (size_t)y * stride + (size_t)x * 4;
+        q[0] = b; q[1] = g; q[2] = r;
+    };
+    for (int x = bx0; x < bx1; ++x) { put(x, by0, 0, 0, 255); put(x, by1, 0, 0, 255); }
+    for (int y = by0; y < by1; ++y) { put(bx0, y, 0, 0, 255); put(bx1, y, 0, 0, 255); }
+    if (lm.valid) {
+        for (int i = 0; i < FaceLandmarks::kCount; ++i) {
+            const int px = (int)(lm.pts[i * 2 + 0] * w);
+            const int py = (int)(lm.pts[i * 2 + 1] * h);
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx) put(px + dx, py + dy, 0, 255, 0);
+        }
+    }
+    // Draw three standard MediaPipe contours so a correct mesh is obvious: the outer
+    // lip ring, both eye rings and the jaw line.
+    if (lm.valid) {
+        auto line = [&](const int* idx, int n, uint8_t b, uint8_t g, uint8_t r) {
+            for (int i = 0; i < n; ++i) {
+                const int a = idx[i], c2 = idx[(i + 1) % n];
+                const int x0 = (int)(lm.pts[a * 2 + 0] * w), y0 = (int)(lm.pts[a * 2 + 1] * h);
+                const int x1 = (int)(lm.pts[c2 * 2 + 0] * w), y1 = (int)(lm.pts[c2 * 2 + 1] * h);
+                const int steps = std::max(std::abs(x1 - x0), std::abs(y1 - y0));
+                for (int s = 0; s <= steps; ++s) {
+                    const float f2 = steps ? (float)s / steps : 0.0f;
+                    put(x0 + (int)((x1 - x0) * f2), y0 + (int)((y1 - y0) * f2), b, g, r);
+                }
+            }
+        };
+        const int lips[] = {61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 409, 270, 269,
+                            267, 0, 37, 39, 40, 185};
+        const int eyeL[] = {33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7};
+        const int eyeR[] = {263, 466, 388, 387, 386, 385, 384, 398, 362, 382, 381, 380, 374, 373, 390, 249};
+        line(lips, 20, 255, 0, 255);  // magenta: red is already the face box
+        {
+            auto bboxOf = [&](const int* idx, int n, const char* nm) {
+                float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+                for (int i = 0; i < n; ++i) {
+                    const float x = lm.pts[idx[i] * 2 + 0], y = lm.pts[idx[i] * 2 + 1];
+                    x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y);
+                }
+                printf("  %-6s bbox %.3f,%.3f .. %.3f,%.3f  (%.3f x %.3f)\n", nm, x0, y0, x1, y1, x1 - x0, y1 - y0);
+            };
+            bboxOf(lips, 20, "lips");
+            bboxOf(eyeL, 16, "eyeL");
+            bboxOf(eyeR, 16, "eyeR");
+        }
+        line(eyeL, 16, 0, 255, 0);
+        line(eyeR, 16, 0, 255, 0);
+    }
+
+    // ---- background invariance + effect strength (the stage-2 gate) ----
+    {
+        BeautyEngine eng;
+        const bool engOk = eng.Init(root);
+        if (!engOk) printf("  [effects] engine init failed: %s\n", eng.LastError().c_str());
+        if (engOk) {
+            Frame f;
+            f.Allocate(w, h, PixelFormat::BGRA);
+            std::memcpy(f.data.data(), img.data(), (size_t)stride * h);
+            BeautyParams p0;
+            if (eng.Process(f, p0)) {
+                const uint8_t* a0 = eng.Output();
+                std::vector<uint8_t> base(a0, a0 + (size_t)eng.OutputWidth() * eng.OutputHeight() * 4);
+                BeautyParams p1 = p0;
+                p1.slimFace = 8.0f; p1.bigEye = 6.0f; p1.chin = 5.0f; p1.noseSlim = 6.0f;
+                p1.lipstick = 7.0f; p1.blusher = 5.0f; p1.brightEye = 4.0f;
+                Frame g;
+                g.Allocate(w, h, PixelFormat::BGRA);
+                std::memcpy(g.data.data(), img.data(), (size_t)stride * h);
+                if (eng.Process(g, p1)) {
+                    const uint8_t* a1 = eng.Output();
+                    auto meanDiff = [&](int x0, int y0, int x1, int y1) {
+                        double s = 0; int n = 0;
+                        for (int y = y0; y < y1; y += 2) {
+                            for (int x = x0; x < x1; x += 2) {
+                                const size_t o = ((size_t)y * w + x) * 4;
+                                for (int c = 0; c < 3; ++c) s += std::abs((int)base[o + c] - (int)a1[o + c]);
+                                ++n;
+                            }
+                        }
+                        return n ? s / (n * 3.0) : 0.0;
+                    };
+                    const int fbx0 = (int)(lm.boxX * w), fby0 = (int)(lm.boxY * h);
+                    const int fbx1 = (int)((lm.boxX + lm.boxW) * w), fby1 = (int)((lm.boxY + lm.boxH) * h);
+                    const double faceDiff = meanDiff(std::max(0, fbx0), std::max(0, fby0), std::min(w, fbx1), std::min(h, fby1));
+                    const int cw = w / 6, ch = h / 6;
+                    const double c1 = meanDiff(0, 0, cw, ch);
+                    const double c2 = meanDiff(w - cw, 0, w, ch);
+                    const double c3 = meanDiff(0, h - ch, cw, h);
+                    const double c4 = meanDiff(w - cw, h - ch, w, h);
+                    const double corner = std::max(std::max(c1, c2), std::max(c3, c4));
+                    printf("  effects: face mean diff %.2f, worst corner %.2f\n", faceDiff, corner);
+                    const bool okFace = faceDiff > 1.0;
+                    const bool okBg = corner < 1.0;
+                    printf("  face changed: %s   background untouched: %s\n",
+                           okFace ? "yes" : "NO", okBg ? "yes" : "NO");
+                    if (!okFace || !okBg) printf("  (see STAGE3B_LOG.md: tune strengths if this fails)\n");
+                } else {
+                    printf("  [effects] effects pass failed: %s\n", eng.LastError().c_str());
+                }
+            } else {
+                printf("  [effects] baseline failed: %s\n", eng.LastError().c_str());
+            }
+            eng.Shutdown();
+        }
+    }
+
+    const std::string outPath = root + "\\face_probe_overlay.bmp";
+    SaveBmpBgra(outPath, img, w, h, stride);
+    printf("overlay written: %s\n", outPath.c_str());
+
+    const bool pass = lm.valid && st.hits > 0 && st.badCoords == 0;
+    printf("RESULT: %s\n", pass ? "PASS" : "FAIL");
+    printf("=====================================================\n");
+    fflush(stdout);
+    return pass ? 0 : 3;
+}
+
+int RunFaceProbe(const std::string& root, int deviceIndex, int seconds) {
+    FaceTracker tracker;
+    std::string err;
+    if (!tracker.Init(root + "\\models", err)) {
+        printf("[face] init FAILED: %s\n", err.c_str());
+        fflush(stdout);
+        return 2;
+    }
+
+    auto captureOwned = CreateCaptureSource();
+    ICaptureSource& capture = *captureOwned;
+    Frame latest;
+    bool hasNew = false;
+    std::mutex m;
+    std::condition_variable cvFree;
+    std::atomic<uint64_t> frames{0};
+    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    uint64_t seq = 0;
+    uint64_t submitted = 0;
+
+    capture.Start(deviceIndex, g_capCfg, [&](Frame& f) {
+        std::unique_lock<std::mutex> lk(m);
+        cvFree.wait_for(lk, std::chrono::milliseconds(200), [&] { return !hasNew; });
+        latest = std::move(f);
+        hasNew = true;
+        frames.fetch_add(1);
+        SetEvent(ev);
+    });
+    if (!capture.WaitReady(10000)) {
+        printf("[face] FAIL open: %s\n", capture.LastError().c_str());
+        CloseHandle(ev);
+        return 2;
+    }
+
+    // warm-up: first frame, then let auto-exposure settle
+    {
+        const double w0 = NowMs();
+        while (NowMs() - w0 < 10000.0 && frames.load() == 0) WaitForSingleObject(ev, 10);
+        Sleep(800);
+    }
+
+    const double t0 = NowMs();
+    const AppliedCapture ap = capture.Applied();
+    while (NowMs() - t0 < seconds * 1000.0) {
+        WaitForSingleObject(ev, 10);
+        std::lock_guard<std::mutex> lk(m);
+        if (hasNew) {
+            tracker.Submit(latest.data.data(), latest.width, latest.height, latest.stride, ++seq);
+            ++submitted;
+            hasNew = false;
+            cvFree.notify_one();
+        }
+    }
+    tracker.WaitIdle();
+    const double sec = (NowMs() - t0) / 1000.0;
+    capture.Stop();
+    CloseHandle(ev);
+
+    const FaceTracker::Stats st = tracker.TakeStats();
+    tracker.Shutdown();
+
+    const double ratio = st.frames > 0 ? (double)st.hits / (double)st.frames : 0.0;
+    printf("\n=========== face probe (%dx%d, %.1fs) ===========\n", ap.width, ap.height, sec);
+    printf("frames submitted  : %llu (%.1f fps)\n", (unsigned long long)submitted,
+           submitted / (sec > 0 ? sec : 1.0));
+    printf("inference frames  : %d\n", st.frames);
+    printf("face detected     : %d (%.1f%%)\n", st.hits, ratio * 100.0);
+    printf("inference cost    : avg %.2f ms  p95 %.2f ms  max %.2f ms\n", st.avgMs, st.p95Ms,
+           st.maxMs);
+    printf("max YuNet score  : %.3f (threshold 0.60)\n", st.maxScore);
+    printf("coords out of 0..1: %d\n", st.badCoords);
+    printf("jitter (x, norm)  : raw %.6f -> filtered %.6f (%.0f%% less)\n", st.jitterRaw,
+           st.jitterSmooth,
+           st.jitterRaw > 1e-9 ? 100.0 * (1.0 - st.jitterSmooth / st.jitterRaw) : 0.0);
+
+    bool pass = true;
+    if (ratio < 0.5) { printf("FAIL: face detected in %.1f%% of frames (<50%%)\n", ratio * 100.0); pass = false; }
+    if (st.badCoords != 0) { printf("FAIL: %d landmarks outside 0..1\n", st.badCoords); pass = false; }
+    if (st.avgMs > 10.0) { printf("FAIL: avg inference %.2f ms > 10 ms\n", st.avgMs); pass = false; }
+    if (st.jitterRaw > 1e-6 && st.jitterSmooth > st.jitterRaw * 0.9) {
+        printf("WARN: filtering removed only %.0f%% of jitter\n",
+               100.0 * (1.0 - st.jitterSmooth / st.jitterRaw));
+    }
+    printf("RESULT: %s\n", pass ? "PASS" : "FAIL");
+    printf("==================================================\n");
+    fflush(stdout);
+    return pass ? 0 : 3;
+}
+
+int RunCaptureCadence(int deviceIndex, int wantFrames) {
+    auto captureOwned = CreateCaptureSource();
+    ICaptureSource& capture = *captureOwned;
+    Frame latest;
+    bool hasNew = false;
+    std::mutex m;
+    std::vector<double> arrivals;
+    // Frames whose pixels actually changed: a camera that repeats the same
+    // image to fill its advertised rate looks like 30 fps in the counters but
+    // judders on screen.
+    int uniqueFrames = 0;
+    uint64_t lastHash = 0;
+
+    capture.Start(deviceIndex, g_capCfg, [&](Frame& f) {
+        uint64_t h = 1469598103934665603ull;
+        for (size_t i = 0; i < f.data.size(); i += 4099) {
+            h = (h ^ f.data[i]) * 1099511628211ull;
+        }
+        std::lock_guard<std::mutex> lk(m);
+        if (h != lastHash) {
+            ++uniqueFrames;
+            lastHash = h;
+        }
+        latest = std::move(f);
+        hasNew = true;
+        if ((int)arrivals.size() < wantFrames + 1) arrivals.push_back(NowMs());
+    });
+    if (!capture.WaitReady(8000)) {
+        printf("[cadence] FAIL open: %s\n", capture.LastError().c_str());
+        return 2;
+    }
+
+    const double t0 = NowMs();
+    while (NowMs() - t0 < 15000.0 && (int)arrivals.size() < wantFrames + 1) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    capture.Stop();
+
+    if (arrivals.size() < 3) {
+        printf("[cadence] FAIL only %d frames\n", (int)arrivals.size());
+        return 3;
+    }
+    const double span = (arrivals.back() - arrivals.front()) / 1000.0;
+    const AppliedCapture& ap = capture.Applied();
+    printf("[cadence] %s %dx%d  frames=%d  span=%.2fs -> %.1f fps\n", CaptureFormatKey(ap.format),
+           ap.width, ap.height, (int)arrivals.size() - 1, span,
+           span > 0 ? (arrivals.size() - 1) / span : 0.0);
+    printf("[cadence] deltas(ms):");
+    for (size_t i = 1; i < arrivals.size() && i <= 24; ++i)
+        printf(" %.0f", arrivals[i] - arrivals[i - 1]);
+    printf("\n");
+    printf("[cadence] unique frames: %d of %d -> %.1f unique fps\n", uniqueFrames,
+           (int)arrivals.size() - 1, span > 0 ? uniqueFrames / span : 0.0);
+    fflush(stdout);
+    return 0;
+}
+
+int RunColorProbe(int deviceIndex) {
+    struct Case {
+        ColorRange range;
+        const char* name;
+    };
+    const Case cases[] = {{ColorRange::Default, "default"},
+                          {ColorRange::Limited, "limited"},
+                          {ColorRange::Full, "full"}};
+
+    double p1[3] = {}, p99[3] = {}, mean[3] = {};
+    bool allOk = true;
+
+    for (int i = 0; i < 3; ++i) {
+        CaptureConfig c = g_capCfg;
+        c.colorRange = cases[i].range;
+
+        auto captureOwned = CreateCaptureSource();
+    ICaptureSource& capture = *captureOwned;
+        Frame latest;
+        bool hasNew = false;
+        std::mutex m;
+        capture.Start(deviceIndex, c, [&](Frame& f) {
+            std::lock_guard<std::mutex> lk(m);
+            latest = std::move(f);
+            hasNew = true;
+        });
+        if (!capture.WaitReady(8000)) {
+            printf("[color] %-8s FAIL open: %s\n", cases[i].name, capture.LastError().c_str());
+            allOk = false;
+            capture.Stop();
+            continue;
+        }
+
+        // let auto-exposure settle, then take the freshest frame
+        Frame snap;
+        const auto t0 = NowMs();
+        while (NowMs() - t0 < 2500.0) {
+            {
+                std::lock_guard<std::mutex> lk(m);
+                if (hasNew) {
+                    snap = latest;
+                    hasNew = false;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        if (!snap.Valid()) {
+            printf("[color] %-8s FAIL no frames\n", cases[i].name);
+            allOk = false;
+            capture.Stop();
+            continue;
+        }
+
+        const LumaStats s = FrameLuma(snap);
+        p1[i] = s.p1;
+        p99[i] = s.p99;
+        mean[i] = s.mean;
+        const AppliedCapture& ap = capture.Applied();
+        printf("[color] %-8s %s %dx%d  p1=%3.0f p99=%3.0f mean=%6.2f\n", cases[i].name,
+               CaptureFormatKey(ap.format), ap.width, ap.height, s.p1, s.p99, s.mean);
+        fflush(stdout);
+        capture.Stop();
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    }
+
+    const double blackDelta = fabs(p1[2] - p1[1]);
+    const double whiteDelta = fabs(p99[2] - p99[1]);
+    printf("[color] limited vs full: black delta=%.1f white delta=%.1f\n", blackDelta, whiteDelta);
+    const bool honoured = (blackDelta >= 3.0) || (whiteDelta >= 3.0);
+    printf("[color] verdict: %s\n", honoured ? "MF honours colour range"
+                                             : "MF ignores colour range -> software LUT fallback");
+    fflush(stdout);
+    return allOk ? 0 : 2;
+}
+
+// ------------------------------------------------------------------
+// --self-test: headless capture + beauty + softcam push for N seconds.
+// Exit codes: 0 pass, 3 thresholds not met, 1/2 setup failure.
+// ------------------------------------------------------------------
+int RunSelfTest(const std::string& root, const AppConfig& cfg, int deviceIndex, int seconds) {
+    printf("[self-test] duration=%ds  device=%d  size=%dx%d\n", seconds, deviceIndex, cfg.width,
+           cfg.height);
+    fflush(stdout);
+
+    BeautyEngine engine;
+    if (!engine.Init(root)) {
+        printf("[self-test] FAIL engine init: %s\n", engine.LastError().c_str());
+        return 1;
+    }
+
+    auto captureOwned = CreateCaptureSource();
+    ICaptureSource& capture = *captureOwned;
+    Frame latest;
+    bool hasNew = false;
+    std::mutex mtx;
+    std::condition_variable cvSlotFree;
+    std::atomic<uint64_t> captured{0};
+    // Event driven: sleep-based polling quantises to the 15.6 ms timer tick and
+    // silently drops every other frame at 30 fps (measured: 14-22 fps instead
+    // of 30 while per-frame work was only 2-12 ms).
+    HANDLE frameEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    std::vector<double> capTimes;  // diagnostic: arrival cadence
+
+    capture.Start(deviceIndex, g_capCfg, [&](Frame& f) {
+        std::unique_lock<std::mutex> lock(mtx);
+        // Back-pressure: the camera delivers frames in bursts, so overwriting an
+        // unconsumed frame silently halves the frame rate. Wait (bounded) for
+        // the consumer instead of dropping.
+        cvSlotFree.wait_for(lock, std::chrono::milliseconds(150), [&] { return !hasNew; });
+        latest = std::move(f);
+        hasNew = true;
+        captured.fetch_add(1);
+        if (capTimes.size() < 40) capTimes.push_back(NowMs());
+        SetEvent(frameEvent);
+    });
+
+    if (!capture.WaitReady(10000)) {
+        printf("[self-test] FAIL camera: %s\n", capture.LastError().c_str());
+        return 2;
+    }
+
+    ApplyFrameRateSafeDefaults(capture.Props(), "self-test");
+    const int capW = capture.Width();
+    const int capH = capture.Height();
+    printf("[self-test] capture device : %s\n", capture.DeviceName().c_str());
+    printf("[self-test] capture res    : %dx%d BGRA\n", capW, capH);
+    {
+        const AppliedCapture& ac = capture.Applied();
+        printf("[self-test] capture mode   : %s %dx%d @ %d/%d%s%s\n", CaptureFormatKey(ac.format),
+               ac.width, ac.height, ac.fpsNum, ac.fpsDen, ac.fellBack ? " (fallback)" : "",
+               ac.note.empty() ? "" : " ");
+        if (!ac.note.empty()) printf("[self-test] capture note   : %s\n", ac.note.c_str());
+    }
+    printf("[self-test] output format  : BGR24 packed, top-down, %d bytes/frame\n", capW * capH * 3);
+    printf("[self-test] beauty         : smooth=%.1f->%.3f  white=%.1f->%.3f  sharpen=%.1f->%.3f  brightness=%.2f  mirror=%d\n",
+           cfg.beauty.smooth, BeautyEngine::MapSmooth(cfg.beauty.smooth),
+           cfg.beauty.white, BeautyEngine::MapWhite(cfg.beauty.white),
+           cfg.beauty.sharpen, BeautyEngine::MapSharpen(cfg.beauty.sharpen),
+           cfg.beauty.brightness, cfg.beauty.mirror ? 1 : 0);
+    fflush(stdout);
+
+    SoftcamSink sink;
+    std::string err;
+    if (!sink.Start(capW, capH, EffectiveFps(capture, cfg.fps), err)) {
+        printf("[self-test] FAIL softcam: %s\n", err.c_str());
+        return 2;
+    }
+    printf("[self-test] softcam        : created %dx%d, waiting for consumer (optional)\n", capW, capH);
+    fflush(stdout);
+
+    // Camera start-up must not be counted as low frame rate: the first
+    // ReadSample blocks for ~2 s on this UVC device while the decoder spins up.
+    {
+        const double waitStart = NowMs();
+        while (NowMs() - waitStart < 10000.0) {
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                if (hasNew) break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+
+    const double memStart = PrivateBytesMB();
+    const double t0 = NowMs();
+    const double deadline = t0 + seconds * 1000.0;
+
+    std::vector<double> frameTimes;
+    frameTimes.reserve((size_t)seconds * 40);
+
+    Frame work;
+    uint64_t processed = 0;
+    uint64_t failed = 0;
+    uint64_t loops = 0, idleWaits = 0;
+    double memWarm = -1.0;
+
+    while (NowMs() < deadline) {
+        if (memWarm < 0.0 && (NowMs() - t0) >= 5000.0) memWarm = PrivateBytesMB();
+        ++loops;
+        const DWORD wret = WaitForSingleObject(frameEvent, 5);
+        if (wret == WAIT_TIMEOUT) ++idleWaits;
+        bool got = false;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            if (hasNew) {
+                work = std::move(latest);
+                hasNew = false;
+                got = true;
+            }
+        }
+        if (got) cvSlotFree.notify_one();
+        if (got) {
+            const double b = NowMs();
+            if (engine.Process(work, cfg.beauty)) {
+                sink.Push(engine.Output(), engine.OutputWidth(), engine.OutputHeight());
+                ++processed;
+                frameTimes.push_back(NowMs() - b);
+            } else {
+                // A silently failing Process() looks exactly like a slow camera:
+                // never let it pass without a trace.
+                ++failed;
+                if (failed <= 3) {
+                    printf("[self-test] process failed: %s\n", engine.LastError().c_str());
+                    fflush(stdout);
+                }
+            }
+            if ((processed % 30) == 0 && processed > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+    }
+    CloseHandle(frameEvent);
+
+    const double elapsed = (NowMs() - t0) / 1000.0;
+    sink.Stop();
+    capture.Stop();
+
+    const double memEnd = PrivateBytesMB();
+    const double memDelta = (memStart > 0 && memEnd > 0) ? (memEnd - memStart) : -1.0;
+    const double memSteady = (memWarm > 0 && memEnd > 0) ? (memEnd - memWarm) : -1.0;
+    const double fps = elapsed > 0 ? processed / elapsed : 0.0;
+
+    double p50 = 0.0, p95 = 0.0;
+    if (!frameTimes.empty()) {
+        std::sort(frameTimes.begin(), frameTimes.end());
+        p50 = frameTimes[(size_t)(frameTimes.size() * 0.50)];
+        p95 = frameTimes[(size_t)std::min<size_t>(frameTimes.size() - 1, (size_t)(frameTimes.size() * 0.95))];
+    }
+
+    const SoftcamStats st = sink.Stats();
+
+    printf("\n=========== self-test report ===========\n");
+    printf("capture resolution : %dx%d\n", capW, capH);
+    printf("captured frames    : %llu\n", (unsigned long long)captured.load());
+    printf("processed frames   : %llu in %.1fs\n", (unsigned long long)processed, elapsed);
+    if (failed) printf("process failures   : %llu\n", (unsigned long long)failed);
+    printf("avg fps            : %.1f\n", fps);
+    printf("frame time         : p50=%.1fms  p95=%.1fms\n", p50, p95);
+    printf("loop stats         : loops=%llu timeoutWaits=%llu\n", (unsigned long long)loops,
+           (unsigned long long)idleWaits);
+    if (!frameTimes.empty()) {
+        double sum = 0.0;
+        for (double d : frameTimes) sum += d;
+        printf("process time       : sum=%.2fs max=%.1fms\n", sum / 1000.0, frameTimes.back());
+    }
+    printf("capture cadence    :");
+    for (size_t i = 1; i < capTimes.size() && i < 21; ++i)
+        printf(" %.0f", capTimes[i] - capTimes[i - 1]);
+    printf(" ms\n");
+    printf("softcam            : pushed=%llu sent=%llu dropped=%llu connected=%s\n",
+           (unsigned long long)st.pushed, (unsigned long long)st.sent,
+           (unsigned long long)st.dropped, sink.IsConnected() ? "yes" : "no");
+    printf("memory (private)   : start=%.1fMB warm(5s)=%.1fMB end=%.1fMB  total=%+.1fMB steady=%+.1fMB\n",
+           memStart, memWarm, memEnd, memDelta, memSteady);
+
+    const bool fpsOk = fps >= 25.0;
+    const bool p95Ok = p95 <= 33.0;
+    const bool memOk = (memSteady < 0) || (memSteady <= 20.0);
+    const bool frameOk = processed > 0;
+
+    printf("checks             : fps>=25 %s | p95<=33ms %s | steady-mem<=+20MB %s\n",
+           fpsOk ? "OK" : "FAIL", p95Ok ? "OK" : "FAIL", memOk ? "OK" : "FAIL");
+    printf("RESULT             : %s\n", (fpsOk && p95Ok && memOk && frameOk) ? "PASS" : "FAIL");
+    printf("========================================\n");
+    fflush(stdout);
+
+    engine.Shutdown();
+    return (fpsOk && p95Ok && memOk && frameOk) ? 0 : 3;
+}
+
+// ------------------------------------------------------------------
+// --dump-cam-props : print all 18 hardware properties of the camera
+// --test-cam-props : read -> write -> read back -> restore -> read back
+// ------------------------------------------------------------------
+bool OpenCaptureForProbe(ICaptureSource& capture, const AppConfig& cfg, int deviceIndex,
+                         std::atomic<uint64_t>& frames) {
+    capture.Start(deviceIndex, g_capCfg, [&frames](Frame&) { frames.fetch_add(1); });
+    return capture.WaitReady(10000);
+}
+
+// Mean absolute luma difference on a coarse 32x24 grid. Used to decide
+// whether a hardware control actually changes the picture (some UVC drivers
+// accept writes for pan/tilt/zoom/roll and do nothing).
+double FrameLumaDiff(const Frame& a, const Frame& b) {
+    if (!a.Valid() || !b.Valid() || a.width != b.width || a.height != b.height) return 999.0;
+    const int gx = 32, gy = 24;
+    double sum = 0.0;
+    int n = 0;
+    for (int j = 0; j < gy; ++j) {
+        const int y = (j * a.height) / gy;
+        for (int i = 0; i < gx; ++i) {
+            const int x = (i * a.width) / gx;
+            const uint8_t* pa = a.data.data() + (size_t)y * a.stride + (size_t)x * 4;
+            const uint8_t* pb = b.data.data() + (size_t)y * b.stride + (size_t)x * 4;
+            const int la = (pa[0] * 114 + pa[1] * 587 + pa[2] * 299) / 1000;
+            const int lb = (pb[0] * 114 + pb[1] * 587 + pb[2] * 299) / 1000;
+            sum += (la > lb) ? (la - lb) : (lb - la);
+            ++n;
+        }
+    }
+    return (n > 0) ? (sum / n) : 999.0;
+}
+
+// ------------------------------------------------------------------
+// camera_hw <-> config.json
+// Applied only when the file actually carries "hw." keys, so a V1 config
+// (or a fresh install) leaves the camera exactly as the driver left it.
+// ------------------------------------------------------------------
+int ApplyHwFromConfig(CameraProps* props, const AppConfig& cfg, const std::string& deviceName) {
+    if (!props || cfg.cameraHw.empty()) return 0;
+    int applied = 0;
+    for (int i = 0; i < static_cast<int>(CamProp::Count); ++i) {
+        const CamProp p = static_cast<CamProp>(i);
+        const auto it = cfg.cameraHw.find(deviceName + "." + CameraProps::Key(p));
+        if (it == cfg.cameraHw.end()) continue;
+        const CameraPropInfo& info = props->Info(p);
+        if (!info.supported || !info.writable) continue;
+        if (props->SetValue(p, it->second.value, it->second.autoMode)) ++applied;
+    }
+    return applied;
+}
+
+// Snapshot the live hardware state into cfg.cameraHw (used by "保存为默认配置").
+void CollectHwIntoConfig(AppConfig& cfg, CameraProps* props, const std::string& deviceName) {
+    cfg.cameraHw.clear();
+    if (!props) return;
+    for (int i = 0; i < static_cast<int>(CamProp::Count); ++i) {
+        const CamProp p = static_cast<CamProp>(i);
+        const CameraPropInfo& info = props->Info(p);
+        if (!info.supported || !info.writable) continue;
+        long v = 0;
+        bool a = false;
+        if (props->ReadValue(p, v, a)) {
+            HwSetting s;
+            s.value = v;
+            s.autoMode = a;
+            cfg.cameraHw[deviceName + "." + CameraProps::Key(p)] = s;
+        }
+    }
+}
+
+int RunDumpProps(const AppConfig& cfg, int deviceIndex, bool verifyEffects) {
+    auto captureOwned = CreateCaptureSource();
+    ICaptureSource& capture = *captureOwned;
+    std::atomic<uint64_t> frames{0};
+    std::mutex frameMutex;
+    Frame latest;
+
+    capture.Start(deviceIndex, g_capCfg, [&](Frame& f) {
+        std::lock_guard<std::mutex> lock(frameMutex);
+        latest = std::move(f);
+        frames.fetch_add(1);
+    });
+    if (!capture.WaitReady(10000)) {
+        printf("[props] FAIL cannot open camera: %s\n", capture.LastError().c_str());
+        return 2;
+    }
+
+    CameraProps* props = capture.Props();
+    if (!props) {
+        printf("[props] backend exposes no hardware controls\n");
+        capture.Stop();
+        return 3;
+    }
+
+    printf("%s", props->DumpText(capture.DeviceName()).c_str());
+
+    if (!cfg.cameraHw.empty()) {
+        const int applied = ApplyHwFromConfig(props, cfg, capture.DeviceName());
+        printf("[cfg] camera_hw: %d entr%s in config.json, %d applied to this device\n",
+               (int)cfg.cameraHw.size(), cfg.cameraHw.size() == 1 ? "y" : "ies", applied);
+        if (applied > 0) printf("%s", props->DumpText(capture.DeviceName()).c_str());
+    }
+
+    const uint64_t before = frames.load();
+    Sleep(500);
+    const uint64_t after = frames.load();
+    printf("[frames] %llu -> %llu in 0.5s (streaming alive)\n", (unsigned long long)before,
+           (unsigned long long)after);
+
+    if (verifyEffects) {
+        auto grab = [&](Frame& out) -> bool {
+            for (int k = 0; k < 40; ++k) {
+                {
+                    std::lock_guard<std::mutex> lock(frameMutex);
+                    if (latest.Valid()) {
+                        out = latest;
+                        return true;
+                    }
+                }
+                Sleep(50);
+            }
+            return false;
+        };
+        auto grabSettled = [&](Frame& out) -> bool {
+            Sleep(450);
+            return grab(out);
+        };
+
+        // Motion noise floor: two frames at the same setting.
+        Frame n1, n2;
+        if (!grabSettled(n1) || !grabSettled(n2)) {
+            printf("[effect] no frames, skipped\n");
+            capture.Stop();
+            return 0;
+        }
+        const double noise = FrameLumaDiff(n1, n2);
+        const double threshold = (noise * 2.0 > 10.0) ? (noise * 2.0) : 10.0;
+        printf("[effect] motion noise floor = %.2f, threshold = %.2f\n", noise, threshold);
+
+        for (int i = 0; i < static_cast<int>(CamProp::Count); ++i) {
+            const CamProp p = static_cast<CamProp>(i);
+            const CameraPropInfo& info = props->Info(p);
+            if (!info.supported || !info.writable) continue;
+            if (info.canAuto) continue;  // auto properties are not deterministic
+            if (info.maxValue <= info.minValue) continue;
+
+            const long orig = info.currentValue;
+            Frame fLow, fHigh;
+
+            Sleep(80);
+            props->SetValue(p, info.minValue, false);
+            const bool gotLow = grabSettled(fLow);
+
+            Sleep(80);
+            props->SetValue(p, info.maxValue, false);
+            const bool gotHigh = grabSettled(fHigh);
+
+            const double d = (gotLow && gotHigh) ? FrameLumaDiff(fLow, fHigh) : -1.0;
+            const bool effective = (d >= threshold);
+            props->SetEffective(p, effective);
+
+            Sleep(80);
+            props->SetValue(p, orig, false);
+
+            printf("[effect] %-16s [%ld..%ld] picture-diff=%5.2f -> %s\n", CameraProps::Key(p),
+                   info.minValue, info.maxValue, d,
+                   effective ? "effective" : "NO VISIBLE EFFECT");
+            fflush(stdout);
+        }
+    }
+
+    fflush(stdout);
+    capture.Stop();
+    return 0;
+}
+
+int RunTestProps(const AppConfig& cfg, int deviceIndex) {
+    auto captureOwned = CreateCaptureSource();
+    ICaptureSource& capture = *captureOwned;
+    std::atomic<uint64_t> frames{0};
+    if (!OpenCaptureForProbe(capture, cfg, deviceIndex, frames)) {
+        printf("[test] FAIL cannot open camera: %s\n", capture.LastError().c_str());
+        return 2;
+    }
+
+    CameraProps* props = capture.Props();
+    if (!props) {
+        printf("[test] backend exposes no hardware controls\n");
+        capture.Stop();
+        return 3;
+    }
+
+    const CamProp preferred[] = {CamProp::Brightness, CamProp::Contrast, CamProp::Saturation,
+                                 CamProp::WhiteBalance, CamProp::Exposure, CamProp::Gain};
+    std::vector<CamProp> targets;
+    for (CamProp p : preferred) {
+        const CameraPropInfo& info = props->Info(p);
+        if (info.supported && info.writable && !info.autoMode) targets.push_back(p);
+    }
+    if (targets.size() < 2) {
+        for (int i = 0; i < static_cast<int>(CamProp::Count) && targets.size() < 2; ++i) {
+            const CamProp p = static_cast<CamProp>(i);
+            const CameraPropInfo& info = props->Info(p);
+            if (!info.supported || !info.writable || info.autoMode) continue;
+            bool already = false;
+            for (CamProp t : targets) already = already || (t == p);
+            if (!already) targets.push_back(p);
+        }
+    }
+    if (targets.size() < 2) {
+        printf("[test] FAIL fewer than 2 writable non-auto properties found\n");
+        capture.Stop();
+        return 3;
+    }
+
+    int pass = 0, fail = 0;
+    for (CamProp p : targets) {
+        const CameraPropInfo& info = props->Info(p);
+
+        long orig = 0;
+        bool origAuto = false;
+        if (!props->ReadValue(p, orig, origAuto)) {
+            printf("[test] %-16s SKIP cannot read original value\n", CameraProps::Key(p));
+            ++fail;
+            continue;
+        }
+
+        const long span = info.maxValue - info.minValue;
+        long test = (span >= 4) ? (info.minValue + span / 2) : info.maxValue;
+        if (test == orig) test = (orig == info.minValue) ? info.maxValue : info.minValue;
+
+        Sleep(80);
+        const bool setOk = props->SetValue(p, test, false);
+        Sleep(80);
+        long rb = 0;
+        bool rbAuto = false;
+        const bool readOk = props->ReadValue(p, rb, rbAuto);
+        const bool match = readOk && (rb == test);
+
+        Sleep(80);
+        const bool restoreOk = props->SetValue(p, orig, origAuto);
+        Sleep(80);
+        long rb2 = 0;
+        bool rb2Auto = false;
+        const bool read2Ok = props->ReadValue(p, rb2, rb2Auto);
+        const bool restored = read2Ok && (rb2 == orig);
+
+        const bool ok = setOk && match && restoreOk && restored;
+        printf("[test] %-16s orig=%ld test=%ld readback=%ld restored=%ld  set=%s match=%s restore=%s  -> %s\n",
+               CameraProps::Key(p), orig, test, rb, rb2, setOk ? "ok" : "FAIL", match ? "ok" : "FAIL",
+               restored ? "ok" : "FAIL", ok ? "PASS" : "FAIL");
+        fflush(stdout);
+
+        if (ok) ++pass; else ++fail;
+    }
+
+    const uint64_t before = frames.load();
+    Sleep(500);
+    const uint64_t after = frames.load();
+    const bool streaming = (after > before);
+    printf("[test] streaming during writes: %llu -> %llu (%s)\n", (unsigned long long)before,
+           (unsigned long long)after, streaming ? "ok" : "STALLED");
+
+    // auto/manual switch check on the first property that supports it
+    CamProp autoProp = CamProp::Count;
+    for (int i = 0; i < static_cast<int>(CamProp::Count); ++i) {
+        const CamProp p = static_cast<CamProp>(i);
+        const CameraPropInfo& info = props->Info(p);
+        if (info.supported && info.writable && info.canAuto) {
+            autoProp = p;
+            break;
+        }
+    }
+    bool autoOk = true;
+    if (autoProp != CamProp::Count) {
+        long orig = 0;
+        bool origAuto = false;
+        props->ReadValue(autoProp, orig, origAuto);
+
+        Sleep(80);
+        props->SetValue(autoProp, orig, false);  // take manual control
+        Sleep(80);
+        long v1 = 0;
+        bool a1 = true;
+        props->ReadValue(autoProp, v1, a1);
+
+        Sleep(80);
+        props->SetValue(autoProp, orig, true);   // hand back to auto
+        Sleep(80);
+        long v2 = 0;
+        bool a2 = false;
+        props->ReadValue(autoProp, v2, a2);
+
+        autoOk = (a1 == false) && (a2 == true);
+        printf("[test] %-16s auto/manual: manual-read=%s auto-read=%s -> %s\n",
+               CameraProps::Key(autoProp), a1 ? "auto" : "manual", a2 ? "auto" : "manual",
+               autoOk ? "PASS" : "FAIL");
+        if (autoOk) ++pass; else ++fail;
+    } else {
+        printf("[test] auto/manual: no property exposes an auto mode, skipped\n");
+    }
+
+    printf("[test] RESULT: pass=%d fail=%d streaming=%s\n", pass, fail, streaming ? "ok" : "bad");
+    fflush(stdout);
+
+    capture.Stop();
+    const bool ok = (pass >= 2) && (fail == 0) && streaming;
+    return ok ? 0 : 2;
+}
+
+// ------------------------------------------------------------------
+// --beauty-probe: deterministic engine check without a camera.
+// Feeds a synthetic high-frequency chart through the real GPUPixel chain so
+// "sharpen brings detail back" becomes a number instead of an opinion.
+// ------------------------------------------------------------------
+double DetailEnergy(const uint8_t* px, int w, int h, int stride) {
+    double sum = 0.0;
+    int n = 0;
+    auto luma = [&](int x, int y) {
+        const uint8_t* p = px + (size_t)y * stride + (size_t)x * 4;  // RGBA
+        return 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
+    };
+    for (int y = 0; y + 2 < h; y += 2) {
+        for (int x = 0; x + 1 < w; x += 2) {
+            const double c = luma(x, y);
+            sum += fabs(luma(x + 1, y) - c) + fabs(luma(x, y + 2) - c);
+            ++n;
+        }
+    }
+    return n > 0 ? sum / n : -1.0;
+}
+
+int RunBeautyProbe(const std::string& root) {
+    BeautyEngine engine;
+    if (!engine.Init(root)) {
+        printf("[probe] FAIL engine init: %s\n", engine.LastError().c_str());
+        return 1;
+    }
+
+    const int W = 640, H = 480;
+    Frame in;
+    in.Allocate(W, H, PixelFormat::BGRA);
+    // 8px checkerboard (pure detail) + a skin-tone patch + a smooth ramp band
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            uint8_t* p = in.data.data() + (size_t)y * in.stride + (size_t)x * 4;
+            int grey = ((x / 8 + y / 8) & 1) ? 160 : 96;
+            if (y > H * 3 / 4) grey = 40 + (x * 180) / W;  // gradient band
+            uint8_t r = (uint8_t)grey, g = (uint8_t)grey, b = (uint8_t)grey;
+            if (x > W / 8 && x < W * 3 / 8 && y > H / 8 && y < H * 3 / 8) {
+                b = 150; g = 180; r = 225;  // skin-ish patch, for colour checks
+            }
+            p[0] = b;  // BGRA in memory
+            p[1] = g;
+            p[2] = r;
+            p[3] = 255;
+        }
+    }
+
+    struct Case {
+        const char* name;
+        float smooth, white, sharpen, brightness;
+        bool bypass;
+        float ruddy = 0.0f;
+    };
+    const Case cases[] = {
+        {"original", 0.0f, 0.0f, 0.0f, 0.0f, false},
+        {"smooth4", 4.0f, 0.0f, 0.0f, 0.0f, false},
+        {"smooth4+sha2", 4.0f, 0.0f, 2.0f, 0.0f, false},
+        {"smooth4+sha6", 4.0f, 0.0f, 6.0f, 0.0f, false},
+        {"smooth10", 10.0f, 0.0f, 0.0f, 0.0f, false},
+        {"smooth4+sha2+white3", 4.0f, 3.0f, 2.0f, 0.0f, false},
+        {"ruddy6", 0.0f, 0.0f, 0.0f, 0.0f, false, 6.0f},
+        {"bypass(smooth4+sha2)", 4.0f, 0.0f, 2.0f, 0.0f, true},
+    };
+
+    printf("\n=========== beauty probe (synthetic chart %dx%d) ===========\n", W, H);
+    printf("%-22s %6s %6s %8s %8s %7s %7s %7s\n", "case", "alpha", "sharp", "detail", "luma", "R",
+           "G", "B");
+    double detailOrig = -1.0, detailSmooth = -1.0, detailSharp = -1.0, detailBypass = -1.0;
+    for (const Case& c : cases) {
+        BeautyParams p;
+        p.smooth = c.smooth;
+        p.white = c.white;
+        p.sharpen = c.sharpen;
+        p.brightness = c.brightness;
+        p.bypass = c.bypass;
+        p.ruddy = c.ruddy;
+        if (!engine.Process(in, p)) {
+            printf("%-22s FAILED: %s\n", c.name, engine.LastError().c_str());
+            return 2;
+        }
+        const uint8_t* out = engine.Output();
+        const int ow = engine.OutputWidth(), oh = engine.OutputHeight();
+        const double detail = DetailEnergy(out, ow, oh, ow * 4);
+        double sr = 0, sg = 0, sb = 0, sl = 0;
+        int n = 0;
+        for (int y = 0; y < oh; y += 4) {
+            for (int x = 0; x < ow; x += 4) {
+                const uint8_t* q = out + (size_t)y * ow * 4 + (size_t)x * 4;
+                sr += q[0];
+                sg += q[1];
+                sb += q[2];
+                sl += 0.299 * q[0] + 0.587 * q[1] + 0.114 * q[2];
+                ++n;
+            }
+        }
+        // Skin-patch only: the whole-frame mean dilutes local changes 16x.
+        double pr = 0, pb = 0;
+        int pn = 0;
+        for (int y = oh / 8; y < oh * 3 / 8; y += 3) {
+            for (int x = ow / 8; x < ow * 3 / 8; x += 3) {
+                const uint8_t* q2 = out + (size_t)y * ow * 4 + (size_t)x * 4;
+                pr += q2[0];
+                pb += q2[2];
+                ++pn;
+            }
+        }
+        printf("  patch R %.1f  B %.1f  R-B %.1f\n", pr / pn, pb / pn, (pr - pb) / pn);
+        printf("%-22s %6.3f %6.3f %8.3f %8.1f %7.1f %7.1f %7.1f\n", c.name,
+               BeautyEngine::MapSmooth(c.smooth), BeautyEngine::MapSharpen(c.sharpen), detail,
+               sl / n, sr / n, sg / n, sb / n);
+        if (strcmp(c.name, "original") == 0) detailOrig = detail;
+        if (strcmp(c.name, "smooth4") == 0) detailSmooth = detail;
+        if (strcmp(c.name, "smooth4+sha2") == 0) detailSharp = detail;
+        if (c.bypass) detailBypass = detail;
+    }
+
+    printf("-----------------------------------------------------------\n");
+    if (detailOrig > 0 && detailSmooth > 0 && detailSharp > 0) {
+        printf("softening        : %.3f -> %.3f (%.1f%% detail lost)\n", detailOrig, detailSmooth,
+               100.0 * (detailSmooth - detailOrig) / detailOrig);
+        printf("sharpen recovery : %.3f -> %.3f (%+.1f%% vs smooth4)\n", detailSmooth, detailSharp,
+               100.0 * (detailSharp - detailSmooth) / detailSmooth);
+    }
+    if (detailBypass > 0 && detailOrig > 0) {
+        printf("bypass           : detail %.3f vs original %.3f (delta %.4f)\n", detailBypass,
+               detailOrig, detailBypass - detailOrig);
+    }
+    printf("===========================================================\n");
+    fflush(stdout);
+    engine.Shutdown();
+    return (detailSharp > detailSmooth) ? 0 : 3;
+}
+
+// ------------------------------------------------------------------
+// --config-probe: save -> load round trip for config.json.
+// Guards the flat "hw.<device>.<prop>" keys, which have to survive device
+// names with spaces, dots, brackets and parentheses.
+// ------------------------------------------------------------------
+int RunConfigProbe(const std::string& root) {
+    const std::string path = root + "\\logs\\config_probe.json";
+
+    AppConfig a;
+    a.deviceName = "HP FHD Camera";
+    a.width = 960;
+    a.height = 720;
+    a.fps = 30;
+    a.beauty.smooth = 6.5f;
+    a.beauty.white = 2.0f;
+    a.beauty.brightness = -0.1f;
+    a.beauty.sharpen = 4.0f;
+    a.beauty.mirror = true;
+    a.preset = "custom";
+    a.push = true;
+    a.minimized = true;
+    HwSetting s1;
+    s1.value = 12;
+    s1.autoMode = false;
+    a.cameraHw["HP FHD Camera.brightness"] = s1;
+    HwSetting s2;
+    s2.value = 4300;
+    s2.autoMode = true;
+    a.cameraHw["HP FHD Camera.white_balance"] = s2;
+    HwSetting s3;
+    s3.value = 150;
+    s3.autoMode = false;
+    a.cameraHw["WebcastMate (Virtual) [x86].zoom"] = s3;  // awkward name on purpose
+
+    std::string err;
+    if (!SaveConfig(path, a, err)) {
+        printf("[cfgprobe] FAIL save: %s\n", err.c_str());
+        return 2;
+    }
+    AppConfig b;
+    if (!LoadConfig(path, b)) {
+        printf("[cfgprobe] FAIL load (file unreadable)\n");
+        return 2;
+    }
+
+    int fail = 0;
+    auto check = [&](const char* what, bool ok) {
+        printf("[cfgprobe] %-34s %s\n", what, ok ? "ok" : "MISMATCH");
+        if (!ok) ++fail;
+    };
+    check("device", b.deviceName == a.deviceName);
+    check("width/height/fps", b.width == a.width && b.height == a.height && b.fps == a.fps);
+    check("smooth", fabs(b.beauty.smooth - a.beauty.smooth) < 0.01f);
+    check("white", fabs(b.beauty.white - a.beauty.white) < 0.01f);
+    check("brightness", fabs(b.beauty.brightness - a.beauty.brightness) < 0.01f);
+    check("sharpen", fabs(b.beauty.sharpen - a.beauty.sharpen) < 0.01f);
+    check("mirror", b.beauty.mirror == a.beauty.mirror);
+    check("preset", b.preset == a.preset);
+    check("minimized", b.minimized == a.minimized);
+    check("camera_hw count", b.cameraHw.size() == a.cameraHw.size());
+    for (const auto& kv : a.cameraHw) {
+        const auto it = b.cameraHw.find(kv.first);
+        const bool ok = it != b.cameraHw.end() && it->second.value == kv.second.value &&
+                        it->second.autoMode == kv.second.autoMode;
+        char label[256];
+        sprintf_s(label, sizeof(label), "hw key '%s'", kv.first.c_str());
+        check(label, ok);
+    }
+    const Preset matched = MatchPreset(b.beauty);
+    printf("[cfgprobe] preset lookup of saved values     : %s\n", PresetKey(matched));
+    printf("[cfgprobe] file                              : %s\n", path.c_str());
+    printf("[cfgprobe] RESULT                            : %s (%d mismatch)\n",
+           fail == 0 ? "PASS" : "FAIL", fail);
+    fflush(stdout);
+    return fail == 0 ? 0 : 1;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    // Per-monitor DPI before any window is created: otherwise Windows bitmap
+    // stretches the UI on 125/150% displays and text looks blurry.
+    if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+    }
+    bool listOnly = false;
+    bool selfTest = false;
+    bool dumpProps = false;
+    bool testProps = false;
+    bool verifyEffects = false;
+    bool hwPanel = false;
+    bool listFormats = false;
+    bool testCaptureModes = false;
+    bool colorProbe = false;
+    bool captureCadence = false;
+    bool captureCheck = false;
+    bool dshowRaw = false;
+    bool nativeProps = false;
+    bool engineColorProbe = false;
+    bool modelCheck = false;
+    bool faceProbe = false;
+    std::string faceImage;
+    CaptureFormat argCapFormat = CaptureFormat::Auto;
+    ColorSpace argColorSpace = ColorSpace::Auto;
+    ColorRange argColorRange = ColorRange::Default;
+    bool beautyProbe = false;
+    bool configProbe = false;
+    bool pushOverrideSet = false;
+    bool minimizedOverride = false;
+    std::string snapshotPath;
+    int seconds = 10;
+    int argDevice = -1;
+    int argWidth = 0, argHeight = 0;
+    BeautyParams argParams;
+    bool argSmooth = false, argWhite = false, argBright = false, argMirror = false;
+    bool argSharpen = false;
+    std::string argPreset;
+
+    for (int i = 1; i < argc; ++i) {
+        const char* a = argv[i];
+        if (strcmp(a, "--list-devices") == 0) {
+            listOnly = true;
+        } else if (strcmp(a, "--self-test") == 0) {
+            selfTest = true;
+        } else if (strcmp(a, "--dump-cam-props") == 0) {
+            dumpProps = true;
+        } else if (strcmp(a, "--test-cam-props") == 0) {
+            testProps = true;
+        } else if (strcmp(a, "--verify-effects") == 0) {
+            verifyEffects = true;
+        } else if (strcmp(a, "--hw-panel") == 0) {
+            hwPanel = true;
+        } else if (strcmp(a, "--beauty-probe") == 0) {
+            beautyProbe = true;
+        } else if (strcmp(a, "--config-probe") == 0) {
+            configProbe = true;
+        } else if (strcmp(a, "--list-formats") == 0) {
+            listFormats = true;
+        } else if (strcmp(a, "--native-props") == 0) {
+        } else if (strcmp(a, "--engine-color-probe") == 0) {
+            engineColorProbe = true;
+        } else if (strcmp(a, "--model-check") == 0) {
+            modelCheck = true;
+        } else if (strcmp(a, "--face-probe") == 0) {
+            faceProbe = true;
+            nativeProps = true;
+        } else if (strcmp(a, "--dshow-raw") == 0) {
+            dshowRaw = true;
+        } else if (strncmp(a, "--capture-backend=", 18) == 0) {
+            const std::string b = a + 18;
+            if (b == "mf") g_backend = CaptureBackend::Mf;
+            else if (b == "dshow") g_backend = CaptureBackend::DShow;
+            else g_backend = CaptureBackend::Auto;
+        } else if (strcmp(a, "--capture-check") == 0) {
+            captureCheck = true;
+        } else if (strcmp(a, "--test-capture-modes") == 0) {
+            testCaptureModes = true;
+        } else if (strcmp(a, "--color-probe") == 0) {
+            colorProbe = true;
+        } else if (strcmp(a, "--capture-cadence") == 0) {
+            captureCadence = true;
+        } else if (strncmp(a, "--cap-format=", 13) == 0) {
+            argCapFormat = CaptureFormatFromKey(a + 13);
+        } else if (strncmp(a, "--color-space=", 14) == 0) {
+            argColorSpace = ColorSpaceFromKey(a + 14);
+        } else if (strncmp(a, "--color-range=", 14) == 0) {
+            argColorRange = ColorRangeFromKey(a + 14);
+        } else if (strcmp(a, "--no-push") == 0) {
+            pushOverrideSet = true;
+        } else if (strcmp(a, "--minimized") == 0) {
+            minimizedOverride = true;
+        } else if (strncmp(a, "--seconds=", 10) == 0) {
+            seconds = atoi(a + 10);
+        } else if (strncmp(a, "--image=", 8) == 0) {
+            faceImage = a + 8;
+        } else if (strncmp(a, "--device=", 9) == 0) {
+            argDevice = atoi(a + 9);
+        } else if (strncmp(a, "--size=", 7) == 0) {
+            int w = 0, h = 0;
+            if (sscanf_s(a + 7, "%dx%d", &w, &h) == 2 && w >= 160 && h >= 120) {
+                argWidth = w;
+                argHeight = h;
+            }
+        } else if (strncmp(a, "--snapshot=", 11) == 0) {
+            snapshotPath = a + 11;
+        } else if (strncmp(a, "--smooth=", 9) == 0) {
+            argParams.smooth = (float)atof(a + 9);
+            argSmooth = true;
+        } else if (strncmp(a, "--white=", 8) == 0) {
+            argParams.white = (float)atof(a + 8);
+            argWhite = true;
+        } else if (strncmp(a, "--bright=", 9) == 0) {
+            argParams.brightness = (float)atof(a + 9);
+            argBright = true;
+        } else if (strncmp(a, "--sharpen=", 10) == 0) {
+            argParams.sharpen = (float)atof(a + 10);
+            argSharpen = true;
+        } else if (strncmp(a, "--preset=", 9) == 0) {
+            argPreset = a + 9;
+        } else if (strcmp(a, "--mirror") == 0) {
+            argMirror = true;
+        }
+    }
+
+    const std::string root = ExeDir();
+    const std::string configPath = root + "\\config.json";
+
+    AppConfig cfg;
+    std::string cfgError;
+    const bool hadConfig = LoadConfig(configPath, cfg);
+    if (!hadConfig) {
+        SaveConfig(configPath, cfg, cfgError);  // seed a default file for the lab image
+    }
+
+    // CLI overrides win over config.json
+    if (!argPreset.empty()) {
+        const Preset p = PresetFromKey(argPreset);
+        if (p == Preset::Custom) {
+            printf("[ERR] unknown preset '%s' (natural|fresh|backlight|original)\n", argPreset.c_str());
+            return 1;
+        }
+        ApplyPreset(p, cfg.beauty);
+        cfg.preset = PresetKey(p);
+    }
+    if (argWidth > 0 && argHeight > 0) {
+        cfg.width = argWidth;
+        cfg.height = argHeight;
+    }
+    if (argSmooth) cfg.beauty.smooth = argParams.smooth;
+    if (argWhite) cfg.beauty.white = argParams.white;
+    if (argBright) cfg.beauty.brightness = argParams.brightness;
+    if (argSharpen) cfg.beauty.sharpen = argParams.sharpen;
+    if (argMirror) cfg.beauty.mirror = true;
+    if (pushOverrideSet) cfg.push = false;
+    if (minimizedOverride) cfg.minimized = true;
+
+    // Capture-side config (stage 2B). Output size still equals capture size
+    // until 4:3 cropping lands in stage 2.
+    g_capCfg.width = cfg.width;
+    g_capCfg.height = cfg.height;
+    g_capCfg.fps = cfg.fps;
+    g_capCfg.format = argCapFormat;
+    g_capCfg.colorSpace = argColorSpace;
+    g_capCfg.colorRange = argColorRange;
+
+    std::vector<std::string> devices;
+    EnumerateCaptureDevices(devices);
+
+    if (listOnly) {
+        SetConsoleOutputCP(CP_UTF8);
+        printf("[DEV] %d video capture device(s)\n", (int)devices.size());
+        for (int i = 0; i < (int)devices.size(); ++i) {
+            printf("  [%d] %s\n", i, devices[i].c_str());
+        }
+        printf("config: %s (%s)\n", configPath.c_str(), hadConfig ? "loaded" : "created default");
+        printf("usage: beauty_vcam.exe --device=<index>\n");
+        fflush(stdout);
+        return 0;
+    }
+
+    int deviceIndex = (argDevice >= 0) ? argDevice : ResolveDeviceIndex(devices, cfg.deviceName);
+    if (deviceIndex >= (int)devices.size()) deviceIndex = 0;
+
+    if (listFormats) return RunListFormats(deviceIndex);
+    if (testCaptureModes) return RunTestCaptureModes(deviceIndex);
+    if (colorProbe) return RunColorProbe(deviceIndex);
+    if (captureCadence) return RunCaptureCadence(deviceIndex, 60);
+    if (captureCheck) return RunCaptureCheck(deviceIndex, seconds > 0 ? seconds : 5);
+    if (dshowRaw) return DShowRawProbe(deviceIndex, seconds > 0 ? seconds : 4);
+
+    if (beautyProbe) return RunBeautyProbe(root);
+    if (engineColorProbe) return RunEngineColorProbe(root);
+    if (faceProbe && !faceImage.empty()) return RunFaceImageProbe(root, faceImage);
+    if (faceProbe) return RunFaceProbe(root, deviceIndex, seconds);
+    if (modelCheck) {
+        std::string out;
+        const bool ok = FaceTracker::DescribeModels(root + "\\models", out);
+        printf("%s", out.c_str());
+        fflush(stdout);
+        return ok ? 0 : 4;
+    }
+    if (engineColorProbe) return RunEngineColorProbe(root);
+    if (configProbe) return RunConfigProbe(root);
+    if (dumpProps) return RunDumpProps(cfg, deviceIndex, verifyEffects);
+    if (testProps) return RunTestProps(cfg, deviceIndex);
+
+    if (selfTest) {
+        return RunSelfTest(root, cfg, deviceIndex, seconds);
+    }
+
+    LogOpen(root + "\\logs");
+    Logf("[APP] beauty_vcam v1.0 start (config=%s)", hadConfig ? "config.json" : "created default");
+    Logf("[CAM] device[%d] = %s", deviceIndex,
+           devices.empty() ? "<none>" : devices[deviceIndex].c_str());
+    fflush(stdout);
+
+    BeautyEngine engine;
+
+    // Face tracking runs only while at least one face effect is enabled, so the
+    // original-picture mode pays nothing.
+    FaceTracker faceTracker;
+    bool trackerReady = false;
+    {
+        std::string ferr;
+        trackerReady = faceTracker.Init(root + "\\models", ferr);
+        if (!trackerReady) Logf("[FACE] tracker disabled: %s", ferr.c_str());
+    }
+    if (!engine.Init(root)) {
+        printf("[ERR] beauty engine init failed: %s\n", engine.LastError().c_str());
+        return 1;
+    }
+
+    auto captureOwned = CreateCaptureSource();
+    ICaptureSource& capture = *captureOwned;
+    Frame latest;
+    bool hasNew = false;
+    std::mutex frameMutex;
+
+    std::condition_variable cvUiSlotFree;
+    auto frameCallback = [&](Frame& f) {
+        std::unique_lock<std::mutex> lock(frameMutex);
+        cvUiSlotFree.wait_for(lock, std::chrono::milliseconds(150), [&] { return !hasNew; });
+        latest = std::move(f);
+        hasNew = true;
+    };
+
+    capture.Start(deviceIndex, g_capCfg, frameCallback);
+    if (!capture.WaitReady(10000)) {
+        printf("[ERR] camera open failed: %s\n", capture.LastError().c_str());
+        return 2;
+    }
+
+    ApplyFrameRateSafeDefaults(capture.Props(), "startup");
+    if (!cfg.cameraHw.empty()) {
+        const int applied = ApplyHwFromConfig(capture.Props(), cfg, capture.DeviceName());
+        Logf("[CFG] camera_hw: %d entries, %d applied to '%s'", (int)cfg.cameraHw.size(), applied,
+             capture.DeviceName().c_str());
+    }
+
+    SoftcamSink sink;
+    bool pushEnabled = cfg.push;
+    if (pushEnabled) {
+        std::string err;
+        if (sink.Start(capture.Width(), capture.Height(), EffectiveFps(capture, cfg.fps), err)) {
+            Logf("[PUSH] DirectShow Softcam live at %dx%d", capture.Width(), capture.Height());
+        } else {
+            printf("[ERR] softcam init failed: %s\n", err.c_str());
+            printf("[ERR] run install.bat / register_cam.bat first\n");
+            pushEnabled = false;
+        }
+    }
+
+    PreviewWindow window;
+    // Fit the window to the desktop work area: a fixed 1180x790 client area
+    // does not fit a 1280x800 screen once the title bar and taskbar are added,
+    // and the bottom control bar would be pushed off-screen.
+    RECT desktopWork = {};
+    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &desktopWork, 0)) {
+        desktopWork = RECT{0, 0, 1280, 800};
+    }
+    int winW = (std::min)(1180, (int)(desktopWork.right - desktopWork.left) - 40);
+    int winH = (std::min)(790, (int)(desktopWork.bottom - desktopWork.top) - 40);
+    if (winW < 720) winW = 720;
+    if (winH < 520) winH = 520;
+    if (!window.Create(L"美颜虚拟摄像头", winW, winH, cfg.minimized)) {
+        printf("[ERR] cannot create window\n");
+        sink.Stop();
+        capture.Stop();
+        return 3;
+    }
+
+    // --hw-panel now opens the driver property sheet (the in-app hardware
+    // window was removed: the vendor page covers the same controls, natively).
+    if (nativeProps || hwPanel) NativePropsRequested().store(true);
+    UiState ui;
+    ui.params = cfg.beauty;
+    ui.devices = devices;
+    ui.deviceIndex = deviceIndex;
+    ui.pushEnabled = pushEnabled;
+    ui.props = capture.Props();
+
+    Frame work;
+    // Fixed present cadence: the camera delivers frames in bursts, so consuming
+    // the burst immediately made the preview jump 15 times and then freeze ~460 ms.
+    double nextPresentMs = NowMs();
+    // UI pacing target (see the 60 Hz cap at the bottom of the loop).
+    double nextUiMs = NowMs();
+    // Pipeline lag: how old a frame was when it reached the engine. This is our
+    // own buffering cost (captureTickMs is stamped when MF hands the frame
+    // over, so the device-side delay is not included).
+    double lastLagMs = 0.0;
+    int processedFrames = 0;
+    uint64_t faceSeq = 0;
+    int framesInWindow = 0;
+    double fps = 0.0;
+    auto fpsStart = std::chrono::steady_clock::now();
+    int64_t lastReport = 0;
+
+    while (!window.ShouldClose()) {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                Logf("[APP] clean exit (window closed)");
+                fflush(stdout);
+                sink.Stop();
+                window.Destroy();
+                capture.Stop();
+                engine.Shutdown();
+                return 0;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        // ---- camera switch ----
+        if (ui.deviceChanged) {
+            ui.deviceChanged = false;
+            printf("[CAM] switching to [%d] %s\n", ui.deviceIndex,
+                   devices[ui.deviceIndex].c_str());
+            sink.Stop();
+            capture.Stop();
+            capture.Start(ui.deviceIndex, g_capCfg, frameCallback);
+            if (!capture.WaitReady(10000)) {
+                printf("[ERR] camera switch failed: %s\n", capture.LastError().c_str());
+            } else {
+                ApplyFrameRateSafeDefaults(capture.Props(), "camera switch");
+                if (pushEnabled) {
+                    std::string err;
+                    if (!sink.Start(capture.Width(), capture.Height(), EffectiveFps(capture, cfg.fps), err)) {
+                        printf("[ERR] softcam restart failed: %s\n", err.c_str());
+                    }
+                }
+            }
+            if (!cfg.cameraHw.empty()) {
+                const int applied = ApplyHwFromConfig(capture.Props(), cfg, capture.DeviceName());
+                Logf("[CFG] camera_hw re-applied to '%s': %d", capture.DeviceName().c_str(), applied);
+            }
+            {
+                std::lock_guard<std::mutex> lock(frameMutex);
+                hasNew = false;
+            }
+        }
+
+        // ---- save config ----
+        if (ui.saveRequested) {
+            ui.saveRequested = false;
+            AppConfig out;
+            out.deviceName = devices.empty() ? "" : devices[ui.deviceIndex];
+            out.width = capture.Width() > 0 ? capture.Width() : cfg.width;
+            out.height = capture.Height() > 0 ? capture.Height() : cfg.height;
+            out.fps = cfg.fps;
+            out.beauty = ui.params;
+            out.beauty.bypass = false;  // the button state is never persisted
+            out.preset = PresetKey(MatchPreset(out.beauty));
+            out.push = pushEnabled;
+            out.minimized = cfg.minimized;
+            CollectHwIntoConfig(out, capture.Props(), devices.empty() ? "" : devices[ui.deviceIndex]);
+            std::string err;
+            if (SaveConfig(configPath, out, err)) {
+                cfg = out;  // so a camera switch later re-applies what we just saved
+                Logf("[CFG] saved %s (%d hw entries, preset=%s)", configPath.c_str(),
+                     (int)out.cameraHw.size(), out.preset.c_str());
+            } else {
+                Logf("[CFG] save failed: %s", err.c_str());
+            }
+            fflush(stdout);
+        }
+
+        // ---- open the camera driver's own property sheet ----
+        // Launched as a separate process: in-process OleCreatePropertyFrame
+        // returns immediately while Media Foundation holds the device, whereas
+        // the standalone helper reliably shows the vendor sheet.
+        if (NativePropsRequested().exchange(false) || ui.nativePropsRequested) {
+            ui.nativePropsRequested = false;
+            const std::string tool = FindPropertyTool();
+            if (tool.empty()) {
+                Logf("[UI] property tool not found (tools\\show_cam_props.exe)");
+            } else {
+                std::string cmd = "\"" + tool + "\" \"" + capture.DeviceName() + "\"";
+                STARTUPINFOA si = {};
+                si.cb = sizeof(si);
+                PROCESS_INFORMATION pi = {};
+                if (CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr,
+                                   &si, &pi)) {
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                    Logf("[UI] driver property sheet launched");
+                } else {
+                    Logf("[UI] cannot launch property tool (error %lu)", GetLastError());
+                }
+            }
+        }
+
+        // Present at a fixed cadence: this camera hands over ~15 frames every
+        // ~500 ms, so consuming the burst immediately made the preview jump 15
+        // times and then freeze for 460 ms (visibly stuttering).
+        bool gotFrame = false;
+        if (NowMs() >= nextPresentMs) {
+            {
+                std::lock_guard<std::mutex> lock(frameMutex);
+                if (hasNew) {
+                    work = std::move(latest);
+                    hasNew = false;
+                    gotFrame = true;
+                }
+            }
+            if (gotFrame) cvUiSlotFree.notify_one();
+            nextPresentMs += 1000.0 / (double)EffectiveFps(capture, cfg.fps);
+            if (nextPresentMs < NowMs()) nextPresentMs = NowMs();
+        }
+
+        if (gotFrame) {
+            lastLagMs = NowMs() - (double)work.captureTickMs;
+            // Only run the tracker while a face effect is actually on.
+            const BeautyParams& bp0 = ui.params;
+            const bool needFace = bp0.slimFace > 0.01f || bp0.bigEye > 0.01f ||
+                                  bp0.chin > 0.01f || bp0.noseSlim > 0.01f ||
+                                  bp0.lipstick > 0.01f || bp0.blusher > 0.01f ||
+                                  bp0.brightEye > 0.01f;
+            if (trackerReady) {
+                if (needFace) faceTracker.Submit(work.data.data(), work.width, work.height,
+                                                 work.stride, ++faceSeq);
+            }
+            if (engine.Process(work, ui.params)) {
+                framesInWindow++;
+                ++processedFrames;
+                if (pushEnabled) {
+                    sink.Push(engine.Output(), engine.OutputWidth(), engine.OutputHeight());
+                }
+                if (!snapshotPath.empty() && processedFrames == 20) {
+                    if (SaveSnapshotBmp(snapshotPath.c_str(), engine.Output(), engine.OutputWidth(),
+                                        engine.OutputHeight())) {
+                        printf("[SNAP] saved %s\n", snapshotPath.c_str());
+                    }
+                    fflush(stdout);
+                    sink.Stop();
+                    window.Destroy();
+                    capture.Stop();
+                    engine.Shutdown();
+                    return 0;
+                }
+            } else {
+                static int reported = 0;
+                if (reported < 3) {
+                    ++reported;
+                    printf("[ERR] engine.Process failed: %s\n", engine.LastError().c_str());
+                    fflush(stdout);
+                }
+            }
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        const double elapsed = std::chrono::duration<double>(now - fpsStart).count();
+        if (elapsed >= 1.0) {
+            fps = framesInWindow / elapsed;
+            framesInWindow = 0;
+            fpsStart = now;
+
+            const int64_t ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+            if (ms - lastReport >= 1000) {
+                lastReport = ms;
+                printf("[STAT] %dx%d  %.1f fps  sent=%llu\n", engine.OutputWidth(),
+                       engine.OutputHeight(), fps, (unsigned long long)sink.Stats().sent);
+                Logf("[STAT] %dx%d %.1f fps lag=%.0fms sent=%llu", engine.OutputWidth(),
+                     engine.OutputHeight(), fps, lastLagMs, (unsigned long long)sink.Stats().sent);
+                fflush(stdout);
+            }
+        }
+
+        char status[512];
+        sprintf_s(status, sizeof(status), "分辨率 %dx%d   |   %.1f fps   |   摄像头 %s",
+                  engine.OutputWidth(), engine.OutputHeight(), fps,
+                  capture.DeviceName().empty() ? "-" : capture.DeviceName().c_str());
+        ui.status = status;
+        ui.pushEnabled = pushEnabled;
+    ui.props = capture.Props();
+        ui.pushConnected = pushEnabled && sink.IsConnected();
+        ui.sentFrames = sink.Stats().sent;
+
+        // Cap the UI at 60 Hz. Present() does not block on this display, so the loop
+        // was spinning Pump at ~4000 fps and eating a whole core (the "camera looks
+        // laggy" report). Sleep until the next tick, but wake early for a new frame.
+        {
+            const double t0 = NowMs();
+            double wakeMs = (nextUiMs > t0) ? nextUiMs : t0;
+            if (nextPresentMs > t0 && nextPresentMs < wakeMs) wakeMs = nextPresentMs;
+            const double waitMs = wakeMs - t0;
+            if (waitMs > 1.0) Sleep((DWORD)(waitMs > 8.0 ? 8.0 : waitMs));
+        }
+
+        window.Pump(ui, engine.Output(), engine.OutputWidth(), engine.OutputHeight());
+        nextUiMs = NowMs() + 1000.0 / 60.0;
+    }
+
+    Logf("[APP] clean exit (loop end)");
+    fflush(stdout);
+    sink.Stop();
+    capture.Stop();
+    engine.Shutdown();
+    return 0;
+}

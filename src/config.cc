@@ -1,0 +1,397 @@
+// ------------------------------------------------------------------
+// config.cc
+// ------------------------------------------------------------------
+#include "config.h"
+
+#include <windows.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+std::string ReadAllText(const std::string& path) {
+    FILE* f = nullptr;
+    if (fopen_s(&f, path.c_str(), "rb") != 0 || !f) return {};
+    std::string data;
+    char buf[4096];
+    size_t n = 0;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) data.append(buf, n);
+    fclose(f);
+    return data;
+}
+
+// find "key" then return the raw token after the colon
+bool FindRaw(const std::string& json, const char* key, std::string& out) {
+    const std::string pat = std::string("\"") + key + "\"";
+    size_t p = json.find(pat);
+    if (p == std::string::npos) return false;
+    p = json.find(':', p + pat.size());
+    if (p == std::string::npos) return false;
+    ++p;
+    while (p < json.size() && (json[p] == ' ' || json[p] == '\t' || json[p] == '\r' || json[p] == '\n')) ++p;
+    if (p >= json.size()) return false;
+
+    if (json[p] == '"') {
+        ++p;
+        std::string s;
+        while (p < json.size() && json[p] != '"') {
+            if (json[p] == '\\' && p + 1 < json.size()) {
+                ++p;
+                switch (json[p]) {
+                    case 'n': s += '\n'; break;
+                    case 't': s += '\t'; break;
+                    case 'r': s += '\r'; break;
+                    default: s += json[p]; break;
+                }
+            } else {
+                s += json[p];
+            }
+            ++p;
+        }
+        out = s;
+        return true;
+    }
+
+    size_t e = p;
+    while (e < json.size() && json[e] != ',' && json[e] != '}' && json[e] != '\r' && json[e] != '\n') ++e;
+    out = json.substr(p, e - p);
+    while (!out.empty() && (out.back() == ' ' || out.back() == '\t')) out.pop_back();
+    return true;
+}
+
+bool GetInt(const std::string& json, const char* key, int& v) {
+    std::string raw;
+    if (!FindRaw(json, key, raw)) return false;
+    v = atoi(raw.c_str());
+    return true;
+}
+
+bool GetFloat(const std::string& json, const char* key, float& v) {
+    std::string raw;
+    if (!FindRaw(json, key, raw)) return false;
+    v = (float)atof(raw.c_str());
+    return true;
+}
+
+bool GetBool(const std::string& json, const char* key, bool& v) {
+    std::string raw;
+    if (!FindRaw(json, key, raw)) return false;
+    v = (raw == "true" || raw == "1");
+    return true;
+}
+
+bool GetString(const std::string& json, const char* key, std::string& v) {
+    std::string raw;
+    if (!FindRaw(json, key, raw)) return false;
+    v = raw;
+    return true;
+}
+
+std::string EscapeJson(const std::string& s) {
+    std::string out;
+    for (char c : s) {
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += c;
+        } else if (c == '\n') {
+            out += "\\n";
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+// every quoted scalar in the file, in order - used to enumerate "hw." keys
+std::vector<std::string> QuotedTokens(const std::string& json) {
+    std::vector<std::string> out;
+    size_t p = 0;
+    while (p < json.size()) {
+        if (json[p] != '"') {
+            ++p;
+            continue;
+        }
+        ++p;
+        std::string s;
+        while (p < json.size() && json[p] != '"') {
+            if (json[p] == '\\' && p + 1 < json.size()) {
+                ++p;
+                switch (json[p]) {
+                    case 'n': s += '\n'; break;
+                    case 't': s += '\t'; break;
+                    case 'r': s += '\r'; break;
+                    default: s += json[p]; break;
+                }
+            } else {
+                s += json[p];
+            }
+            ++p;
+        }
+        if (p < json.size()) ++p;  // closing quote
+        out.push_back(s);
+    }
+    return out;
+}
+
+}  // namespace
+
+const char* PresetKey(Preset p) {
+    switch (p) {
+        case Preset::Natural: return "natural";
+        case Preset::Fresh: return "fresh";
+        case Preset::Backlight: return "backlight";
+        case Preset::Original: return "original";
+        default: return "custom";
+    }
+}
+
+const char* PresetLabelZh(Preset p) {
+    switch (p) {
+        case Preset::Natural: return "自然课堂";
+        case Preset::Fresh: return "提气色";
+        case Preset::Backlight: return "逆光补光";
+        case Preset::Original: return "原画";
+        default: return "自定义";
+    }
+}
+
+Preset PresetFromKey(const std::string& key) {
+    if (key == "natural") return Preset::Natural;
+    if (key == "fresh") return Preset::Fresh;
+    if (key == "backlight") return Preset::Backlight;
+    if (key == "original") return Preset::Original;
+    return Preset::Custom;
+}
+
+void ApplyPreset(Preset p, BeautyParams& params) {
+    switch (p) {
+        case Preset::Natural:
+            params.smooth = 4.0f;
+            params.white = 3.0f;
+            params.brightness = 0.00f;
+            params.sharpen = 2.0f;
+            params.ruddy = 0.5f;
+            params.slimFace = 1.5f;
+            params.bigEye = 0.8f;
+            params.noseSlim = 0.5f;
+            params.lipstick = 0.6f;
+            params.lipstickColor = 0;
+            params.blusher = 0.3f;
+            params.brightEye = 0.4f;
+            break;
+        case Preset::Fresh:
+            params.smooth = 4.5f;
+            params.white = 5.0f;
+            params.brightness = 0.05f;
+            params.sharpen = 2.5f;
+            params.ruddy = 2.0f;
+            params.slimFace = 2.0f;
+            params.bigEye = 1.2f;
+            params.noseSlim = 0.8f;
+            params.lipstick = 2.5f;
+            params.lipstickColor = 0;
+            params.blusher = 1.5f;
+            params.brightEye = 0.8f;
+            break;
+        case Preset::Backlight:
+            params.smooth = 3.5f;
+            params.white = 3.0f;
+            params.brightness = 0.15f;
+            params.sharpen = 3.0f;
+            params.ruddy = 0.8f;
+            params.slimFace = 0.0f;
+            params.bigEye = 0.0f;
+            params.noseSlim = 0.0f;
+            params.lipstick = 0.0f;
+            params.blusher = 0.0f;
+            params.brightEye = 0.0f;
+            break;
+        case Preset::Original:
+            params.smooth = 0.0f;
+            params.white = 0.0f;
+            params.brightness = 0.0f;
+            params.sharpen = 0.0f;
+            params.ruddy = 0.0f;
+            params.slimFace = 0.0f;
+            params.bigEye = 0.0f;
+            params.chin = 0.0f;
+            params.noseSlim = 0.0f;
+            params.lipstick = 0.0f;
+            params.blusher = 0.0f;
+            params.brightEye = 0.0f;
+            break;
+        default:
+            break;  // Custom: keep whatever is there
+    }
+}
+
+Preset MatchPreset(const BeautyParams& params) {
+    const Preset candidates[] = {Preset::Natural, Preset::Fresh, Preset::Backlight, Preset::Original};
+    for (Preset p : candidates) {
+        BeautyParams probe;
+        ApplyPreset(p, probe);
+        if (fabsf(probe.smooth - params.smooth) < 0.01f && fabsf(probe.white - params.white) < 0.01f &&
+            fabsf(probe.brightness - params.brightness) < 0.005f &&
+            fabsf(probe.ruddy - params.ruddy) < 0.01f &&
+            fabsf(probe.slimFace - params.slimFace) < 0.01f &&
+            fabsf(probe.bigEye - params.bigEye) < 0.01f &&
+            fabsf(probe.chin - params.chin) < 0.01f &&
+            fabsf(probe.noseSlim - params.noseSlim) < 0.01f &&
+            fabsf(probe.lipstick - params.lipstick) < 0.01f &&
+            probe.lipstickColor == params.lipstickColor &&
+            fabsf(probe.blusher - params.blusher) < 0.01f &&
+            fabsf(probe.brightEye - params.brightEye) < 0.01f) {
+            return p;
+        }
+    }
+    return Preset::Custom;
+}
+
+bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string json = ReadAllText(path);
+    if (json.empty()) return false;  // missing or empty -> keep defaults
+
+    GetString(json, "device", cfg.deviceName);
+    GetInt(json, "width", cfg.width);
+    GetInt(json, "height", cfg.height);
+    GetInt(json, "fps", cfg.fps);
+    GetFloat(json, "smooth", cfg.beauty.smooth);
+    GetFloat(json, "white", cfg.beauty.white);
+    GetFloat(json, "brightness", cfg.beauty.brightness);
+    GetFloat(json, "sharpen", cfg.beauty.sharpen);
+    GetFloat(json, "ruddy", cfg.beauty.ruddy);
+    GetFloat(json, "slim_face", cfg.beauty.slimFace);
+    GetFloat(json, "big_eye", cfg.beauty.bigEye);
+    GetFloat(json, "chin", cfg.beauty.chin);
+    GetFloat(json, "nose_slim", cfg.beauty.noseSlim);
+    GetFloat(json, "lipstick", cfg.beauty.lipstick);
+    GetFloat(json, "blusher", cfg.beauty.blusher);
+    GetFloat(json, "bright_eye", cfg.beauty.brightEye);
+    {
+        float lipColorIdx = (float)cfg.beauty.lipstickColor;
+        GetFloat(json, "lipstick_color", lipColorIdx);
+        cfg.beauty.lipstickColor = (int)lipColorIdx;
+    }
+
+    GetBool(json, "mirror", cfg.beauty.mirror);
+    GetString(json, "preset", cfg.preset);
+    GetBool(json, "push", cfg.push);
+    GetBool(json, "minimized", cfg.minimized);
+
+    // Hardware overrides: "hw.<device>.<prop>": "<value>,<a|m>"
+    cfg.cameraHw.clear();
+    for (const std::string& k : QuotedTokens(json)) {
+        if (k.size() <= 3 || k.compare(0, 3, "hw.") != 0) continue;
+        std::string raw;
+        if (!FindRaw(json, k.c_str(), raw)) continue;
+        const size_t comma = raw.find(',');
+        if (comma == std::string::npos) continue;
+        const std::string num = raw.substr(0, comma);
+        const std::string mode = raw.substr(comma + 1);
+        HwSetting s;
+        s.value = strtol(num.c_str(), nullptr, 10);
+        s.autoMode = !mode.empty() && (mode[0] == 'a' || mode[0] == 'A');
+        cfg.cameraHw[k.substr(3)] = s;
+    }
+
+    if (cfg.width < 160 || cfg.height < 120) {
+        cfg.width = 960;
+        cfg.height = 720;
+    }
+    if (cfg.fps < 5 || cfg.fps > 60) cfg.fps = 30;
+    if (cfg.beauty.sharpen < 0.0f) cfg.beauty.sharpen = 0.0f;
+    if (cfg.beauty.sharpen > 10.0f) cfg.beauty.sharpen = 10.0f;
+    if (cfg.beauty.ruddy < 0.0f) cfg.beauty.ruddy = 0.0f;
+    if (cfg.beauty.ruddy > 10.0f) cfg.beauty.ruddy = 10.0f;
+    auto clamp01 = [](float& v) { if (v < 0.0f) v = 0.0f; if (v > 10.0f) v = 10.0f; };
+    clamp01(cfg.beauty.slimFace);
+    clamp01(cfg.beauty.bigEye);
+    clamp01(cfg.beauty.chin);
+    clamp01(cfg.beauty.noseSlim);
+    clamp01(cfg.beauty.lipstick);
+    clamp01(cfg.beauty.blusher);
+    clamp01(cfg.beauty.brightEye);
+    if (cfg.beauty.lipstickColor < 0) cfg.beauty.lipstickColor = 0;
+    if (cfg.beauty.lipstickColor > 3) cfg.beauty.lipstickColor = 3;
+    return true;
+}
+
+bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& error) {
+    char buf[512];
+    std::string out;
+    out += "{\n";
+    sprintf_s(buf, sizeof(buf), "  \"device\": \"%s\",\n", EscapeJson(cfg.deviceName).c_str());
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"width\": %d,\n", cfg.width);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"height\": %d,\n", cfg.height);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"fps\": %d,\n", cfg.fps);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"smooth\": %.2f,\n", cfg.beauty.smooth);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"white\": %.2f,\n", cfg.beauty.white);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"brightness\": %.2f,\n", cfg.beauty.brightness);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"sharpen\": %.2f,\n", cfg.beauty.sharpen);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"ruddy\": %.2f,\n", cfg.beauty.ruddy);
+    out += buf;
+    // One key per line: the loader is line-oriented, multi-pair lines silently
+    // stopped it from seeing everything that followed them.
+    sprintf_s(buf, sizeof(buf), "  \"slim_face\": %.2f,\n", cfg.beauty.slimFace);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"big_eye\": %.2f,\n", cfg.beauty.bigEye);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"chin\": %.2f,\n", cfg.beauty.chin);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"nose_slim\": %.2f,\n", cfg.beauty.noseSlim);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"lipstick\": %.2f,\n", cfg.beauty.lipstick);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"lipstick_color\": %d,\n", cfg.beauty.lipstickColor);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"blusher\": %.2f,\n", cfg.beauty.blusher);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"bright_eye\": %.2f,\n", cfg.beauty.brightEye);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"mirror\": %s,\n", cfg.beauty.mirror ? "true" : "false");
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"preset\": \"%s\",\n", EscapeJson(cfg.preset).c_str());
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"push\": %s,\n", cfg.push ? "true" : "false");
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"minimized\": %s", cfg.minimized ? "true" : "false");
+    out += buf;
+
+    for (const auto& kv : cfg.cameraHw) {
+        sprintf_s(buf, sizeof(buf), ",\n  \"hw.%s\": \"%ld,%c\"", EscapeJson(kv.first).c_str(),
+                  kv.second.value, kv.second.autoMode ? 'a' : 'm');
+        out += buf;
+    }
+    out += "\n}\n";
+
+    const std::string tmp = path + ".tmp";
+    FILE* f = nullptr;
+    if (fopen_s(&f, tmp.c_str(), "wb") != 0 || !f) {
+        error = "cannot open " + tmp;
+        return false;
+    }
+    const size_t len = out.size();
+    const bool wrote = (fwrite(out.data(), 1, len, f) == len);
+    fclose(f);
+    if (!wrote) {
+        error = "write failed: " + tmp;
+        return false;
+    }
+    if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        error = "cannot replace " + path + " (error " + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    return true;
+}
