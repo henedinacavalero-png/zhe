@@ -21,6 +21,8 @@ uniform float lipCx;
 uniform float lipCy;
 uniform float lipAx;
 uniform float lipAy;
+uniform float lipInAx;
+uniform float lipInAy;
 uniform float lipAngle;
 uniform float lipstick;
 uniform float lipR;
@@ -61,8 +63,12 @@ void main() {
     float a = max(lipAx * aspect, 0.005);
     float b = max(lipAy, 0.004);
     float d = length(vec2(p.x / a, p.y / b));
-    float mask = smoothstep(1.05, 0.55, d);
-    rgb = mix(rgb, vec3(lipR, lipG, lipB), mask * lipstick * 0.80);
+    // Ring, not a disc: cut out the inner mouth opening so teeth stay clean.
+    float ai = max(lipInAx * aspect, 0.004);
+    float bi = max(lipInAy, 0.003);
+    float di = length(vec2(p.x / ai, p.y / bi));
+    float mask = smoothstep(1.05, 0.55, d) * (1.0 - smoothstep(0.95, 0.55, di));
+    rgb = mix(rgb, vec3(lipR, lipG, lipB), mask * lipstick * 0.68);
   }
 
   // Blusher: two soft radial tints on the cheeks.
@@ -71,8 +77,8 @@ void main() {
     vec2 dR = textureCoordinate - v2(cheekRx, cheekRy); dR.x *= aspect;
     float mL = smoothstep(cheekRad, 0.0, length(dL));
     float mR = smoothstep(cheekRad, 0.0, length(dR));
-    float m = (mL + mR) * blusher * 0.16;
-    rgb = mix(rgb, vec3(0.95, 0.52, 0.55), clamp(m, 0.0, 0.20));
+    float m = (mL + mR) * blusher * 0.14;
+    rgb = mix(rgb, vec3(0.95, 0.52, 0.55), clamp(m, 0.0, 0.16));
   }
 
   // Bright eye: lift luminance around each eye a little.
@@ -81,8 +87,8 @@ void main() {
     vec2 dR = textureCoordinate - v2(eyeRx, eyeRy); dR.x *= aspect;
     float mL = smoothstep(eyeRad, 0.0, length(dL));
     float mR = smoothstep(eyeRad, 0.0, length(dR));
-    float m = (mL + mR) * brightEye * 0.22;
-    rgb += (vec3(1.0) - rgb) * clamp(m, 0.0, 0.30);
+    float m = (mL + mR) * brightEye * 0.18;
+    rgb += (vec3(1.0) - rgb) * clamp(m, 0.0, 0.24);
   }
 
   gl_FragColor = vec4(rgb, color.a);
@@ -112,6 +118,8 @@ void MakeupFilter::Upload() {
         prog->SetUniformValue("lipCy", p.lipCy);
         prog->SetUniformValue("lipAx", p.lipAx);
         prog->SetUniformValue("lipAy", p.lipAy);
+        prog->SetUniformValue("lipInAx", p.lipInAx);
+        prog->SetUniformValue("lipInAy", p.lipInAy);
         prog->SetUniformValue("lipAngle", p.lipAngle);
         prog->SetUniformValue("lipstick", p.lipstick);
         prog->SetUniformValue("lipR", p.lipR);

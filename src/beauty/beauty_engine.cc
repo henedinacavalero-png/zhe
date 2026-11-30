@@ -11,6 +11,8 @@
 #include "beauty/face_warp_filter.h"
 #include "beauty/makeup_filter.h"
 
+#include "log.h"
+
 #include <cmath>
 #include <cstring>
 
@@ -204,8 +206,12 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         gpupixel::MakeupParams mp;
         wp.aspect = mp.aspect = (float)in.width / (float)in.height;
         wp.hasFace = mp.hasFace = hasFace;
+        // The tracker always sees the un-mirrored camera frame, but the textures we
+        // warp are already mirrored by the BGRA->RGBA pass above, so X has to be
+        // flipped here or every landmark lands on the wrong side of the face.
         auto P = [&](int idx, float& ox, float& oy) {
-            ox = landmarks_.pts[idx * 2 + 0];
+            const float x = landmarks_.pts[idx * 2 + 0];
+            ox = params.mirror ? (1.0f - x) : x;
             oy = landmarks_.pts[idx * 2 + 1];
         };
         if (hasFace) {
@@ -246,16 +252,49 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
             wp.bigEye = MapFace(bigEyeV) * k;
             wp.chin = MapFace(chinV) * k;
             wp.nose = MapFace(noseV) * k;
-            float mlx, mly, mrx, mry, topX, topY, botX, botY;
+            // Mouth mask from the OUTER lip contour. Points 0/17 are the inner lip
+            // seam, so using them as top/bottom made the ellipse stick out above the
+            // upper lip (the tint landed on the philtrum). Take the extremes of the
+            // outer ring instead and shrink slightly so it stays on the lips.
+            float mlx, mly, mrx, mry;
             P(61, mlx, mly);
             P(291, mrx, mry);
-            P(0, topX, topY);
-            P(17, botX, botY);
+            const int kLipTop[] = {0, 37, 39, 267, 269};
+            const int kLipBot[] = {17, 84, 181, 314, 405};
+            float topY = 1e9f, botY = -1e9f;
+            for (int t : kLipTop) {
+                float tx, ty;
+                P(t, tx, ty);
+                topY = std::min(topY, ty);
+            }
+            for (int t : kLipBot) {
+                float tx, ty;
+                P(t, tx, ty);
+                botY = std::max(botY, ty);
+            }
             mp.lipCx = (mlx + mrx) * 0.5f;
             mp.lipCy = (topY + botY) * 0.5f;
-            mp.lipAx = std::max(0.01f, std::fabs(mrx - mlx) * 0.5f);
-            mp.lipAy = std::max(0.006f, std::fabs(botY - topY) * 0.6f);
-            mp.lipAngle = std::atan2(mry - mly, (mrx - mlx) * mp.aspect);
+            mp.lipAx = std::max(0.01f, std::fabs(mrx - mlx) * 0.5f * 0.92f);
+            mp.lipAy = std::max(0.006f, std::fabs(botY - topY) * 0.5f * 0.92f);
+            // Inner mouth opening (78/308 corners, 13/14 seam) so the tint
+            // forms a lip ring instead of painting over the teeth.
+            float iclx, icly, icrx, icry, itopX, itopY, ibotX, ibotY;
+            P(78, iclx, icly);
+            P(308, icrx, icry);
+            P(13, itopX, itopY);
+            P(14, ibotX, ibotY);
+            mp.lipInAx = std::max(0.006f, std::fabs(icrx - iclx) * 0.5f);
+            mp.lipInAy = std::max(0.004f, std::fabs(ibotY - itopY) * 0.5f);
+            // After mirroring the left corner can end up right of the right one;
+            // the shader rotates by this angle, so keep it inside (-pi/2, pi/2).
+            {
+                float ax = mlx, ay = mly, bx = mrx, by = mry;
+                if (ax > bx) {
+                    std::swap(ax, bx);
+                    std::swap(ay, by);
+                }
+                mp.lipAngle = std::atan2(by - ay, (bx - ax) * mp.aspect);
+            }
             mp.cheekLx = lx; mp.cheekLy = ly + 0.02f;
             mp.cheekRx = rx; mp.cheekRy = ry + 0.02f;
             mp.cheekR = std::max(0.03f, faceHalfW * 0.55f);
@@ -265,6 +304,14 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
             mp.lipstick = MapFace(lipV) * k;
             mp.blusher = MapFace(blushV) * k;
             mp.brightEye = MapFace(brightV) * k;
+            if (getenv("PARAM_DEBUG")) {
+                static int dbg = 0;
+                if ((dbg++ % 30) == 0) {
+                    Logf("[param] face cy=%.3f cy_roi=%.3f r=%.3f | lip c=%.3f,%.3f ax=%.3f ay=%.3f ang=%.2f",
+                         wp.faceCy, mp.lipCy, wp.faceR, mp.lipCx, mp.lipCy, mp.lipAx, mp.lipAy,
+                         mp.lipAngle);
+                }
+            }
             const LipColor c = LipstickColor(params.lipstickColor);
             mp.lipR = c.r; mp.lipG = c.g; mp.lipB = c.b;
         }

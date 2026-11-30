@@ -61,8 +61,8 @@ void main() {
   if (slim > 0.001) {
     float rl = smoothstep(1.0, 0.0, adist(uv, v2(cheekLx, cheekLy)) / faceR);
     float rr = smoothstep(1.0, 0.0, adist(uv, v2(cheekRx, cheekRy)) / faceR);
-    uv.x += (cheekLx < faceCx ? 1.0 : -1.0) * rl * slim * 0.030;
-    uv.x += (cheekRx < faceCx ? 1.0 : -1.0) * rr * slim * 0.030;
+    uv.x += (cheekLx < faceCx ? 1.0 : -1.0) * rl * slim * 0.012;
+    uv.x += (cheekRx < faceCx ? 1.0 : -1.0) * rr * slim * 0.012;
   }
 
   // Big eye: radial magnification around each eye centre.
@@ -70,28 +70,32 @@ void main() {
     vec2 eL = v2(eyeLx, eyeLy);
     vec2 dL = uv - eL; dL.x *= aspect;
     float wL = smoothstep(eyeRr, 0.0, length(dL));
-    uv -= (uv - eL) * wL * bigEye * 0.16;
+    uv -= (uv - eL) * wL * bigEye * 0.060;
 
     vec2 eR = v2(eyeRx, eyeRy);
     vec2 dR = uv - eR; dR.x *= aspect;
     float wR = smoothstep(eyeRr, 0.0, length(dR));
-    uv -= (uv - eR) * wR * bigEye * 0.16;
+    uv -= (uv - eR) * wR * bigEye * 0.060;
   }
 
   // Chin: lift slightly and narrow the jaw around the chin point.
   if (chinAmt > 0.001) {
     vec2 cp = v2(chinX, chinY);
     float w = smoothstep(1.4, 0.0, adist(uv, cp) / max(chinHalfW, 0.02));
-    uv.y += w * chinAmt * 0.020;
-    uv.x += (uv.x < chinX ? 1.0 : -1.0) * w * chinAmt * 0.010;
+    uv.y += w * chinAmt * 0.008;
+    uv.x += (uv.x < chinX ? 1.0 : -1.0) * w * chinAmt * 0.004;
   }
 
-  // Nose: pinch between the nostril points.
+  // Nose: pinch between the nostril points. The direction has to come from the
+  // geometry, not from the "L/R" names: with a mirrored frame noseLx can sit
+  // right of the face centre, and a fixed push would widen the nose instead.
   if (noseAmt > 0.001) {
     float dL = adist(uv, v2(noseLx, noseLy)) / max(noseHalfW, 0.02);
     float dR = adist(uv, v2(noseRx, noseRy)) / max(noseHalfW, 0.02);
-    uv.x += smoothstep(1.0, 0.0, dL) * noseAmt * 0.010;
-    uv.x -= smoothstep(1.0, 0.0, dR) * noseAmt * 0.010;
+    float dirL = (noseLx < faceCx) ? 1.0 : -1.0;
+    float dirR = (noseRx < faceCx) ? 1.0 : -1.0;
+    uv.x += smoothstep(1.0, 0.0, dL) * noseAmt * 0.004 * dirL;
+    uv.x += smoothstep(1.0, 0.0, dR) * noseAmt * 0.004 * dirR;
   }
 
   gl_FragColor = texture2D(inputImageTexture, clamp(uv, vec2(0.001), vec2(0.999)));

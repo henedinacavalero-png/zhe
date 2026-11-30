@@ -18,7 +18,8 @@ struct MakeupParams {
 
     // Lips: centre, half-length along the mouth, half height across it.
     float lipCx = 0.5f, lipCy = 0.6f;
-    float lipAx = 0.08f, lipAy = 0.03f;
+    float lipAx = 0.08f, lipAy = 0.03f;      // outer lip ellipse
+    float lipInAx = 0.06f, lipInAy = 0.012f;  // inner mouth opening (teeth stay clean)
     float lipAngle = 0.0f;
     float lipstick = 0.0f;
     float lipR = 0.78f, lipG = 0.30f, lipB = 0.36f;

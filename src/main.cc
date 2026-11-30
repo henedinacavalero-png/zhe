@@ -175,6 +175,8 @@ int EffectiveFps(const ICaptureSource& capture, int fallback) {
 // --engine-color-probe: feed a pure red frame through the real pipeline and
 // print the byte order of the readback buffer. This settles whether the engine
 // hands us RGBA or BGRA, which decides how the preview texture must be filled.
+static bool LoadBmpBgra(const std::string& path, std::vector<uint8_t>& out, int& w, int& h,
+                        int& stride);  // defined below, used by the colour probe
 // ------------------------------------------------------------------
 int RunEngineColorProbe(const std::string& root) {
     BeautyEngine engine;
@@ -215,12 +217,31 @@ int RunEngineColorProbe(const std::string& root) {
         printf("[engcolor] FAIL no output buffer\n");
         return 2;
     }
-    printf("[engcolor] readback first pixel = B?%u G?%u R?%u A?%u  (bytes %u %u %u %u)\n", o[0],
-           o[1], o[2], o[3], o[0], o[1], o[2], o[3]);
-    const char* verdict = (o[0] > 200 && o[2] < 50)   ? "BGRA (red in byte 0)"
-                          : (o[2] > 200 && o[0] < 50) ? "RGBA (red in byte 2)"
+    printf("[engcolor] readback bytes = %u %u %u %u (input was BGRA with R=255)\n", o[0], o[1],
+           o[2], o[3]);
+    const char* verdict = (o[0] > 200 && o[2] < 50)   ? "RGBA (byte0 = R, matches the preview texture)"
+                          : (o[2] > 200 && o[0] < 50) ? "BGRA (byte2 = R, preview would need a swap)"
                                                       : "unexpected (no clean red channel)";
     printf("[engcolor] verdict: %s\n", verdict);
+
+    // ② what the preview does with these bytes: the texture is created as
+    // DXGI_FORMAT_R8G8B8A8_UNORM, so byte0 lands in the R channel of the GPU.
+    printf("[engcolor] preview texture: DXGI_FORMAT_R8G8B8A8_UNORM -> byte0=R byte1=G byte2=B\n");
+
+    // ③ what --snapshot writes out, read back from the file itself.
+    const std::string bmpPath = root + "\\logs\\tex_probe.bmp";
+    if (SaveSnapshotBmp(bmpPath.c_str(), o, engine.OutputWidth(), engine.OutputHeight())) {
+        std::vector<uint8_t> back;
+        int bw = 0, bh = 0, bstride = 0;
+        if (LoadBmpBgra(bmpPath, back, bw, bh, bstride) && !back.empty()) {
+            printf("[engcolor] snapshot %s first pixel (BGRA in memory) = %u %u %u %u\n",
+                   bmpPath.c_str(), back[0], back[1], back[2], back[3]);
+        } else {
+            printf("[engcolor] snapshot written but could not be re-read\n");
+        }
+    } else {
+        printf("[engcolor] snapshot write failed\n");
+    }
     fflush(stdout);
     engine.Shutdown();
     return 0;
@@ -644,59 +665,81 @@ int RunFaceImageProbe(const std::string& root, const std::string& imagePath) {
         line(eyeR, 16, 0, 255, 0);
     }
 
-    // ---- background invariance + effect strength (the stage-2 gate) ----
+    // ---- background invariance + mirror symmetry (the stage-2 gate) ----
+    // Renders the frame twice (mirror off / on) and then checks two things:
+    //   1) effects change the face but leave the four corners untouched
+    //   2) mirroring is a pure geometry op, so flip(mirrorOn) must match mirrorOff
+    //      almost exactly. If the landmark X flip were missing, the warp/makeup
+    //      would sit on the wrong side and this comparison would blow up.
     {
         BeautyEngine eng;
         const bool engOk = eng.Init(root);
         if (!engOk) printf("  [effects] engine init failed: %s\n", eng.LastError().c_str());
         if (engOk) {
-            Frame f;
-            f.Allocate(w, h, PixelFormat::BGRA);
             eng.SetLandmarks(lm);
-            std::memcpy(f.data.data(), img.data(), (size_t)stride * h);
-            BeautyParams p0;
-            if (eng.Process(f, p0)) {
-                const uint8_t* a0 = eng.Output();
-                std::vector<uint8_t> base(a0, a0 + (size_t)eng.OutputWidth() * eng.OutputHeight() * 4);
-                BeautyParams p1 = p0;
-                p1.slimFace = 8.0f; p1.bigEye = 6.0f; p1.chin = 5.0f; p1.noseSlim = 6.0f;
-                p1.lipstick = 7.0f; p1.blusher = 5.0f; p1.brightEye = 4.0f;
-                Frame g;
-                g.Allocate(w, h, PixelFormat::BGRA);
-                std::memcpy(g.data.data(), img.data(), (size_t)stride * h);
-                if (eng.Process(g, p1)) {
-                    const uint8_t* a1 = eng.Output();
-                    auto meanDiff = [&](int x0, int y0, int x1, int y1) {
-                        double s = 0; int n = 0;
-                        for (int y = y0; y < y1; y += 2) {
-                            for (int x = x0; x < x1; x += 2) {
-                                const size_t o = ((size_t)y * w + x) * 4;
-                                for (int c = 0; c < 3; ++c) s += std::abs((int)base[o + c] - (int)a1[o + c]);
-                                ++n;
-                            }
+            BeautyParams p;
+            p.slimFace = 8.0f; p.bigEye = 6.0f; p.chin = 5.0f; p.noseSlim = 6.0f;
+            p.lipstick = 7.0f; p.blusher = 5.0f; p.brightEye = 4.0f;
+            const size_t n = (size_t)w * h * 4;
+            std::vector<uint8_t> plain, mirrored, plainNoFx;
+            auto run = [&](const BeautyParams& bp, std::vector<uint8_t>& out) {
+                Frame f;
+                f.Allocate(w, h, PixelFormat::BGRA);
+                std::memcpy(f.data.data(), img.data(), (size_t)stride * h);
+                if (!eng.Process(f, bp)) return false;
+                out.assign(eng.Output(), eng.Output() + n);
+                return true;
+            };
+            BeautyParams off = p;
+            off.slimFace = off.bigEye = off.chin = off.noseSlim = 0.0f;
+            off.lipstick = off.blusher = off.brightEye = 0.0f;
+            BeautyParams pMirror = p;
+            pMirror.mirror = true;
+            BeautyParams offMirror = off;
+            offMirror.mirror = true;
+            if (run(off, plainNoFx) && run(p, plain) && run(pMirror, mirrored)) {
+                auto diffAt = [&](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b,
+                                  int x0, int y0, int x1, int y1) {
+                    double s = 0; int cnt = 0;
+                    for (int y = y0; y < y1; y += 2) {
+                        for (int x = x0; x < x1; x += 2) {
+                            const size_t o = ((size_t)y * w + x) * 4;
+                            for (int c = 0; c < 3; ++c)
+                                s += std::abs((int)a[o + c] - (int)b[o + c]);
+                            ++cnt;
                         }
-                        return n ? s / (n * 3.0) : 0.0;
-                    };
-                    const int fbx0 = (int)(lm.boxX * w), fby0 = (int)(lm.boxY * h);
-                    const int fbx1 = (int)((lm.boxX + lm.boxW) * w), fby1 = (int)((lm.boxY + lm.boxH) * h);
-                    const double faceDiff = meanDiff(std::max(0, fbx0), std::max(0, fby0), std::min(w, fbx1), std::min(h, fby1));
-                    const int cw = w / 6, ch = h / 6;
-                    const double c1 = meanDiff(0, 0, cw, ch);
-                    const double c2 = meanDiff(w - cw, 0, w, ch);
-                    const double c3 = meanDiff(0, h - ch, cw, h);
-                    const double c4 = meanDiff(w - cw, h - ch, w, h);
-                    const double corner = std::max(std::max(c1, c2), std::max(c3, c4));
-                    printf("  effects: face mean diff %.2f, worst corner %.2f\n", faceDiff, corner);
-                    const bool okFace = faceDiff > 1.0;
-                    const bool okBg = corner < 1.0;
-                    printf("  face changed: %s   background untouched: %s\n",
-                           okFace ? "yes" : "NO", okBg ? "yes" : "NO");
-                    if (!okFace || !okBg) printf("  (see STAGE3B_LOG.md: tune strengths if this fails)\n");
-                } else {
-                    printf("  [effects] effects pass failed: %s\n", eng.LastError().c_str());
+                    }
+                    return cnt ? s / (cnt * 3.0) : 0.0;
+                };
+                const int bx0 = std::max(0, (int)(lm.boxX * w));
+                const int by0 = std::max(0, (int)(lm.boxY * h));
+                const int bx1 = std::min(w, (int)((lm.boxX + lm.boxW) * w));
+                const int by1 = std::min(h, (int)((lm.boxY + lm.boxH) * h));
+                const double faceDiff = diffAt(plainNoFx, plain, bx0, by0, bx1, by1);
+                const int cw = w / 6, ch = h / 6;
+                const double corner = std::max(
+                    std::max(diffAt(plainNoFx, plain, 0, 0, cw, ch),
+                             diffAt(plainNoFx, plain, w - cw, 0, w, ch)),
+                    std::max(diffAt(plainNoFx, plain, 0, h - ch, cw, h),
+                             diffAt(plainNoFx, plain, w - cw, h - ch, w, h)));
+                // flip(mirrored) vs plain, face box only
+                double s = 0; int cnt = 0;
+                for (int y = by0; y < by1; y += 2) {
+                    for (int x = bx0; x < bx1; x += 2) {
+                        const size_t o = ((size_t)y * w + x) * 4;
+                        const size_t m = ((size_t)y * w + (w - 1 - x)) * 4;
+                        for (int c = 0; c < 3; ++c)
+                            s += std::abs((int)plain[o + c] - (int)mirrored[m + c]);
+                        ++cnt;
+                    }
                 }
+                const double flipDiff = cnt ? s / (cnt * 3.0) : 0.0;
+                printf("  effects   face %.2f, worst corner %.2f -> face %s, bg %s\n", faceDiff,
+                       corner, faceDiff > 1.0 ? "ok" : "NO", corner < 1.0 ? "ok" : "NO");
+                printf("  mirror    flip(mirrored) vs unmirrored face diff %.2f -> %s\n", flipDiff,
+                       flipDiff < 6.0 ? "aligned" : "MISALIGNED");
             } else {
-                printf("  [effects] baseline failed: %s\n", eng.LastError().c_str());
+                printf("  [effects] process failed: %s\n", eng.LastError().c_str());
             }
             eng.Shutdown();
         }
