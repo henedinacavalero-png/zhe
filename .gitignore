@@ -21,3 +21,7 @@ __pycache__/
 .vs/
 .vscode/
 *.user
+# third-party runtime binaries (scripts\fetch_models.ps1 downloads them)
+third_party/onnxruntime/
+models/*.bak
+
