@@ -34,6 +34,7 @@ add_executable(beauty_vcam
   src/main.cc
   src/config.cc
   src/log.cc
+  src/crash_handler.cc
   src/capture/mf_capture.cc
   src/capture/capture_config.cc
   src/capture/dshow_capture.cc
@@ -76,7 +77,7 @@ target_link_libraries(beauty_vcam PRIVATE
   "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/lib/onnxruntime.lib"
   d3d11 dxgi d3dcompiler quartz strmiids
   mfplat mfreadwrite mfuuid mf psapi strmiids
-  ole32 oleaut32 shlwapi user32 gdi32 delayimp)
+  ole32 oleaut32 shlwapi user32 gdi32 delayimp dbghelp)
 
 # runtime assets: gpupixel.dll, softcam.dll and the res/ lookup textures
 add_custom_command(TARGET beauty_vcam POST_BUILD

@@ -33,6 +33,7 @@
 #include "sender/softcam_sink.h"
 #include "ui/preview_window.h"
 #include "face/face_tracker.h"
+#include "crash_handler.h"
 
 namespace {
 
@@ -651,6 +652,7 @@ int RunFaceImageProbe(const std::string& root, const std::string& imagePath) {
         if (engOk) {
             Frame f;
             f.Allocate(w, h, PixelFormat::BGRA);
+            eng.SetLandmarks(lm);
             std::memcpy(f.data.data(), img.data(), (size_t)stride * h);
             BeautyParams p0;
             if (eng.Process(f, p0)) {
@@ -1653,6 +1655,7 @@ int RunConfigProbe(const std::string& root) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    InstallCrashHandler();
     // Per-monitor DPI before any window is created: otherwise Windows bitmap
     // stretches the UI on 125/150% displays and text looks blurry.
     if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
@@ -2095,6 +2098,7 @@ int main(int argc, char** argv) {
             if (trackerReady) {
                 if (needFace) faceTracker.Submit(work.data.data(), work.width, work.height,
                                                  work.stride, ++faceSeq);
+                engine.SetLandmarks(faceTracker.Latest());
             }
             if (engine.Process(work, ui.params)) {
                 framesInWindow++;

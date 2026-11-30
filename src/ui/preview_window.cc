@@ -525,7 +525,40 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("提气色：只给皮肤加暖调，灰白背景不变");
     ImGui::SameLine();
     ImGui::Checkbox("水平镜像##mirror", &ui.params.mirror);
-    ImGui::TextDisabled("美型与淡妆：关键点已就位，渲染滤镜待修复后开放");
+    ImGui::Spacing();
+    ImGui::TextDisabled("美型");
+    ImGui::SetNextItemWidth(240.0f * theme_.s);
+    JellySlider("瘦脸", &ui.params.slimFace, 0.0f, 10.0f, "%.1f", theme_);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(240.0f * theme_.s);
+    JellySlider("大眼", &ui.params.bigEye, 0.0f, 10.0f, "%.1f", theme_);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(240.0f * theme_.s);
+    JellySlider("下巴", &ui.params.chin, 0.0f, 10.0f, "%.1f", theme_);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(240.0f * theme_.s);
+    JellySlider("瘦鼻", &ui.params.noseSlim, 0.0f, 10.0f, "%.1f", theme_);
+
+    ImGui::Spacing();
+    ImGui::TextDisabled("淡妆");
+    ImGui::SetNextItemWidth(240.0f * theme_.s);
+    JellySlider("口红", &ui.params.lipstick, 0.0f, 10.0f, "%.1f", theme_);
+    ImGui::SameLine();
+    for (int i = 0; i < 4; ++i) {
+        const bool sel = (ui.params.lipstickColor == i);
+        if (sel) ImGui::PushStyleColor(ImGuiCol_Button, theme_.blueB);
+        char lbl[24];
+        std::snprintf(lbl, sizeof(lbl), "%s##lip%d", kLipNames[i], i);
+        if (ImGui::Button(lbl)) ui.params.lipstickColor = i;
+        if (sel) ImGui::PopStyleColor();
+        if (i < 3) ImGui::SameLine();
+    }
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(240.0f * theme_.s);
+    JellySlider("腮红", &ui.params.blusher, 0.0f, 10.0f, "%.1f", theme_);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(240.0f * theme_.s);
+    JellySlider("亮眼", &ui.params.brightEye, 0.0f, 10.0f, "%.1f", theme_);
 
     if (ui.pushEnabled) {
         ImGui::SameLine(520.0f * theme_.s);

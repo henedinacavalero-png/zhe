@@ -91,11 +91,23 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
         return false;
     }
 
-    // Face filters are factory instances (no subclassing). Disabled until the
-    // gpupixel.dll crash is fixed, see STAGE3B_LOG.md §11.
-    warp_.reset();
-    makeup_.reset();
-    beauty_->AddSink(brightness_);
+    // Face filters are factory instances (no subclassing). Any of them failing to
+    // build falls back to the classic chain.
+    warp_ = gpupixel::FaceWarpFilter::Create();
+    makeup_ = gpupixel::MakeupFilter::Create();
+    if (warp_ && makeup_) {
+        warp_->filter()->AddSink(beauty_);
+        beauty_->AddSink(makeup_->filter());
+        makeup_->filter()->AddSink(brightness_);
+    } else {
+        warp_.reset();
+        makeup_.reset();
+        beauty_->AddSink(brightness_);
+        lastError_ = "face filters unavailable, classic chain in use";
+    }
+    // The sink must always be terminated by the last filter, otherwise
+    // SinkRawData::RenderToOutput activates a null framebuffer and faults.
+    brightness_->AddSink(sink_);
 
     inited_ = true;
     return true;
@@ -185,13 +197,93 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     beauty_->SetSharpen(MapSharpen(sharpen));
     brightness_->setBrightness(brightness);
 
+    // ---- 468 landmarks -> factory-filter uniforms ----
+    if (warp_ && makeup_) {
+        const bool hasFace = landmarks_.valid && landmarks_.weight > 0.02f;
+        gpupixel::FaceWarpParams wp;
+        gpupixel::MakeupParams mp;
+        wp.aspect = mp.aspect = (float)in.width / (float)in.height;
+        wp.hasFace = mp.hasFace = hasFace;
+        auto P = [&](int idx, float& ox, float& oy) {
+            ox = landmarks_.pts[idx * 2 + 0];
+            oy = landmarks_.pts[idx * 2 + 1];
+        };
+        if (hasFace) {
+            float lx, ly, rx, ry, ox, oy;
+            P(33, lx, ly);
+            P(133, ox, oy);
+            const float eyeLx = (lx + ox) * 0.5f, eyeLy = (ly + oy) * 0.5f;
+            const float eyeHalf = std::sqrt((lx - ox) * (lx - ox) + (ly - oy) * (ly - oy)) * 0.5f;
+            P(362, rx, ry);
+            P(263, ox, oy);
+            const float eyeRx = (rx + ox) * 0.5f, eyeRy = (ry + oy) * 0.5f;
+            const float eyeHalfR = std::sqrt((rx - ox) * (rx - ox) + (ry - oy) * (ry - oy)) * 0.5f;
+            P(234, lx, ly);
+            P(454, rx, ry);
+            const float faceHalfW = std::max(0.02f, std::fabs(rx - lx) * 0.5f);
+            float chinX, chinY, jawLx, jawLy, jawRx, jawRy;
+            P(152, chinX, chinY);
+            P(172, jawLx, jawLy);
+            P(397, jawRx, jawRy);
+            float noseLx, noseLy, noseRx, noseRy;
+            P(129, noseLx, noseLy);
+            P(358, noseRx, noseRy);
+            const float k = landmarks_.weight;
+            wp.faceCx = (lx + rx) * 0.5f;
+            wp.faceCy = (ly + ry) * 0.5f;
+            wp.faceR = faceHalfW * 1.9f;
+            wp.eyeLx = eyeLx; wp.eyeLy = eyeLy;
+            wp.eyeRx = eyeRx; wp.eyeRy = eyeRy;
+            wp.eyeR = std::max(0.02f, std::max(eyeHalf, eyeHalfR) * 1.8f);
+            wp.cheekLx = lx; wp.cheekLy = ly;
+            wp.cheekRx = rx; wp.cheekRy = ry;
+            wp.chinX = chinX; wp.chinY = chinY;
+            wp.chinHalfW = std::max(0.02f, std::fabs(jawRx - jawLx) * 0.5f);
+            wp.noseLx = noseLx; wp.noseLy = noseLy;
+            wp.noseRx = noseRx; wp.noseRy = noseRy;
+            wp.noseHalfW = std::max(0.02f, std::fabs(noseRx - noseLx));
+            wp.slim = MapFace(slimFaceV) * k;
+            wp.bigEye = MapFace(bigEyeV) * k;
+            wp.chin = MapFace(chinV) * k;
+            wp.nose = MapFace(noseV) * k;
+            float mlx, mly, mrx, mry, topX, topY, botX, botY;
+            P(61, mlx, mly);
+            P(291, mrx, mry);
+            P(0, topX, topY);
+            P(17, botX, botY);
+            mp.lipCx = (mlx + mrx) * 0.5f;
+            mp.lipCy = (topY + botY) * 0.5f;
+            mp.lipAx = std::max(0.01f, std::fabs(mrx - mlx) * 0.5f);
+            mp.lipAy = std::max(0.006f, std::fabs(botY - topY) * 0.6f);
+            mp.lipAngle = std::atan2(mry - mly, (mrx - mlx) * mp.aspect);
+            mp.cheekLx = lx; mp.cheekLy = ly + 0.02f;
+            mp.cheekRx = rx; mp.cheekRy = ry + 0.02f;
+            mp.cheekR = std::max(0.03f, faceHalfW * 0.55f);
+            mp.eyeLx = eyeLx; mp.eyeLy = eyeLy;
+            mp.eyeRx = eyeRx; mp.eyeRy = eyeRy;
+            mp.eyeR = std::max(0.02f, std::max(eyeHalf, eyeHalfR) * 2.2f);
+            mp.lipstick = MapFace(lipV) * k;
+            mp.blusher = MapFace(blushV) * k;
+            mp.brightEye = MapFace(brightV) * k;
+            const LipColor c = LipstickColor(params.lipstickColor);
+            mp.lipR = c.r; mp.lipG = c.g; mp.lipB = c.b;
+        }
+        warp_->SetParams(wp);
+        makeup_->SetParams(mp);
+        warp_->Upload();
+        makeup_->Upload();
+    }
+
     auto src =
         gpupixel::SourceImage::CreateFromBuffer(in.width, in.height, 4, rgbaScratch_.data());
     if (!src) {
         lastError_ = "SourceImage::CreateFromBuffer failed";
         return false;
     }
-    src->AddSink(beauty_);
+    if (warp_)
+        src->AddSink(warp_->filter());
+    else
+        src->AddSink(beauty_);
     src->Render();
 
     const uint8_t* out = sink_->GetRgbaBuffer();
