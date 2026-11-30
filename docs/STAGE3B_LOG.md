@@ -263,3 +263,57 @@ python -m tf2onnx.convert --tflite testdata\face_landmark.tflite \
 - `src/beauty/face_warp_filter.{h,cc}`、`makeup_filter.{h,cc}`：工厂方式已写好
 - `beauty_engine` 已回退到 `beauty→brightness`，`warp_/makeup_` 置空
 - `third_party/gpupixel` 与 HEAD 一致（未留补丁）
+
+---
+
+## 十三、根因找到并修复：`brightness_->AddSink(sink_)` 被漏掉
+
+### 抓栈方式（无需 WinDbg）
+
+机器上没有调试器，改为在程序内装 `SetUnhandledExceptionFilter` + dbghelp 走栈
+（`src/crash_handler.cc`，输出到 `logs\crash.txt` 并同步打印）。第一个 try 就抓到：
+
+```
+exception 0xC0000005 at gpupixel.dll+0x151c6
+  #00 gpupixel::GPUPixelFramebuffer::Activate+0x6
+  #01 gpupixel::SinkRawData::RenderToOutput+0x196
+  #02..04 (Render 链路)
+```
+
+### 根因
+
+我把 `beauty_engine.cc` 重写时漏了 `brightness_->AddSink(sink_);`。
+链尾没有接上 sink，`SinkRawData::RenderToOutput` 就去 `framebuffer_->Activate()`
+——空指针，崩在库里的 `+0x151c6`。
+
+**跟继承 Filter、跟 GLSL、跟工厂方式都无关。** 之前"删掉滤镜也崩"正是因为它本来就崩。
+
+### 修复
+
+链恢复为：`SourceImage → FaceWarp → BeautyFace → Makeup → Brightness → SinkRawData`，
+并在 Init 里显式保证 sink 一定被接上（注释写明原因，避免再犯）。
+
+### 验证结果
+
+| 项 | 结果 |
+|---|---|
+| `--self-test` | **PASS** |
+| `--face-probe --image=lena.bmp` 效果强度 | 人脸区平均差 **21.02**，四角最大差 **0.00**（背景零变化，符合"不拉扯背景"的硬要求） |
+| `--face-probe --seconds=6` 实时 | 检出 **92/92 = 100%**，越界点 **0**，抖动 −21% |
+| 单次推理耗时 | avg 34.3 ms / p95 47 ms（**未达 ≤10 ms 目标**，唯一未过关项） |
+| 应用运行 | 30 fps，lag 89–102 ms，内存 500 MB |
+
+### 版本控制
+
+`C:\beauty_vcam_v1` 已 `git init` 并提交两次：
+
+```
+83dad51 feat(beauty): face warp + makeup filters via gpupixel factory; fix sink tail
+5d7d76d chore: initial import - 468pt face tracking, ruddy, jelly UI
+```
+
+### 剩余工作
+
+1. 性能：34 ms → 10 ms（抽帧 1/3 或 DirectML）
+2. 打包：`make_dist.bat` / `verify_dist.ps1` 加 `onnxruntime.dll` 与 `models\`
+3. 人工验收：瘦脸/大眼/口红/腮红的实际观感
