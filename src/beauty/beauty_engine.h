@@ -24,8 +24,9 @@ class SourceRawData;
 class SinkRawData;
 class BeautyFaceFilter;
 class BrightnessFilter;
-class FaceWarpFilter;
-class MakeupFilter;
+class FaceReshapeFilter;
+class LipstickFilter;
+class BlusherFilter;
 }  // namespace gpupixel
 
 // Four everyday lipstick shades, kept in code so the lip mask stays pure maths.
@@ -94,9 +95,10 @@ public:
 private:
     std::shared_ptr<gpupixel::SinkRawData> sink_;
     std::shared_ptr<gpupixel::BeautyFaceFilter> beauty_;
-    std::shared_ptr<gpupixel::FaceWarpFilter> warp_;
-    std::shared_ptr<gpupixel::MakeupFilter> makeup_;
     std::shared_ptr<gpupixel::BrightnessFilter> brightness_;
+    std::shared_ptr<gpupixel::FaceReshapeFilter> reshape_;
+    std::shared_ptr<gpupixel::LipstickFilter> lipstick_;
+    std::shared_ptr<gpupixel::BlusherFilter> blusher_;
 
     std::vector<uint8_t> rgbaScratch_;
 
