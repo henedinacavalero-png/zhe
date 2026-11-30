@@ -10,7 +10,7 @@
 //     (10,46) (22,46)  lower cheek
 //     (14,49) (18,49)  jaw
 //     (16,49)          chin
-//   bigEye pairs (centre, corner) -> radius = |corner - centre| * 5
+//   bigEye pairs (centre, radius source) -> radius = |source - centre| * 5
 //     (74,72) (77,75)
 //
 // Our kGpu111To468 table was derived for the makeup mesh (lips 84..103 work
@@ -19,9 +19,20 @@
 // 46 and 49 even resolved to the same 468 point, making curveWarp() divide by
 // a zero radius.
 //
-// So the reshape filter gets its own mapping. Only the 17 slots above are
+// So the reshape filter gets its own mapping. Only the slots above are
 // overridden; everything else falls through to kGpu111To468 and is unused by
 // the shader. Lipstick / blusher keep using kGpu111To468 untouched.
+//
+// IMPORTANT: slots 72, 74, 75 and 77 are NOT resolved here. The four eye
+// values are computed per frame in BeautyEngine::Process() (see the pull()
+// lambda in beauty_engine.cc), because
+//   * MediaPipe's 468-point model has no iris vertex, so an eye centre has to
+//     be averaged from the ring vertices instead of borrowed from a landmark;
+//   * the radius source is synthesised as centre + 0.45 * (inner corner -
+//     centre). A real corner yields a ~95 px disc that bulges the whole
+//     mid-face, a real lid point a ~20 px disc that is invisible.
+// Anything returned for those slots is therefore a dead fallback and never
+// reaches the GPU. Do not "fix" them by putting a landmark id here.
 #pragma once
 
 #include "gpu111_table.h"
@@ -34,11 +45,7 @@ inline int ReshapePoint468(int i) {
         case 45: return 4;    // nose tip
         case 46: return 0;    // philtrum / upper lip centre
         case 49: return 175;  // chin centre
-        // Eye zoom: centre + corner of the same eye.
-        case 72: return 158;  // right upper lid (radius source, ~half eye height)
-        case 74: return 159;  // right upper lid centre (zoom centre)
-        case 75: return 385;  // left upper lid (radius source)
-        case 77: return 386;  // left upper lid centre (zoom centre)
+        // 72 / 74 / 75 / 77: overridden by the engine, intentionally absent.
         default: return kGpu111To468[i];
     }
 }
