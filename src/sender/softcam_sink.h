@@ -48,8 +48,9 @@ private:
     std::mutex mutex_;
     std::condition_variable cv_;
 
-    std::vector<uint8_t> slot_;     // producer side (written by Push)
-    std::vector<uint8_t> sendBuf_;  // consumer side (read by sender thread)
+    std::vector<uint8_t> slot_;      // producer side, RGBA (written by Push)
+    std::vector<uint8_t> sendRgba_;  // consumer side, RGBA (read by sender thread)
+    std::vector<uint8_t> sendBuf_;   // BGR staging handed to scSendFrame
     bool hasNew_ = false;
     int width_ = 0;
     int height_ = 0;

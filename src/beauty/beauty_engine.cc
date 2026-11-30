@@ -177,28 +177,69 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
 
     const int outStride = in.width * 4;
     const int ruddyFixed = (int)(MapRuddy(ruddy) * 256.0f);
-    for (int y = 0; y < in.height; ++y) {
-        const uint8_t* srcRow = in.data.data() + (size_t)y * in.stride;
-        uint8_t* dst = rgbaScratch_.data() + (size_t)y * outStride;
-        if (params.mirror) {
-            for (int x = 0; x < in.width; ++x) {
-                const uint8_t* s = srcRow + (size_t)(in.width - 1 - x) * 4;
-                uint8_t* d = dst + (size_t)x * 4;
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = s[3];
-                if (ruddyFixed > 0) ApplyRuddy(d, ruddyFixed);
+    // Fast path: no mirror, no ruddy -> pure channel swizzle, four pixels per
+    // iteration through 32-bit loads/stores. The byte-wise version cost ~10 ms
+    // per 1080p frame, which pushed the whole loop (and therefore both the
+    // preview and the virtual camera) below 60 fps.
+    if (!params.mirror && ruddyFixed == 0) {
+        for (int y = 0; y < in.height; ++y) {
+            const uint8_t* s = in.data.data() + (size_t)y * in.stride;
+            uint8_t* d = rgbaScratch_.data() + (size_t)y * outStride;
+            int x = 0;
+            for (; x + 4 <= in.width; x += 4) {
+                uint32_t p0, p1, p2, p3;
+                std::memcpy(&p0, s + 0, 4);
+                std::memcpy(&p1, s + 4, 4);
+                std::memcpy(&p2, s + 8, 4);
+                std::memcpy(&p3, s + 12, 4);
+                const uint32_t q0 = ((p0 & 0x00FF0000u) >> 16) | (p0 & 0x0000FF00u) |
+                                    ((p0 & 0x000000FFu) << 16) | (p0 & 0xFF000000u);
+                const uint32_t q1 = ((p1 & 0x00FF0000u) >> 16) | (p1 & 0x0000FF00u) |
+                                    ((p1 & 0x000000FFu) << 16) | (p1 & 0xFF000000u);
+                const uint32_t q2 = ((p2 & 0x00FF0000u) >> 16) | (p2 & 0x0000FF00u) |
+                                    ((p2 & 0x000000FFu) << 16) | (p2 & 0xFF000000u);
+                const uint32_t q3 = ((p3 & 0x00FF0000u) >> 16) | (p3 & 0x0000FF00u) |
+                                    ((p3 & 0x000000FFu) << 16) | (p3 & 0xFF000000u);
+                std::memcpy(d + 0, &q0, 4);
+                std::memcpy(d + 4, &q1, 4);
+                std::memcpy(d + 8, &q2, 4);
+                std::memcpy(d + 12, &q3, 4);
+                s += 16;
+                d += 16;
             }
-        } else {
-            for (int x = 0; x < in.width; ++x) {
-                const uint8_t* s = srcRow + (size_t)x * 4;
-                uint8_t* d = dst + (size_t)x * 4;
+            for (; x < in.width; ++x) {
                 d[0] = s[2];
                 d[1] = s[1];
                 d[2] = s[0];
                 d[3] = s[3];
-                if (ruddyFixed > 0) ApplyRuddy(d, ruddyFixed);
+                s += 4;
+                d += 4;
+            }
+        }
+    } else {
+        for (int y = 0; y < in.height; ++y) {
+            const uint8_t* srcRow = in.data.data() + (size_t)y * in.stride;
+            uint8_t* dst = rgbaScratch_.data() + (size_t)y * outStride;
+            if (params.mirror) {
+                for (int x = 0; x < in.width; ++x) {
+                    const uint8_t* s = srcRow + (size_t)(in.width - 1 - x) * 4;
+                    uint8_t* d = dst + (size_t)x * 4;
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = s[3];
+                    if (ruddyFixed > 0) ApplyRuddy(d, ruddyFixed);
+                }
+            } else {
+                for (int x = 0; x < in.width; ++x) {
+                    const uint8_t* s = srcRow + (size_t)x * 4;
+                    uint8_t* d = dst + (size_t)x * 4;
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = s[3];
+                    if (ruddyFixed > 0) ApplyRuddy(d, ruddyFixed);
+                }
             }
         }
     }

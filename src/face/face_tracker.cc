@@ -700,9 +700,16 @@ bool FaceTracker::Init(const std::string& modelDir, std::string& err) {
         impl_->env = Ort::Env(ORT_LOGGING_LEVEL_WARNING, "beauty_vcam");
         // 36 ms/frame with 2 threads was the bottleneck on the 8 s live probe;
         // the machine has plenty of cores and inference runs off the render thread.
+        // 8 spinning intra-op workers starved the render thread: measured
+        // 7 ms -> 25 ms per frame in BeautyEngine::Process once tracking kicked
+        // in, which made both the preview and the virtual camera stutter.
+        // Four workers with spinning disabled keeps latency but stops the
+        // busy-wait from eating the whole CPU.
         unsigned hw = std::thread::hardware_concurrency();
         if (hw == 0) hw = 4;
-        impl_->opts.SetIntraOpNumThreads((int)std::min(8u, std::max(2u, hw - 2)));
+        impl_->opts.SetIntraOpNumThreads((int)(hw >= 8 ? 4u : 2u));
+        impl_->opts.AddConfigEntry("session.intra_op.allow_spinning", "0");
+        impl_->opts.AddConfigEntry("session.inter_op.allow_spinning", "0");
         impl_->opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
     } catch (const std::exception& e) {
         err = std::string("ort env: ") + e.what();
@@ -744,10 +751,29 @@ void FaceTracker::Submit(const uint8_t* bgra, int width, int height, int stride,
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         if (impl_->pending) return;  // worker is behind; drop this one
-        impl_->frame.assign(bgra, bgra + bytes);
-        impl_->fw = width;
-        impl_->fh = height;
-        impl_->fstride = stride;
+        // Both networks work on <=640 px input, so copying the full 1080p frame
+        // (8 MB per submit) was pure memory traffic on the render thread.
+        // Nearest-neighbour downscale to 640 wide during the copy instead.
+        const int dw = (width > 640) ? 640 : width;
+        const int dh = (int)((long long)height * dw / width);
+        if (dw == width) {
+            impl_->frame.assign(bgra, bgra + bytes);
+            impl_->fstride = stride;
+        } else {
+            impl_->frame.resize((size_t)dw * dh * 4);
+            uint8_t* dst = impl_->frame.data();
+            for (int y = 0; y < dh; ++y) {
+                const uint8_t* srcRow = bgra + (size_t)((long long)y * height / dh) * stride;
+                uint8_t* dstRow = dst + (size_t)y * dw * 4;
+                for (int x = 0; x < dw; ++x) {
+                    const uint8_t* px = srcRow + (size_t)((long long)x * width / dw) * 4;
+                    std::memcpy(dstRow + (size_t)x * 4, px, 4);
+                }
+            }
+            impl_->fstride = dw * 4;
+        }
+        impl_->fw = dw;
+        impl_->fh = dh;
         impl_->fseq = seq;
         impl_->pending = true;
     }

@@ -5,7 +5,10 @@
 // ------------------------------------------------------------------
 #define NOMINMAX
 #include <windows.h>
+#include <mmsystem.h>
 #include <psapi.h>
+
+#pragma comment(lib, "winmm.lib")
 #include <shellapi.h>
 #include <shlwapi.h>
 
@@ -1724,6 +1727,15 @@ int RunConfigProbe(const std::string& root) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // 1 ms timer resolution. Without it Sleep(8) is rounded up to the default
+    // 15.6 ms tick, so the UI paced itself at ~36 ms per frame (=28 fps) while
+    // the camera delivered 30 fps: the preview visibly stuttered even though
+    // no single stage was slow.
+    timeBeginPeriod(1);
+    struct TimerResolutionGuard {
+        ~TimerResolutionGuard() { timeEndPeriod(1); }
+    } timerGuard;
+
     InstallCrashHandler();
     // Per-monitor DPI before any window is created: otherwise Windows bitmap
     // stretches the UI on 125/150% displays and text looks blurry.
@@ -2145,6 +2157,13 @@ int main(int argc, char** argv) {
         // Present at a fixed cadence: this camera hands over ~15 frames every
         // ~500 ms, so consuming the burst immediately made the preview jump 15
         // times and then freeze for 460 ms (visibly stuttering).
+        // Phase timing (LOOP_TRACE=1): tells us whether the 1080p stutter is
+        // the engine, the push copy or the UI present.
+        static const bool loopTrace = std::getenv("LOOP_TRACE") != nullptr;
+        static double accProcess = 0.0, accPush = 0.0, accPump = 0.0, accSleep = 0.0;
+        static int accFrames = 0;
+        static double accSpanMs = 1000.0;
+        static double accSpanStart = NowMs();
         bool gotFrame = false;
         if (NowMs() >= nextPresentMs) {
             {
@@ -2173,11 +2192,20 @@ int main(int argc, char** argv) {
                                                  work.stride, ++faceSeq);
                 engine.SetLandmarks(faceTracker.Latest());
             }
-            if (engine.Process(work, ui.params)) {
+            const auto tProc0 = std::chrono::steady_clock::now();
+            const bool procOk = engine.Process(work, ui.params);
+            if (loopTrace)
+                accProcess += std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - tProc0).count();
+            if (procOk) {
                 framesInWindow++;
                 ++processedFrames;
                 if (pushEnabled) {
+                    const auto tPush0 = std::chrono::steady_clock::now();
                     sink.Push(engine.Output(), engine.OutputWidth(), engine.OutputHeight());
+                    if (loopTrace)
+                        accPush += std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - tPush0).count();
                 }
                 if (!snapshotPath.empty() && processedFrames == 20) {
                     if (SaveSnapshotBmp(snapshotPath.c_str(), engine.Output(), engine.OutputWidth(),
@@ -2216,6 +2244,17 @@ int main(int argc, char** argv) {
                        engine.OutputHeight(), fps, (unsigned long long)sink.Stats().sent);
                 Logf("[STAT] %dx%d %.1f fps lag=%.0fms sent=%llu", engine.OutputWidth(),
                      engine.OutputHeight(), fps, lastLagMs, (unsigned long long)sink.Stats().sent);
+                if (loopTrace && accFrames > 0) {
+                    Logf("[LOOP] n=%d process=%.1fms push=%.1fms pump=%.1fms sleep=%.1fms "
+                         "loopFps=%.1f",
+                         accFrames, accProcess / accFrames, accPush / accFrames,
+                         accPump / accFrames, accSleep / accFrames,
+                         1000.0 * accFrames / (accSpanMs > 1.0 ? accSpanMs : 1.0));
+                    accProcess = accPush = accPump = accSleep = 0.0;
+                    accSpanMs = NowMs() - accSpanStart;
+                    accSpanStart = NowMs();
+                    accFrames = 0;
+                }
                 fflush(stdout);
             }
         }
@@ -2243,10 +2282,20 @@ ui.pushEnabled = pushEnabled;
             double wakeMs = (nextUiMs > t0) ? nextUiMs : t0;
             if (nextPresentMs > t0 && nextPresentMs < wakeMs) wakeMs = nextPresentMs;
             const double waitMs = wakeMs - t0;
+            const auto tSleep0 = std::chrono::steady_clock::now();
             if (waitMs > 1.0) Sleep((DWORD)(waitMs > 8.0 ? 8.0 : waitMs));
+            if (loopTrace)
+                accSleep += std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - tSleep0).count();
         }
 
+        const auto tPump0 = std::chrono::steady_clock::now();
         window.Pump(ui, engine.Output(), engine.OutputWidth(), engine.OutputHeight());
+        if (loopTrace) {
+            accPump += std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - tPump0).count();
+            ++accFrames;
+        }
         // The bottom-bar pill owns push on/off. The sink stays initialised, so
         // pausing and resuming only gates Sink::Push() - no restart, no re-register.
         if (ui.pushEnabled != pushEnabled) pushEnabled = ui.pushEnabled;
