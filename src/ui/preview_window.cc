@@ -759,18 +759,46 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             slider("##s_white", "美白", &ui.params.white, 0.0f, 10.0f, "%.1f", false);
             slider("##s_sharp", "锐化补偿", &ui.params.sharpen, 0.0f, 10.0f, "%.1f", false);
             slider("##s_ruddy", "红润", &ui.params.ruddy, 0.0f, 10.0f, "%.1f", false);
-            dy += 8.0f * S;
-            dl->AddText(fontSmall_, 11.0f * S, ImVec2(dx, dy), colInkDim,
-                        "美型与淡妆在「色彩」页调整前保持默认");
         } else if (ui.drawer == 2) {
+            // Four built-in portrait grades. They only re-mix colour, never
+            // geometry, so the no-warp guarantee holds.
+            static const char* kToneNames[4] = {"原色", "清透冷白", "暖光粉嫩", "高级质感"};
+            const float pillGap = 8.0f * S;
+            const float pillW = (dw - pillGap * 3.0f) * 0.25f;
+            const float pillH = 30.0f * S;
+            for (int i = 0; i < 4; ++i) {
+                const ImVec2 mn(dx + i * (pillW + pillGap), dy);
+                const ImVec2 mx(mn.x + pillW, mn.y + pillH);
+                char id[32];
+                std::snprintf(id, sizeof(id), "##tone%d", i);
+                auto hit = probe(id, mn, mx);
+                const bool sel = (ui.params.toneStyle == i);
+                if (sel) {
+                    dl->AddRectFilled(mn, mx, colSelBg, 6.0f * S);
+                    dl->AddRect(mn, mx, colSelBorder, 6.0f * S, 0, 1.5f);
+                } else {
+                    dl->AddRectFilled(mn, mx, colWhite, 6.0f * S);
+                    dl->AddRect(mn, mx, hit.first ? colInkDim : colLine, 6.0f * S, 0, 1.0f);
+                }
+                const float tw = textW(kToneNames[i]);
+                dl->AddText(fontSmall_, 12.0f * S,
+                            ImVec2(mn.x + (pillW - tw) * 0.5f, mn.y + 8.0f * S),
+                            sel ? colInk : colInkDim, kToneNames[i]);
+                if (hit.second) {
+                    ui.params.toneStyle = i;
+                    // Picking a style with no strength would look like a dead
+                    // button, so give it a sensible default.
+                    if (i != 0 && ui.params.toneStrength < 1.0f) ui.params.toneStrength = 4.0f;
+                    if (i == 0) ui.params.toneStrength = 0.0f;
+                }
+            }
+            dy += pillH + 14.0f * S;
+            slider("##s_tonestr", "滤镜强度", &ui.params.toneStrength, 0.0f, 10.0f, "%.1f",
+                   ui.params.toneStyle == 0);
+            slider("##s_shadow", "阴影补光", &ui.params.shadowLift, 0.0f, 10.0f, "%.1f", false);
+            slider("##s_glow", "柔光美肤", &ui.params.softGlow, 0.0f, 10.0f, "%.1f", false);
+            slider("##s_warm", "色温", &ui.params.warmth, -5.0f, 5.0f, "%.1f", false);
             slider("##s_bright", "亮度", &ui.params.brightness, -1.0f, 1.0f, "%.2f", false);
-            dy += 8.0f * S;
-            dl->AddLine(ImVec2(dx, dy), ImVec2(dx + dw, dy), colLine, 1.0f);
-            dy += 14.0f * S;
-            dl->AddText(fontSmall_, 11.0f * S, ImVec2(dx, dy), colInkDim,
-                        "阴影补光 / 对比度 / 色温 尚未接入渲染链，");
-            dy += 16.0f * S;
-            dl->AddText(fontSmall_, 11.0f * S, ImVec2(dx, dy), colInkDim, "这里不放空壳滑块。");
         } else if (ui.drawer == 3) {
             char res[96];
             std::snprintf(res, sizeof(res), "当前采集 %dx%d · %d fps", imgWidth, imgHeight,
@@ -805,15 +833,18 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     ui.capW = opts[i].w;
                     ui.capH = opts[i].h;
                     ui.restartNeeded = true;
+                    // The hint below promises the value is written, so write it
+                    // right away instead of waiting for another click on 保存.
+                    ui.saveRequested = true;
                 }
                 dy += 40.0f * S;
             }
             if (ui.restartNeeded) {
-                dl->AddText(fontSmall_, 11.0f * S, ImVec2(dx, dy), JellyU32(theme_.amber),
-                            "采集参数已改，同一进程无法重开摄像头。");
+                dl->AddText(fontSmall_, 11.0f * S, ImVec2(dx, dy), JellyU32(theme_.mintB),
+                            "已保存到 config.json，重启程序生效。");
                 dy += 16.0f * S;
                 dl->AddText(fontSmall_, 11.0f * S, ImVec2(dx, dy), colInkDim,
-                            "保存后重启程序生效。");
+                            "同一进程无法重开摄像头，必须重启。");
             } else {
                 dl->AddText(fontSmall_, 11.0f * S, ImVec2(dx, dy), colInkDim,
                             "修改会写入 config.json，重启后生效。");

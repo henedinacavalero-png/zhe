@@ -41,6 +41,7 @@ add_executable(beauty_vcam
   src/capture/native_props.cc
   src/capture/camera_props.cc
   src/beauty/beauty_engine.cc
+  src/beauty/color_effect_filter.cc
   src/beauty/face_warp_filter.cc
   src/beauty/makeup_filter.cc
   src/sender/softcam_sink.cc

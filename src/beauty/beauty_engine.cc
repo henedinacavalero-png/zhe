@@ -98,6 +98,11 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
         lastError_ = "core GPUPixel filters failed to create";
         return false;
     }
+    // Portrait light / colour pass. Created through the factory inside the
+    // GPUPixel context; it never touches geometry, so the no-warp guarantee
+    // still holds.
+    const bool colorOk = color_.Init();
+    if (!colorOk) Logf("[ENGINE] color effect unavailable, chain stays classical");
 
     // Face-shape / makeup filters are BUILT but kept OFF the default chain.
     // Reason: FaceReshapeFilter's outer contour (3,7,10,...,29) still maps to
@@ -112,20 +117,35 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
         lipstick_ = gpupixel::LipstickFilter::Create();
         blusher_ = gpupixel::BlusherFilter::Create();
     }
+    // Tail of the skin chain, then the colour pass, then the brightness trim.
+    std::shared_ptr<gpupixel::Filter> tail = beauty_;
     if (reshape_ && lipstick_ && blusher_) {
         reshape_->AddSink(beauty_);
         beauty_->AddSink(lipstick_);
         lipstick_->AddSink(blusher_);
-        blusher_->AddSink(brightness_);
+        tail = blusher_;
     } else {
         reshape_.reset();
         lipstick_.reset();
         blusher_.reset();
-        beauty_->AddSink(brightness_);
+    }
+
+    // Colour pass sits between the skin smoothing and the final brightness
+    // trim, so shadow lift happens after the blur (no halos in the shadows).
+    if (colorOk && color_.Shared()) {
+        // The colour shader now also applies the brightness trim, so the
+        // separate BrightnessFilter pass is skipped entirely (one full-screen
+        // trip saved at 1080p).
+        tail->AddSink(color_.Shared());
+        color_.Shared()->AddSink(sink_);
+        brightnessActive_ = false;
+    } else {
+        tail->AddSink(brightness_);
+        brightnessActive_ = true;
     }
     // The sink must always be terminated by the last filter, otherwise
     // SinkRawData::RenderToOutput activates a null framebuffer and faults.
-    brightness_->AddSink(sink_);
+    if (brightnessActive_) brightness_->AddSink(sink_);
 
     inited_ = true;
     return true;
@@ -169,6 +189,11 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     float lipV = params.lipstick;
     float blushV = params.blusher;
     float brightV = params.brightEye;
+    float shadowLiftV = params.shadowLift;
+    float softGlowV = params.softGlow;
+    float warmthV = params.warmth;
+    int toneStyleV = params.toneStyle;
+    float toneStrengthV = params.toneStrength;
     if (params.bypass) {
         smooth = 0.0f;
         white = 0.0f;
@@ -176,6 +201,8 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         sharpen = 0.0f;
         ruddy = 0.0f;
         slimFaceV = bigEyeV = chinV = noseV = lipV = blushV = brightV = 0.0f;
+        shadowLiftV = softGlowV = warmthV = toneStrengthV = 0.0f;
+        toneStyleV = 0;
     }
 
     // BGRA -> RGBA (GPUPixel expects RGBA), optional horizontal mirror, ruddy.
@@ -254,7 +281,17 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     beauty_->SetBlurAlpha(MapSmooth(smooth));
     beauty_->SetWhite(MapWhite(white));
     beauty_->SetSharpen(MapSharpen(sharpen));
-    brightness_->setBrightness(brightness);
+    if (brightnessActive_) brightness_->setBrightness(brightness);
+
+    // Colour / light pass. Slider ranges are mapped here so the shader stays
+    // in 0..1 and the UI can keep its 0..10 / -5..5 world.
+    if (color_.Ready()) {
+        color_.SetImageSize(in.width, in.height);
+        if (!brightnessActive_) color_.SetExposure(brightness);
+        color_.SetParams(Clamp01(shadowLiftV / 10.0f), Clamp01(softGlowV / 10.0f),
+                         warmthV < -5.0f ? -1.0f : (warmthV > 5.0f ? 1.0f : warmthV / 5.0f),
+                         toneStyleV, Clamp01(toneStrengthV / 10.0f));
+    }
 
     // ---- 468 landmarks -> GPUPixel's 111-point mesh ----
     if (reshape_ && lipstick_ && blusher_) {

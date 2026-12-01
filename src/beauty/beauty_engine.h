@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "beauty/color_effect_filter.h"
 #include "frame.h"
 #include "face/face_tracker.h"
 
@@ -55,6 +56,13 @@ struct BeautyParams {
     int lipstickColor = 0;    // 色号 0..3
     float blusher = 0.0f;     // 腮红
     float brightEye = 0.0f;   // 亮眼
+
+    // Colour / light pass (ColorEffectFilter). Geometry-free on purpose.
+    float shadowLift = 0.0f;   // 阴影补光 0..10
+    float softGlow = 0.0f;     // 柔光美肤 0..10
+    float warmth = 0.0f;       // 色温 -5..5 (负数去黄)
+    int toneStyle = 0;         // 0 原色 / 1 清透冷白 / 2 暖光粉嫩 / 3 高级质感
+    float toneStrength = 0.0f;  // 风格强度 0..10
 
     // "Hold to compare": zero the look parameters for this frame but keep
     // running through the same pipeline, so there is no re-link / stall.
@@ -96,6 +104,8 @@ private:
     std::shared_ptr<gpupixel::SinkRawData> sink_;
     std::shared_ptr<gpupixel::BeautyFaceFilter> beauty_;
     std::shared_ptr<gpupixel::BrightnessFilter> brightness_;
+    ColorEffectFilter color_;   // portrait light / colour pass
+    bool brightnessActive_ = true;  // false when the colour pass owns the trim
     std::shared_ptr<gpupixel::FaceReshapeFilter> reshape_;
     std::shared_ptr<gpupixel::LipstickFilter> lipstick_;
     std::shared_ptr<gpupixel::BlusherFilter> blusher_;

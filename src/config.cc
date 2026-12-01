@@ -150,6 +150,96 @@ const char* PresetKey(Preset p) {
     }
 }
 
+// Presets only touch the skin + light pipeline: every geometry and makeup value
+// stays 0, so clicking a preset can never distort the picture.
+void ApplyPreset(Preset p, BeautyParams& params) {
+    switch (p) {
+        case Preset::Natural:
+            // Style 1 = 清透冷白
+            params.smooth = 3.0f;
+            params.white = 2.5f;
+            params.brightness = 0.00f;
+            params.sharpen = 2.5f;
+            params.ruddy = 1.5f;
+            params.shadowLift = 3.0f;
+            params.softGlow = 2.0f;
+            params.warmth = -0.5f;
+            params.toneStyle = 1;
+            params.toneStrength = 3.5f;
+            params.slimFace = 0.0f;
+            params.bigEye = 0.0f;
+            params.chin = 0.0f;
+            params.noseSlim = 0.0f;
+            params.lipstick = 0.0f;
+            params.lipstickColor = 0;
+            params.blusher = 0.0f;
+            params.brightEye = 0.0f;
+            break;
+        case Preset::Fresh:
+            params.smooth = 3.5f;
+            params.white = 4.0f;
+            params.brightness = 0.00f;
+            params.sharpen = 2.5f;
+            params.ruddy = 1.0f;
+            params.shadowLift = 2.5f;
+            params.softGlow = 2.5f;
+            params.warmth = -1.5f;
+            params.toneStyle = 1;
+            params.toneStrength = 6.0f;
+            params.slimFace = 0.0f;
+            params.bigEye = 0.0f;
+            params.chin = 0.0f;
+            params.noseSlim = 0.0f;
+            params.lipstick = 0.0f;
+            params.lipstickColor = 0;
+            params.blusher = 0.0f;
+            params.brightEye = 0.0f;
+            break;
+        case Preset::Backlight:
+            params.smooth = 3.0f;
+            params.white = 2.5f;
+            params.brightness = 0.00f;
+            params.sharpen = 2.5f;
+            params.ruddy = 1.5f;
+            params.shadowLift = 5.5f;
+            params.softGlow = 2.0f;
+            params.warmth = 0.0f;
+            params.toneStyle = 2;
+            params.toneStrength = 3.0f;
+            params.slimFace = 0.0f;
+            params.bigEye = 0.0f;
+            params.chin = 0.0f;
+            params.noseSlim = 0.0f;
+            params.lipstick = 0.0f;
+            params.lipstickColor = 0;
+            params.blusher = 0.0f;
+            params.brightEye = 0.0f;
+            break;
+        case Preset::Original:
+            params.smooth = 0.0f;
+            params.white = 0.0f;
+            params.brightness = 0.0f;
+            params.sharpen = 0.0f;
+            params.ruddy = 0.0f;
+            params.shadowLift = 0.0f;
+            params.softGlow = 0.0f;
+            params.warmth = 0.0f;
+            params.toneStyle = 0;
+            params.toneStrength = 0.0f;
+            params.slimFace = 0.0f;
+            params.bigEye = 0.0f;
+            params.chin = 0.0f;
+            params.noseSlim = 0.0f;
+            params.lipstick = 0.0f;
+            params.lipstickColor = 0;
+            params.blusher = 0.0f;
+            params.brightEye = 0.0f;
+            break;
+        default:
+            break;  // Custom: keep whatever is there
+    }
+}
+
 const char* PresetLabelZh(Preset p) {
     switch (p) {
         case Preset::Natural: return "自然通透";
@@ -168,75 +258,6 @@ Preset PresetFromKey(const std::string& key) {
     return Preset::Custom;
 }
 
-void ApplyPreset(Preset p, BeautyParams& params) {
-    switch (p) {
-        case Preset::Natural:
-            // Presets only touch the stable skin pipeline (smooth/white/sharpen/
-            // ruddy/brightness). Face-shape and makeup stay at 0 until the
-            // reshape outer contour is mapped correctly - clicking a preset must
-            // never distort the picture.
-            params.smooth = 4.0f;
-            params.white = 3.0f;
-            params.brightness = 0.00f;
-            params.sharpen = 2.0f;
-            params.ruddy = 0.5f;
-            params.slimFace = 0.0f;
-            params.bigEye = 0.0f;
-            params.chin = 0.0f;
-            params.noseSlim = 0.0f;
-            params.lipstick = 0.0f;
-            params.lipstickColor = 0;
-            params.blusher = 0.0f;
-            params.brightEye = 0.0f;
-            break;
-        case Preset::Fresh:
-            params.smooth = 4.5f;
-            params.white = 5.0f;
-            params.brightness = 0.05f;
-            params.sharpen = 2.5f;
-            params.ruddy = 2.0f;
-            params.slimFace = 0.0f;
-            params.bigEye = 0.0f;
-            params.chin = 0.0f;
-            params.noseSlim = 0.0f;
-            params.lipstick = 0.0f;
-            params.lipstickColor = 0;
-            params.blusher = 0.0f;
-            params.brightEye = 0.0f;
-            break;
-        case Preset::Backlight:
-            params.smooth = 3.5f;
-            params.white = 3.0f;
-            params.brightness = 0.15f;
-            params.sharpen = 3.0f;
-            params.ruddy = 0.8f;
-            params.slimFace = 0.0f;
-            params.bigEye = 0.0f;
-            params.chin = 0.0f;
-            params.noseSlim = 0.0f;
-            params.lipstick = 0.0f;
-            params.blusher = 0.0f;
-            params.brightEye = 0.0f;
-            break;
-        case Preset::Original:
-            params.smooth = 0.0f;
-            params.white = 0.0f;
-            params.brightness = 0.0f;
-            params.sharpen = 0.0f;
-            params.ruddy = 0.0f;
-            params.slimFace = 0.0f;
-            params.bigEye = 0.0f;
-            params.chin = 0.0f;
-            params.noseSlim = 0.0f;
-            params.lipstick = 0.0f;
-            params.blusher = 0.0f;
-            params.brightEye = 0.0f;
-            break;
-        default:
-            break;  // Custom: keep whatever is there
-    }
-}
-
 Preset MatchPreset(const BeautyParams& params) {
     const Preset candidates[] = {Preset::Natural, Preset::Fresh, Preset::Backlight, Preset::Original};
     for (Preset p : candidates) {
@@ -252,7 +273,12 @@ Preset MatchPreset(const BeautyParams& params) {
             fabsf(probe.lipstick - params.lipstick) < 0.01f &&
             probe.lipstickColor == params.lipstickColor &&
             fabsf(probe.blusher - params.blusher) < 0.01f &&
-            fabsf(probe.brightEye - params.brightEye) < 0.01f) {
+            fabsf(probe.brightEye - params.brightEye) < 0.01f &&
+            fabsf(probe.shadowLift - params.shadowLift) < 0.01f &&
+            fabsf(probe.softGlow - params.softGlow) < 0.01f &&
+            fabsf(probe.warmth - params.warmth) < 0.01f &&
+            probe.toneStyle == params.toneStyle &&
+            fabsf(probe.toneStrength - params.toneStrength) < 0.01f) {
             return p;
         }
     }
@@ -283,6 +309,17 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
         GetFloat(json, "lipstick_color", lipColorIdx);
         cfg.beauty.lipstickColor = (int)lipColorIdx;
     }
+    // Colour / light pass. Old config.json files simply lack these keys and keep
+    // the zero defaults, which is exactly the neutral look.
+    GetFloat(json, "shadow_lift", cfg.beauty.shadowLift);
+    GetFloat(json, "soft_glow", cfg.beauty.softGlow);
+    GetFloat(json, "warmth", cfg.beauty.warmth);
+    {
+        float style = (float)cfg.beauty.toneStyle;
+        GetFloat(json, "tone_style", style);
+        cfg.beauty.toneStyle = (int)style;
+    }
+    GetFloat(json, "tone_strength", cfg.beauty.toneStrength);
 
     GetBool(json, "mirror", cfg.beauty.mirror);
     GetString(json, "preset", cfg.preset);
@@ -324,6 +361,13 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     clamp01(cfg.beauty.brightEye);
     if (cfg.beauty.lipstickColor < 0) cfg.beauty.lipstickColor = 0;
     if (cfg.beauty.lipstickColor > 3) cfg.beauty.lipstickColor = 3;
+    clamp01(cfg.beauty.shadowLift);
+    clamp01(cfg.beauty.softGlow);
+    clamp01(cfg.beauty.toneStrength);
+    if (cfg.beauty.warmth < -5.0f) cfg.beauty.warmth = -5.0f;
+    if (cfg.beauty.warmth > 5.0f) cfg.beauty.warmth = 5.0f;
+    if (cfg.beauty.toneStyle < 0) cfg.beauty.toneStyle = 0;
+    if (cfg.beauty.toneStyle > 3) cfg.beauty.toneStyle = 3;
     return true;
 }
 
@@ -366,6 +410,16 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     sprintf_s(buf, sizeof(buf), "  \"blusher\": %.2f,\n", cfg.beauty.blusher);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"bright_eye\": %.2f,\n", cfg.beauty.brightEye);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"shadow_lift\": %.2f,\n", cfg.beauty.shadowLift);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"soft_glow\": %.2f,\n", cfg.beauty.softGlow);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"warmth\": %.2f,\n", cfg.beauty.warmth);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"tone_style\": %d,\n", cfg.beauty.toneStyle);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"tone_strength\": %.2f,\n", cfg.beauty.toneStrength);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"mirror\": %s,\n", cfg.beauty.mirror ? "true" : "false");
     out += buf;

@@ -1567,6 +1567,9 @@ int RunBeautyProbe(const std::string& root) {
         float smooth, white, sharpen, brightness;
         bool bypass;
         float ruddy = 0.0f;
+        // Colour pass
+        float shadow = 0.0f, glow = 0.0f, warmth = 0.0f, toneStrength = 0.0f;
+        int toneStyle = 0;
     };
     const Case cases[] = {
         {"original", 0.0f, 0.0f, 0.0f, 0.0f, false},
@@ -1576,6 +1579,12 @@ int RunBeautyProbe(const std::string& root) {
         {"smooth10", 10.0f, 0.0f, 0.0f, 0.0f, false},
         {"smooth4+sha2+white3", 4.0f, 3.0f, 2.0f, 0.0f, false},
         {"ruddy6", 0.0f, 0.0f, 0.0f, 0.0f, false, 6.0f},
+        {"shadow8", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 8.0f},
+        {"glow8", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 8.0f},
+        {"warm-5", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, -5.0f},
+        {"warm+5", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 5.0f},
+        {"tone1/8", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 8.0f, 1},
+        {"tone3/8", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 8.0f, 3},
         {"bypass(smooth4+sha2)", 4.0f, 0.0f, 2.0f, 0.0f, true},
     };
 
@@ -1591,6 +1600,11 @@ int RunBeautyProbe(const std::string& root) {
         p.brightness = c.brightness;
         p.bypass = c.bypass;
         p.ruddy = c.ruddy;
+        p.shadowLift = c.shadow;
+        p.softGlow = c.glow;
+        p.warmth = c.warmth;
+        p.toneStyle = c.toneStyle;
+        p.toneStrength = c.toneStrength;
         if (!engine.Process(in, p)) {
             printf("%-22s FAILED: %s\n", c.name, engine.LastError().c_str());
             return 2;
@@ -2303,9 +2317,29 @@ ui.pushEnabled = pushEnabled;
                            std::chrono::steady_clock::now() - tPump0).count();
             ++accFrames;
         }
-        // The bottom-bar pill owns push on/off. The sink stays initialised, so
-        // pausing and resuming only gates Sink::Push() - no restart, no re-register.
-        if (ui.pushEnabled != pushEnabled) pushEnabled = ui.pushEnabled;
+        // The bottom-bar pill really starts and stops the virtual camera now:
+        //  - off -> on : recreate the softcam camera at the current capture size
+        //  - on -> off : scDeleteCamera, so the device disappears instead of
+        //                repeating the last frame forever
+        if (ui.pushEnabled != pushEnabled) {
+            if (ui.pushEnabled) {
+                std::string perr;
+                if (sink.Start(capture.Width(), capture.Height(),
+                               EffectiveFps(capture, cfg.fps), perr)) {
+                    pushEnabled = true;
+                    Logf("[PUSH] started from UI at %dx%d", capture.Width(), capture.Height());
+                } else {
+                    pushEnabled = false;
+                    ui.pushEnabled = false;
+                    Logf("[PUSH] start from UI failed: %s", perr.c_str());
+                    printf("[ERR] softcam start failed: %s\n", perr.c_str());
+                }
+            } else {
+                sink.Stop();
+                pushEnabled = false;
+                Logf("[PUSH] stopped from UI");
+            }
+        }
         nextUiMs = NowMs() + 1000.0 / 60.0;
     }
 
