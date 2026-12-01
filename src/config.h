@@ -47,6 +47,11 @@ void ApplyPreset(Preset p, BeautyParams& params);
 // Reverse lookup: which preset do these values correspond to (Custom if none)?
 Preset MatchPreset(const BeautyParams& params);
 
+// One-click makeup style presets (0=卸妆, 1=清透裸妆, 2=元气桃桃, 3=知性豆沙, 4=氛围港风).
+constexpr int kMakeupPresetCount = 5;
+const char* MakeupPresetNameZh(int index);
+void ApplyMakeupPreset(int index, BeautyParams& params);
+
 struct AppConfig {
     std::string deviceName;      // empty = use the first camera
     int width = 1920;   // 1080p by default: this HP UVC exposes 720p and 1080p

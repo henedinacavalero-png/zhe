@@ -12,6 +12,8 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include <shlwapi.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <atomic>
@@ -39,6 +41,7 @@
 #include "precise_sleep.h"
 #include "presets.h"
 #include "sender/softcam_sink.h"
+#include "ui/popup_preview.h"
 #include "ui/preview_window.h"
 #include "face/face_tracker.h"
 #include "face/person_segmenter.h"
@@ -1908,6 +1911,36 @@ int RunBeautyProbe(const std::string& root) {
         engine.SetPortraitMask(PortraitMask{});
         aiMatteOk = solidOk && blurOk && segModelOk;
     }
+    // Animated FX + 9:16 portrait crop check
+    bool animFxOk = false;
+    {
+        BeautyParams fp;
+        fp.animStyle = 1;  // 星光闪烁
+        fp.animStrength = 10.0f;
+        fp.animSpeed = 5.0f;
+        bool aOk = false;
+        if (engine.Process(in, fp)) {
+            const uint8_t* ao = engine.Output();
+            const double dAnim = DetailEnergy(ao, engine.OutputWidth(), engine.OutputHeight(),
+                                              engine.OutputWidth() * 4);
+            aOk = (dAnim > 0.0 && fabs(dAnim - detailOrig) > 0.02);
+            printf("gpu anim fx      : detail %.3f vs orig %.3f -> %s\n", dAnim, detailOrig,
+                   aOk ? "OK" : "FAIL");
+        }
+        BeautyParams pp;
+        pp.portrait916 = true;
+        bool pOk = false;
+        if (engine.Process(in, pp)) {
+            const uint8_t* po = engine.Output();
+            const int ow = engine.OutputWidth(), oh = engine.OutputHeight();
+            const uint8_t* leftBar = po + ((size_t)(oh / 2) * ow + 8) * 4;
+            const uint8_t* midPx = po + ((size_t)(oh / 2) * ow + (ow / 2)) * 4;
+            pOk = (leftBar[0] < 35 && leftBar[1] < 35 && (midPx[0] > 70 || midPx[1] > 70));
+            printf("portrait 9:16    : bar=(%u,%u,%u) mid=(%u,%u,%u) -> %s\n", leftBar[0],
+                   leftBar[1], leftBar[2], midPx[0], midPx[1], midPx[2], pOk ? "OK" : "FAIL");
+        }
+        animFxOk = aOk && pOk;
+    }
     const bool bypassOk = (detailBypass > 0 && detailOrig > 0 && fabs(detailBypass - detailOrig) < 0.001);
     if (detailBypass > 0 && detailOrig > 0) {
         printf("bypass           : detail %.3f vs original %.3f (delta %.4f)\n", detailBypass,
@@ -1917,7 +1950,7 @@ int RunBeautyProbe(const std::string& root) {
     fflush(stdout);
     engine.Shutdown();
     return (detailSharp > detailSmooth && sharpAloneOk && lutOk && chromaOk && aiMatteOk &&
-            bypassOk)
+            animFxOk && bypassOk)
                ? 0
                : 3;
 }
@@ -2024,6 +2057,8 @@ int RunConfigProbe(const std::string& root) {
     a.beauty.lipstickColor = 4;
     a.beauty.blusher = 3.5f;
     a.beauty.blusherStyle = 2;
+    a.beauty.eyeshadow = 4.0f;
+    a.beauty.eyeshadowColor = 2;
     a.beauty.brightEye = 4.0f;
     a.beauty.whitenTeeth = 3.0f;
     a.beauty.highlightRoll = 4.5f;
@@ -2041,6 +2076,17 @@ int RunConfigProbe(const std::string& root) {
     a.beauty.flipV = true;
     a.beauty.rotation = 2;
     a.beauty.crop43 = true;
+    a.beauty.portrait916 = true;
+    a.beauty.animStyle = 3;
+    a.beauty.animStrength = 7.5f;
+    a.beauty.animSpeed = 6.0f;
+    a.beauty.exprSmile = true;
+    a.beauty.exprMouth = true;
+    a.beauty.exprWink = true;
+    a.beauty.exprBrow = true;
+    a.beauty.stickerPath = "stickers\\crown.png";
+    a.beauty.stickerScale = 1.25f;
+    a.beauty.stickerOffsetY = -0.15f;
     a.beauty.overlayPath = "overlays\\frame.png";
     a.beauty.overlayMode = 2;
     a.beauty.overlayBlend = 1;
@@ -2111,6 +2157,8 @@ int RunConfigProbe(const std::string& root) {
                         b.beauty.lipstickColor == a.beauty.lipstickColor &&
                         fabs(b.beauty.blusher - a.beauty.blusher) < 0.01f &&
                         b.beauty.blusherStyle == a.beauty.blusherStyle &&
+                        fabs(b.beauty.eyeshadow - a.beauty.eyeshadow) < 0.01f &&
+                        b.beauty.eyeshadowColor == a.beauty.eyeshadowColor &&
                         fabs(b.beauty.brightEye - a.beauty.brightEye) < 0.01f &&
                         fabs(b.beauty.whitenTeeth - a.beauty.whitenTeeth) < 0.01f);
     check("highlight_roll", fabs(b.beauty.highlightRoll - a.beauty.highlightRoll) < 0.01f);
@@ -2126,7 +2174,18 @@ int RunConfigProbe(const std::string& root) {
           fabs(b.beauty.zoom - a.beauty.zoom) < 0.01f &&
               fabs(b.beauty.panX - a.beauty.panX) < 0.01f &&
               fabs(b.beauty.panY - a.beauty.panY) < 0.01f && b.beauty.flipV == a.beauty.flipV &&
-              b.beauty.rotation == a.beauty.rotation && b.beauty.crop43 == a.beauty.crop43);
+              b.beauty.rotation == a.beauty.rotation && b.beauty.crop43 == a.beauty.crop43 &&
+              b.beauty.portrait916 == a.beauty.portrait916);
+    check("anim/expr/sticker",
+          b.beauty.animStyle == a.beauty.animStyle &&
+              fabs(b.beauty.animStrength - a.beauty.animStrength) < 0.01f &&
+              fabs(b.beauty.animSpeed - a.beauty.animSpeed) < 0.01f &&
+              b.beauty.exprSmile == a.beauty.exprSmile &&
+              b.beauty.exprMouth == a.beauty.exprMouth &&
+              b.beauty.exprWink == a.beauty.exprWink && b.beauty.exprBrow == a.beauty.exprBrow &&
+              b.beauty.stickerPath == a.beauty.stickerPath &&
+              fabs(b.beauty.stickerScale - a.beauty.stickerScale) < 0.01f &&
+              fabs(b.beauty.stickerOffsetY - a.beauty.stickerOffsetY) < 0.01f);
     check("overlay",
           b.beauty.overlayPath == a.beauty.overlayPath &&
               b.beauty.overlayMode == a.beauty.overlayMode &&
@@ -2504,6 +2563,65 @@ std::string PickCubeLutFile(HWND owner) {
     std::string utf8((size_t)n - 1, '\0');
     WideCharToMultiByte(CP_UTF8, 0, fileBuf, -1, utf8.data(), n, nullptr, nullptr);
     return utf8;
+}
+
+std::string PickStickerFile(HWND owner) {
+    wchar_t fileBuf[MAX_PATH * 2] = {};
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = L"PNG 透明贴纸 (*.png;*.jpg)\0*.png;*.jpg;*.jpeg\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = (DWORD)(sizeof(fileBuf) / sizeof(fileBuf[0]));
+    ofn.lpstrTitle = L"选择透明 PNG 面部跟随贴纸";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, fileBuf, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string utf8((size_t)n - 1, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, fileBuf, -1, utf8.data(), n, nullptr, nullptr);
+    return utf8;
+}
+
+// Saves top-down RGBA8 frame as a lossless PNG using Windows WIC (UTF-16 path).
+bool SaveSnapshotPngWic(const std::wstring& wpath, const uint8_t* rgba, int w, int h) {
+    if (wpath.empty() || !rgba || w <= 0 || h <= 0) return false;
+    using Microsoft::WRL::ComPtr;
+    const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool didInit = SUCCEEDED(hrCo);
+    bool ok = false;
+    {
+        ComPtr<IWICImagingFactory> factory;
+        HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                      IID_PPV_ARGS(&factory));
+        ComPtr<IWICStream> stream;
+        if (SUCCEEDED(hr)) hr = factory->CreateStream(&stream);
+        if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(wpath.c_str(), GENERIC_WRITE);
+        ComPtr<IWICBitmapEncoder> encoder;
+        if (SUCCEEDED(hr)) hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
+        if (SUCCEEDED(hr)) hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
+        ComPtr<IWICBitmapFrameEncode> frame;
+        if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(&frame, nullptr);
+        if (SUCCEEDED(hr)) hr = frame->Initialize(nullptr);
+        if (SUCCEEDED(hr)) hr = frame->SetSize((UINT)w, (UINT)h);
+        WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+        if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&fmt);
+        if (SUCCEEDED(hr)) {
+            std::vector<uint8_t> bgra((size_t)w * h * 4);
+            for (size_t i = 0; i < (size_t)w * h; ++i) {
+                bgra[i * 4 + 0] = rgba[i * 4 + 2];
+                bgra[i * 4 + 1] = rgba[i * 4 + 1];
+                bgra[i * 4 + 2] = rgba[i * 4 + 0];
+                bgra[i * 4 + 3] = 255;
+            }
+            hr = frame->WritePixels((UINT)h, (UINT)(w * 4), (UINT)bgra.size(), bgra.data());
+        }
+        if (SUCCEEDED(hr)) hr = frame->Commit();
+        if (SUCCEEDED(hr)) hr = encoder->Commit();
+        ok = SUCCEEDED(hr);
+    }
+    if (didInit) CoUninitialize();
+    return ok;
 }
 
 // Since beauty_vcam.exe links with /SUBSYSTEM:WINDOWS (no black console window
@@ -2908,9 +3026,14 @@ int main(int argc, char** argv) {
     ui.overlays = ScanOverlayDir(overlayDir);
     const std::string bgDir = rootUtf8 + "\\backgrounds";
     ui.backgrounds = ScanBackgroundDir(bgDir);
+    const std::string stickerDir = rootUtf8 + "\\stickers";
+    ui.stickers = ScanStickerDir(stickerDir);
     const std::string presetsDir = rootUtf8 + "\\presets";
     ui.userPresets = ScanUserPresets(presetsDir);
     ui.softcamRegistered = IsSoftcamRegistered();
+
+    PopupPreviewWindow popupWin;
+    double nextPopupMs = 0.0;
 
     Frame work;
     std::vector<uint8_t> beautySplitBuf;
@@ -2939,6 +3062,7 @@ int main(int argc, char** argv) {
             if (msg.message == WM_QUIT) {
                 Logf("[APP] clean exit (window closed)");
                 fflush(stdout);
+                popupWin.Destroy();
                 sink.Stop();
                 window.Destroy();
                 capture.Stop();
@@ -3169,6 +3293,59 @@ int main(int argc, char** argv) {
                  ui.softcamRegistered ? "registered" : "still missing");
         }
 
+        // ---- Face stickers scan / import ----
+        if (ui.stickerRefreshRequested) {
+            ui.stickerRefreshRequested = false;
+            ui.stickers = ScanStickerDir(stickerDir);
+        }
+        if (ui.stickerImportRequested) {
+            ui.stickerImportRequested = false;
+            const std::string picked = PickStickerFile(window.Handle());
+            if (!picked.empty()) {
+                ui.params.stickerPath = picked;
+                ui.params.muteExpr = false;
+            }
+        }
+
+        // ---- Floating always-on-top mini preview window ----
+        if (ui.popupToggleRequested) {
+            ui.popupToggleRequested = false;
+            if (popupWin.IsOpen()) {
+                popupWin.Destroy();
+            } else {
+                popupWin.Create(384, 216);
+            }
+        }
+        ui.popupOpen = popupWin.IsOpen();
+
+        // ---- 1-click 1080p PNG screenshot ----
+        if (ui.snapshotPngRequested) {
+            ui.snapshotPngRequested = false;
+            if (engine.Output() && engine.OutputWidth() > 0 && engine.OutputHeight() > 0) {
+                const std::wstring shotDir = ExeDirW() + L"\\screenshots";
+                CreateDirectoryW(shotDir.c_str(), nullptr);
+                SYSTEMTIME st = {};
+                GetLocalTime(&st);
+                wchar_t fn[128];
+                swprintf_s(fn, L"清颜截图_%04d%02d%02d_%02d%02d%02d.png", st.wYear, st.wMonth,
+                           st.wDay, st.wHour, st.wMinute, st.wSecond);
+                const std::wstring fullW = shotDir + L"\\" + fn;
+                if (SaveSnapshotPngWic(fullW, engine.Output(), engine.OutputWidth(),
+                                       engine.OutputHeight())) {
+                    char msg[160];
+                    sprintf_s(msg, sizeof(msg),
+                              "已保存截图到 screenshots\\清颜截图_%04d%02d%02d_%02d%02d%02d.png",
+                              st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+                    ui.toastText = msg;
+                    ui.toastUntilMs = NowMs() + 3400.0;
+                    Logf("[SNAP] saved 1080p PNG screenshot");
+                } else {
+                    ui.toastText = "截图保存失败，请检查目录写入权限";
+                    ui.toastUntilMs = NowMs() + 3000.0;
+                }
+            }
+        }
+
         // ---- open the camera driver's own property sheet ----
         // Launched as a separate process: in-process OleCreatePropertyFrame
         // returns immediately while Media Foundation holds the device, whereas
@@ -3230,13 +3407,20 @@ int main(int argc, char** argv) {
             lastLagMs = NowMs() - (double)work.captureTickMs;
             // Only load & run FaceTracker while a face-driven slider is active.
             const BeautyParams& bp0 = ui.params;
-            const bool needFace = bp0.slimFace > 0.01f || bp0.bigEye > 0.01f ||
-                                  std::fabs(bp0.chin) > 0.01f || bp0.noseSlim > 0.01f ||
-                                  bp0.smile > 0.01f || std::fabs(bp0.forehead) > 0.01f ||
-                                  bp0.darkCircle > 0.01f || bp0.nasolabial > 0.01f ||
-                                  bp0.eyebrow > 0.01f || bp0.lipstick > 0.01f ||
-                                  bp0.blusher > 0.01f || bp0.brightEye > 0.01f ||
-                                  bp0.whitenTeeth > 0.01f;
+            const bool needWarp = !bp0.muteWarp &&
+                                  (bp0.slimFace > 0.01f || bp0.bigEye > 0.01f ||
+                                   std::fabs(bp0.chin) > 0.01f || bp0.noseSlim > 0.01f ||
+                                   bp0.smile > 0.01f || std::fabs(bp0.forehead) > 0.01f);
+            const bool needSkinFace = !bp0.muteSkin &&
+                                      (bp0.darkCircle > 0.01f || bp0.nasolabial > 0.01f);
+            const bool needMakeup = !bp0.muteMakeup &&
+                                    (bp0.eyebrow > 0.01f || bp0.lipstick > 0.01f ||
+                                     bp0.blusher > 0.01f || bp0.eyeshadow > 0.01f ||
+                                     bp0.brightEye > 0.01f || bp0.whitenTeeth > 0.01f);
+            const bool needExpr = !bp0.muteExpr &&
+                                  (bp0.exprSmile || bp0.exprMouth || bp0.exprWink ||
+                                   bp0.exprBrow || !bp0.stickerPath.empty());
+            const bool needFace = needWarp || needSkinFace || needMakeup || needExpr;
             if (needFace) {
                 int expected = 0;
                 if (trackerState.compare_exchange_strong(expected, 1)) {
@@ -3275,7 +3459,8 @@ int main(int argc, char** argv) {
 
             // Lazy-load & run AI Portrait Matting (PersonSegmenter) only when
             // smart matting is enabled in AI mode (chromaKeyMode == 0).
-            const bool needSeg = bp0.chromaEnabled && bp0.chromaKeyMode == 0 && !bp0.bypass;
+            const bool needSeg =
+                bp0.chromaEnabled && bp0.chromaKeyMode == 0 && !bp0.bypass && !bp0.muteChroma;
             if (needSeg) {
                 int expected = 0;
                 if (segState.compare_exchange_strong(expected, 1)) {
@@ -3301,7 +3486,8 @@ int main(int argc, char** argv) {
                 stp.mirror = bp0.mirror;
                 stp.flipV = bp0.flipV;
                 stp.rotation = bp0.rotation & 3;
-                stp.crop43 = bp0.crop43;
+                stp.crop43 = bp0.crop43 && !bp0.portrait916;
+                stp.portrait916 = bp0.portrait916;
                 personSegmenter.Submit(work.data.data(), work.width, work.height, work.stride,
                                        ++segSeq, stp);
                 // Inference is ~2.2 ms on CPU, so a 10 ms bounded wait delivers
@@ -3327,6 +3513,11 @@ int main(int argc, char** argv) {
                 framesInWindow++;
                 ++processedFrames;
                 const int ow = engine.OutputWidth(), oh = engine.OutputHeight();
+                ui.liveExpr = engine.LiveExpressions();
+                if (popupWin.IsOpen() && NowMs() >= nextPopupMs) {
+                    popupWin.PresentRgba(engine.Output(), ow, oh);
+                    nextPopupMs = NowMs() + 50.0;  // smooth 20 Hz mini-preview
+                }
                 if (pushEnabled) {
                     const auto tPush0 = std::chrono::steady_clock::now();
                     sink.Push(engine.Output(), ow, oh);
@@ -3490,6 +3681,7 @@ int main(int argc, char** argv) {
 
     Logf("[APP] clean exit (loop end)");
     fflush(stdout);
+    popupWin.Destroy();
     sink.Stop();
     capture.Stop();
     engine.Shutdown();

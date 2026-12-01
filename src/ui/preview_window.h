@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "beauty/animated_fx_filter.h"
 #include "beauty/beauty_engine.h"
 #include "beauty/chroma_key_filter.h"
 #include "beauty/cube_lut.h"
@@ -39,13 +40,25 @@ struct UiState {
     std::string status;
     CameraProps* props = nullptr;   // hardware controls of the live camera (may be null)
 
-    // --- minimal layout state ---
-    int drawer = 0;          // 0 = collapsed, 1 美颜, 2 滤镜, 3 基础, 4 画面
-    int beautySubTab = 0;    // 0 = 美肤, 1 = 淡妆, 2 = 微调
-    int colorSubTab = 0;     // 0 = 风格滤镜, 1 = 专业调色
-    int frameSubTab = 0;     // 0 = 构图, 1 = 贴图与遮罩, 2 = 智能抠图
+    // --- redesigned 4-zone workbench state ---
+    // 0=collapsed, 1=美颜, 2=美妆, 3=滤镜, 4=抠图, 5=表情, 6=动画, 7=画面, 8=设置
+    int drawer = 0;
+    int beautySubTab = 0;    // 0 = 美肤, 1 = 微调
+    int colorSubTab = 0;     // 0 = 风格与 LUT, 1 = 专业调色
+    int exprSubTab = 0;      // 0 = 表情触发, 1 = 面部贴纸
+    int frameSubTab = 0;     // 0 = 构图, 1 = 遮罩边框
     int faceTrackState = 0;  // 0=未加载 1=加载中 2=就绪(已检测到人脸) 3=就绪(未检测到) 4=失败
     int segState = 0;        // 0=未加载 1=加载中 2=已就绪 3=失败 (AI 前景抠图)
+    ExpressionLiveState liveExpr;
+    std::vector<StickerEntry> stickers;
+    bool stickerRefreshRequested = false;
+    bool stickerImportRequested = false;
+    bool popupOpen = false;
+    bool popupToggleRequested = false;
+    bool showHotkeysModal = false;
+    bool snapshotPngRequested = false;
+    std::string toastText;
+    double toastUntilMs = 0.0;
     bool showGrid = false;   // preview-only rule-of-thirds overlay (never sent to Softcam)
     bool splitCompare = false;   // preview-only draggable split-screen before/after
     float splitRatio = 0.5f;     // 0.05..0.95 split divider position

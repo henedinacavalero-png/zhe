@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "beauty/animated_fx_filter.h"
 #include "beauty/chroma_key_filter.h"
 #include "beauty/color_effect_filter.h"
 #include "beauty/face_warp_filter.h"
@@ -68,6 +69,8 @@ struct BeautyParams {
     int lipstickColor = 0;    // 色号 0..5 (见 GetLipShade)
     float blusher = 0.0f;     // 腮红 0..10
     int blusherStyle = 0;     // 腮红风格 0..2 (见 BlushStyleNameZh)
+    float eyeshadow = 0.0f;   // 自然眼影 0..10
+    int eyeshadowColor = 0;   // 眼影色系 0..3 (见 GetEyeshadowShade)
     float brightEye = 0.0f;   // 亮眼 0..10
     float whitenTeeth = 0.0f; // 亮牙 0..10
 
@@ -92,6 +95,29 @@ struct BeautyParams {
     bool flipV = false;          // 垂直翻转
     int rotation = 0;            // 0=0° / 1=90° / 2=180° / 3=270°
     bool crop43 = false;         // 4:3 直播画幅
+    bool portrait916 = false;    // 9:16 竖屏直播画幅
+
+    // Pure GPU Ambient Animations, Micro-Expression Triggers & Face Stickers.
+    int animStyle = 0;           // 0=无, 1..6 见 AnimStyleNameZh
+    float animStrength = 6.0f;   // 动画强度 0..10
+    float animSpeed = 5.0f;      // 动画速度 0..10
+    bool exprSmile = false;      // 微笑触发爱心
+    bool exprMouth = false;      // 张嘴触发星光礼花
+    bool exprWink = false;       // 眨眼触发眼角星芒
+    bool exprBrow = false;       // 挑眉触发头顶星环
+    std::string stickerPath;     // 面部跟随透明 PNG 贴纸路径
+    float stickerScale = 1.0f;   // 贴纸缩放 0.4..2.2
+    float stickerOffsetY = 0.0f; // 贴纸纵向偏移 -0.5..+0.5
+
+    // Session-only layer eye-mute toggles (Left-Top Layer Tree: hide without losing sliders).
+    bool muteSkin = false;
+    bool muteWarp = false;
+    bool muteMakeup = false;
+    bool muteFilter = false;
+    bool muteChroma = false;
+    bool muteExpr = false;
+    bool muteAnim = false;
+    bool muteOverlay = false;
 
     // PNG frame / glow mask / logo overlay pass (OverlayFilter).
     std::string overlayPath;     // 可选透明 PNG / JPG 贴图路径
@@ -141,6 +167,9 @@ public:
     // Portrait alpha matte from PersonSegmenter (used when chromaKeyMode == 0).
     void SetPortraitMask(const PortraitMask& mask) { portraitMask_ = mask; }
 
+    // Live 468-pt micro-expression status for UI trigger lights.
+    ExpressionLiveState LiveExpressions() const { return animFx_.LiveExpressions(); }
+
     const uint8_t* Output() const { return outputBuffer_; }
     int OutputWidth() const { return outputWidth_; }
     int OutputHeight() const { return outputHeight_; }
@@ -164,7 +193,10 @@ private:
     FaceWarpFilter warp_;             // restrained local reshape (slim/eye/nose/chin)
     NaturalMakeupFilter makeup_;      // exact-polygon lips / blush / brightEye / teeth
     ColorEffectFilter color_;         // portrait light / colour / 3D LUT pass
+    AnimatedFxFilter animFx_;         // GPU ambient animations / expression bursts / face stickers
     OverlayFilter overlay_;           // tail PNG frame / glow mask / logo pass
+    double animClockStartMs_ = 0.0;
+    double animLastTickMs_ = 0.0;
     bool brightnessActive_ = true;  // false when the colour pass owns the trim
     std::shared_ptr<gpupixel::FaceReshapeFilter> reshape_;
     std::shared_ptr<gpupixel::LipstickFilter> lipstick_;

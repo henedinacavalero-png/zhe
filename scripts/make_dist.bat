@@ -66,6 +66,11 @@ if exist "%ROOT%\backgrounds" (
     xcopy /y /q "%ROOT%\backgrounds\*.png" "%DIST%\backgrounds\" >nul 2>&1
     xcopy /y /q "%ROOT%\backgrounds\*.jpg" "%DIST%\backgrounds\" >nul 2>&1
 )
+if exist "%ROOT%\stickers" (
+    if not exist "%DIST%\stickers" md "%DIST%\stickers"
+    xcopy /y /q "%ROOT%\stickers\*.png" "%DIST%\stickers\" >nul 2>&1
+    xcopy /y /q "%ROOT%\stickers\*.jpg" "%DIST%\stickers\" >nul 2>&1
+)
 
 echo [3/4] copying both softcam architectures + registrar ...
 call :copy_bin "%SC%\bin\x64\softcam.dll"    "%DIST%\softcam\x64\softcam.dll" || goto :fail

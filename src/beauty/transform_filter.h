@@ -22,8 +22,9 @@ struct TransformParams {
     float panY = 0.0f;     // -1.0 .. 1.0
     bool mirror = false;   // horizontal mirror
     bool flipV = false;    // vertical flip
-    int rotation = 0;      // 0=0, 1=90 CW, 2=180, 3=270 CW
-    bool crop43 = false;   // 4:3 broadcast pillarbox inside 16:9 frame
+    int rotation = 0;         // 0=0, 1=90 CW, 2=180, 3=270 CW
+    bool crop43 = false;      // 4:3 broadcast pillarbox inside 16:9 frame
+    bool portrait916 = false; // 9:16 vertical livestream framing inside 16:9 frame
 };
 
 class TransformFilter {

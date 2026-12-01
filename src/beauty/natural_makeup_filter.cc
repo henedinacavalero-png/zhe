@@ -34,6 +34,17 @@ const char* BlushStyleNameZh(int index) {
     return kNames[index];
 }
 
+const LipShade& GetEyeshadowShade(int index) {
+    static const LipShade kShades[kEyeshadowShadeCount] = {
+        {"大地棕", 0.54f, 0.37f, 0.28f},
+        {"蜜桃粉", 0.84f, 0.50f, 0.50f},
+        {"玫瑰金", 0.78f, 0.46f, 0.48f},
+        {"轻烟熏", 0.38f, 0.32f, 0.36f},
+    };
+    if (index < 0 || index >= kEyeshadowShadeCount) return kShades[0];
+    return kShades[index];
+}
+
 namespace {
 
 // Official MediaPipe 468 outer-lip contour (20 pts) & inner-mouth opening (12 pts).
@@ -102,6 +113,14 @@ const char* kNaturalMakeupFragmentShader = R"(
     uniform vec4 browBox;
     uniform float browL[20];
     uniform float browR[20];
+
+    // Natural upper-eyelid eyeshadow (4 shades, excludes eyeball & dark rims)
+    uniform float eyeshadow;
+    uniform float esR;
+    uniform float esG;
+    uniform float esB;
+    uniform vec4 esL;
+    uniform vec4 esR_el;
 
     // Exact signed distance to a 20-vertex polygon (negative = inside).
     float sdPoly20(vec2 p) {
@@ -346,6 +365,27 @@ const char* kNaturalMakeupFragmentShader = R"(
             }
         }
 
+        // ---- 7. Natural Upper-Eyelid Eyeshadow (protects eyeball & glasses) ----
+        if (eyeshadow > 0.001) {
+            float dL = tiltedEllipse(ap, esL, eyeAngleL);
+            float dR = tiltedEllipse(ap, esR_el, eyeAngleR);
+            float mL = smoothstep(1.0, 0.05, dL);
+            float mR = smoothstep(1.0, 0.05, dR);
+            // Cut out the open eye aperture so eyeshadow never tints sclera/iris.
+            float eOutL = smoothstep(0.62, 1.02, tiltedEllipse(ap, eyeL, eyeAngleL));
+            float eOutR = smoothstep(0.62, 1.02, tiltedEllipse(ap, eyeR, eyeAngleR));
+            float em = max(mL * mL * eOutL, mR * mR * eOutR);
+            if (em > 0.001) {
+                float l = dot(rgb, vec3(0.299, 0.587, 0.114));
+                float skinGate = smoothstep(0.16, 0.34, l) * (1.0 - smoothstep(0.84, 0.96, l));
+                vec3 esCol = vec3(esR, esG, esB);
+                vec3 tinted = mix(rgb * mix(vec3(1.0), esCol * 1.25, 0.65),
+                                  softLight(rgb, esCol), 0.52);
+                float alpha = em * skinGate * eyeshadow * weight * 0.56;
+                rgb = mix(rgb, clamp(tinted, 0.0, 1.0), alpha);
+            }
+        }
+
         gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), col.a);
     }
 )";
@@ -382,9 +422,9 @@ void NaturalMakeupFilter::SetImageSize(int width, int height) {
 void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
                                  const NaturalMakeupParams& p) {
     if (!filter_) return;
-    const bool want = p.lipstick > 0.001f || p.blusher > 0.001f || p.brightEye > 0.001f ||
-                      p.whitenTeeth > 0.001f || p.darkCircle > 0.001f || p.nasolabial > 0.001f ||
-                      p.eyebrow > 0.001f;
+    const bool want = p.lipstick > 0.001f || p.blusher > 0.001f || p.eyeshadow > 0.001f ||
+                      p.brightEye > 0.001f || p.whitenTeeth > 0.001f || p.darkCircle > 0.001f ||
+                      p.nasolabial > 0.001f || p.eyebrow > 0.001f;
     const bool active = want && lm.valid && lm.weight > 0.015f;
 
     if (!active) {
@@ -563,7 +603,17 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
     const float bPadX = browFeather * 2.5f / aspect;
     const float bPadY = browFeather * 2.5f;
 
+    // ---- 7. Upper-eyelid eyeshadow ellipses ----
+    float esLArr[4], esRArr[4];
+    avgPt({247, 30, 29, 27, 28, 56, 159}, esLArr[0], esLArr[1]);
+    avgPt({467, 260, 259, 257, 258, 286, 386}, esRArr[0], esRArr[1]);
+    esLArr[2] = std::max(0.012f, eyeLArr[2] * 1.15f);
+    esLArr[3] = std::max(0.007f, eyeLArr[2] * 0.48f);
+    esRArr[2] = std::max(0.012f, eyeRArr[2] * 1.15f);
+    esRArr[3] = std::max(0.007f, eyeRArr[2] * 0.48f);
+
     const LipShade& shade = GetLipShade(p.lipShade);
+    const LipShade& esShade = GetEyeshadowShade(p.eyeshadowShade);
 
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
         gpupixel::GPUPixelGLProgram* prog = filter_->GetGlProgram();
@@ -610,5 +660,11 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
                               bMaxY + bPadY);
         prog->SetUniformValue("browL", browLArr, 20);
         prog->SetUniformValue("browR", browRArr, 20);
+        prog->SetUniformValue("eyeshadow", p.eyeshadow);
+        prog->SetUniformValue("esR", esShade.r);
+        prog->SetUniformValue("esG", esShade.g);
+        prog->SetUniformValue("esB", esShade.b);
+        prog->SetUniformValue("esL", esLArr[0], esLArr[1], esLArr[2], esLArr[3]);
+        prog->SetUniformValue("esR_el", esRArr[0], esRArr[1], esRArr[2], esRArr[3]);
     });
 }

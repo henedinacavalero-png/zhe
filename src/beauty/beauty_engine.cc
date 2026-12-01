@@ -13,6 +13,7 @@
 
 #include "log.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -111,6 +112,8 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
     if (!makeupOk) Logf("[ENGINE] natural makeup filter unavailable");
     const bool colorOk = color_.Init();
     if (!colorOk) Logf("[ENGINE] color effect unavailable, chain stays classical");
+    const bool animFxOk = animFx_.Init();
+    if (!animFxOk) Logf("[ENGINE] animated fx filter unavailable");
     const bool overlayOk = overlay_.Init();
     if (!overlayOk) Logf("[ENGINE] overlay filter unavailable");
 
@@ -170,13 +173,21 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
         brightnessActive_ = true;
     }
 
+    // Animated FX pass (GPU ambient animations, expression bursts & face stickers)
+    // sits after colour grading and before static PNG borders/logos.
+    std::shared_ptr<gpupixel::Filter> afterFx = afterColor;
+    if (animFxOk && animFx_.Shared()) {
+        afterColor->AddSink(animFx_.Shared(), 0);
+        afterFx = animFx_.Shared();
+    }
+
     // Overlay pass sits LAST so logos, borders and light-leak masks are never
     // blurred by skin smoothing or shifted by colour grades / LUTs.
     if (overlayOk && overlay_.Shared()) {
-        afterColor->AddSink(overlay_.Shared(), 0);
+        afterFx->AddSink(overlay_.Shared(), 0);
         overlay_.Shared()->AddSink(sink_);
     } else {
-        afterColor->AddSink(sink_);
+        afterFx->AddSink(sink_);
     }
 
     inited_ = true;
@@ -193,6 +204,7 @@ void BeautyEngine::Shutdown() {
     warp_.Shutdown();
     makeup_.Shutdown();
     color_.Shutdown();
+    animFx_.Shutdown();
     overlay_.Shutdown();
     beauty_.reset();
     brightness_.reset();
@@ -216,35 +228,36 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
 
     // "Hold to compare": every look parameter drops to zero but the frame still
     // travels the same chain, so switching costs nothing and cannot stall.
-    float smooth = params.smooth;
-    float white = params.white;
-    float brightness = params.brightness;
-    float sharpen = params.sharpen;
-    float ruddy = params.ruddy;
-    float slimFaceV = params.slimFace;
-    float bigEyeV = params.bigEye;
-    float chinV = params.chin;
-    float noseV = params.noseSlim;
-    float smileV = params.smile;
-    float foreheadV = params.forehead;
-    float darkCircleV = params.darkCircle;
-    float nasolabialV = params.nasolabial;
-    float eyebrowV = params.eyebrow;
-    float lipV = params.lipstick;
-    float blushV = params.blusher;
-    float brightV = params.brightEye;
-    float teethV = params.whitenTeeth;
-    float shadowLiftV = params.shadowLift;
-    float highlightRollV = params.highlightRoll;
-    float faceLightV = params.faceLight;
-    float softGlowV = params.softGlow;
-    float contrastV = params.contrast;
-    float vibranceV = params.vibrance;
-    float warmthV = params.warmth;
-    float tintV = params.tint;
-    int toneStyleV = params.toneStyle;
-    float toneStrengthV = params.toneStrength;
-    float lutStrengthV = params.lutStrength;
+    float smooth = params.muteSkin ? 0.0f : params.smooth;
+    float white = params.muteSkin ? 0.0f : params.white;
+    float brightness = params.muteFilter ? 0.0f : params.brightness;
+    float sharpen = params.muteSkin ? 0.0f : params.sharpen;
+    float ruddy = params.muteSkin ? 0.0f : params.ruddy;
+    float slimFaceV = params.muteWarp ? 0.0f : params.slimFace;
+    float bigEyeV = params.muteWarp ? 0.0f : params.bigEye;
+    float chinV = params.muteWarp ? 0.0f : params.chin;
+    float noseV = params.muteWarp ? 0.0f : params.noseSlim;
+    float smileV = params.muteWarp ? 0.0f : params.smile;
+    float foreheadV = params.muteWarp ? 0.0f : params.forehead;
+    float darkCircleV = params.muteSkin ? 0.0f : params.darkCircle;
+    float nasolabialV = params.muteSkin ? 0.0f : params.nasolabial;
+    float eyebrowV = params.muteMakeup ? 0.0f : params.eyebrow;
+    float lipV = params.muteMakeup ? 0.0f : params.lipstick;
+    float blushV = params.muteMakeup ? 0.0f : params.blusher;
+    float eyeshadowV = params.muteMakeup ? 0.0f : params.eyeshadow;
+    float brightV = params.muteMakeup ? 0.0f : params.brightEye;
+    float teethV = params.muteMakeup ? 0.0f : params.whitenTeeth;
+    float shadowLiftV = params.muteFilter ? 0.0f : params.shadowLift;
+    float highlightRollV = params.muteFilter ? 0.0f : params.highlightRoll;
+    float faceLightV = params.muteFilter ? 0.0f : params.faceLight;
+    float softGlowV = params.muteFilter ? 0.0f : params.softGlow;
+    float contrastV = params.muteFilter ? 0.0f : params.contrast;
+    float vibranceV = params.muteFilter ? 0.0f : params.vibrance;
+    float warmthV = params.muteFilter ? 0.0f : params.warmth;
+    float tintV = params.muteFilter ? 0.0f : params.tint;
+    int toneStyleV = params.muteFilter ? 0 : params.toneStyle;
+    float toneStrengthV = params.muteFilter ? 0.0f : params.toneStrength;
+    float lutStrengthV = params.muteFilter ? 0.0f : params.lutStrength;
     if (params.bypass) {
         smooth = 0.0f;
         white = 0.0f;
@@ -252,7 +265,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         sharpen = 0.0f;
         ruddy = 0.0f;
         slimFaceV = bigEyeV = chinV = noseV = smileV = foreheadV = 0.0f;
-        darkCircleV = nasolabialV = eyebrowV = lipV = blushV = brightV = teethV = 0.0f;
+        darkCircleV = nasolabialV = eyebrowV = lipV = blushV = eyeshadowV = brightV = teethV = 0.0f;
         shadowLiftV = highlightRollV = faceLightV = softGlowV = 0.0f;
         contrastV = vibranceV = warmthV = tintV = 0.0f;
         toneStrengthV = lutStrengthV = 0.0f;
@@ -377,7 +390,8 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     tp.mirror = params.mirror;
     tp.flipV = params.flipV;
     tp.rotation = params.rotation & 3;
-    tp.crop43 = params.crop43;
+    tp.crop43 = params.crop43 && !params.portrait916;
+    tp.portrait916 = params.portrait916;
     if (transform_.Ready()) {
         transform_.SetImageSize(in.width, in.height);
         transform_.SetParams(tp);
@@ -390,11 +404,12 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         chroma_.SetImageSize(in.width, in.height);
         const bool bgOk = chroma_.SetBackgroundFile(params.chromaBgPath);
         const bool aiMode = (params.chromaKeyMode == 0);
-        if (params.chromaEnabled && !params.bypass && aiMode) {
+        const bool chromaActive = params.chromaEnabled && !params.bypass && !params.muteChroma;
+        if (chromaActive && aiMode) {
             chroma_.SetPortraitMask(portraitMask_);
         }
         ChromaKeyParams cp;
-        cp.enabled = params.chromaEnabled && !params.bypass;
+        cp.enabled = chromaActive;
         cp.keyMode = aiMode ? 0 : 1;
         cp.keyR = Clamp01(params.chromaKeyR);
         cp.keyG = Clamp01(params.chromaKeyG);
@@ -446,6 +461,8 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         mp.lipShade = params.lipstickColor;
         mp.blusher = MapFace(blushV);
         mp.blushStyle = params.blusherStyle;
+        mp.eyeshadow = MapFace(eyeshadowV);
+        mp.eyeshadowShade = params.eyeshadowColor;
         mp.brightEye = MapFace(brightV);
         mp.whitenTeeth = MapFace(teethV);
         mp.darkCircle = MapFace(darkCircleV);
@@ -481,6 +498,41 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         color_.SetGrade(gp);
     }
 
+    // Animated FX pass (ambient particles, 468-pt expression bursts & face stickers).
+    if (animFx_.Ready()) {
+        animFx_.SetImageSize(in.width, in.height);
+        const double nowMs = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+        if (animClockStartMs_ <= 0.0) {
+            animClockStartMs_ = nowMs;
+            animLastTickMs_ = nowMs;
+        }
+        const float timeSec = (float)((nowMs - animClockStartMs_) * 0.001);
+        const float dtSec = (float)((nowMs - animLastTickMs_) * 0.001);
+        animLastTickMs_ = nowMs;
+
+        const bool stOk = animFx_.SetStickerFile(params.stickerPath);
+        AnimatedFxParams fp;
+        if (!params.bypass) {
+            if (!params.muteAnim) {
+                fp.animStyle = params.animStyle;
+                fp.animStrength = Clamp01(params.animStrength / 10.0f);
+                fp.animSpeed = Clamp01(params.animSpeed / 10.0f);
+            }
+            if (!params.muteExpr) {
+                fp.exprSmile = params.exprSmile;
+                fp.exprMouth = params.exprMouth;
+                fp.exprWink = params.exprWink;
+                fp.exprBrow = params.exprBrow;
+                fp.stickerEnabled = stOk && !params.stickerPath.empty();
+                fp.stickerScale = params.stickerScale;
+                fp.stickerOffsetY = params.stickerOffsetY;
+            }
+        }
+        animFx_.Update(landmarks_, tp, fp, timeSec, dtSec);
+    }
+
     // Tail overlay pass (PNG borders, glow masks, logos). Zeroed during bypass
     // so "hold to compare" always shows the true clean camera picture.
     if (overlay_.Ready()) {
@@ -491,7 +543,9 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
                       ? params.overlayMode
                       : 0;
         op.blendMode = params.overlayBlend == 1 ? 1 : 0;
-        op.opacity = (params.bypass || !ovOk) ? 0.0f : Clamp01(params.overlayOpacity / 10.0f);
+        op.opacity = (params.bypass || params.muteOverlay || !ovOk)
+                         ? 0.0f
+                         : Clamp01(params.overlayOpacity / 10.0f);
         op.scale = params.overlayScale;
         op.margin = params.overlayMargin;
         overlay_.SetParams(op);
@@ -616,6 +670,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     // slot 0 so GPUPixel's multi-input sinks mark ready on this frame.
     if (chroma_.Ready()) chroma_.RenderBackgroundInput();
     if (color_.Ready()) color_.RenderLutInput();
+    if (animFx_.Ready()) animFx_.RenderStickerInput();
     if (overlay_.Ready()) overlay_.RenderOverlayInput();
     src->Render();
 

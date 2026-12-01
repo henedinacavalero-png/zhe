@@ -1,4 +1,4 @@
-param([string]$Dist = 'C:\beauty_vcam_v1\dist')
+﻿param([string]$Dist = 'C:\beauty_vcam_v1\dist')
 
 $ErrorActionPreference = 'Continue'
 $results = New-Object System.Collections.ArrayList
@@ -81,6 +81,9 @@ $required = @(
     'README.txt',
     'res\lookup_skin.png',
     'res\lookup_light.png',
+    'stickers\金色小皇冠.png',
+    'stickers\天使光环.png',
+    'stickers\元气星光头饰.png',
     'softcam\x64\softcam.dll',
     'softcam\x86\softcam.dll',
     'tools\reg_softcam_x64.exe',

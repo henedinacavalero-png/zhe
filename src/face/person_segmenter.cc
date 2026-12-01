@@ -69,7 +69,8 @@ void SampleTransformedPlanarRgb(const uint8_t* bgra, int w, int h, int stride,
         const size_t rowOff = (size_t)y * dstW;
         for (int x = 0; x < dstW; ++x) {
             const float outU = ((float)x + 0.5f) / (float)dstW;
-            if (xf.crop43 && (outU < 0.125f || outU > 0.875f)) {
+            if ((xf.portrait916 && (outU < 0.3418f || outU > 0.6582f)) ||
+                (!xf.portrait916 && xf.crop43 && (outU < 0.125f || outU > 0.875f))) {
                 rPlane[rowOff + x] = 0.067f;
                 gPlane[rowOff + x] = 0.075f;
                 bPlane[rowOff + x] = 0.094f;

@@ -25,12 +25,19 @@ const char* kTransformFragmentShader = R"(
     uniform float flipV;
     uniform int rotation;
     uniform float crop43;
+    uniform float portrait916;
 
     void main() {
         vec2 outUv = textureCoordinate;
 
-        // 4:3 broadcast framing inside 16:9 canvas (0.75 width centred).
-        if (crop43 > 0.5) {
+        // 9:16 vertical portrait framing inside 16:9 canvas (width = 81/256 ≈ 0.3164).
+        if (portrait916 > 0.5) {
+            if (outUv.x < 0.3418 || outUv.x > 0.6582) {
+                gl_FragColor = vec4(0.067, 0.075, 0.094, 1.0);
+                return;
+            }
+        } else if (crop43 > 0.5) {
+            // 4:3 broadcast framing inside 16:9 canvas (0.75 width centred).
             if (outUv.x < 0.125 || outUv.x > 0.875) {
                 gl_FragColor = vec4(0.067, 0.075, 0.094, 1.0);
                 return;
@@ -125,7 +132,7 @@ void TransformFilter::SetParams(const TransformParams& p) {
     const bool changed = !uploaded_ || Diff(p.zoom, params_.zoom) || Diff(p.panX, params_.panX) ||
                          Diff(p.panY, params_.panY) || p.mirror != params_.mirror ||
                          p.flipV != params_.flipV || p.rotation != params_.rotation ||
-                         p.crop43 != params_.crop43;
+                         p.crop43 != params_.crop43 || p.portrait916 != params_.portrait916;
     if (!changed) return;
 
     params_ = p;
@@ -141,6 +148,7 @@ void TransformFilter::SetParams(const TransformParams& p) {
         prog->SetUniformValue("flipV", params_.flipV ? 1.0f : 0.0f);
         prog->SetUniformValue("rotation", params_.rotation & 3);
         prog->SetUniformValue("crop43", params_.crop43 ? 1.0f : 0.0f);
+        prog->SetUniformValue("portrait916", params_.portrait916 ? 1.0f : 0.0f);
     });
 }
 

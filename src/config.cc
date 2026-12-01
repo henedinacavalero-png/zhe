@@ -182,6 +182,8 @@ void ApplyPreset(Preset p, BeautyParams& params) {
         params.lipstickColor = 0;
         params.blusher = 0.0f;
         params.blusherStyle = 0;
+        params.eyeshadow = 0.0f;
+        params.eyeshadowColor = 0;
         params.brightEye = 0.0f;
         params.whitenTeeth = 0.0f;
         params.lutPath.clear();
@@ -276,6 +278,64 @@ const char* PresetLabelZh(Preset p) {
     }
 }
 
+const char* MakeupPresetNameZh(int index) {
+    static const char* const kNames[kMakeupPresetCount] = {
+        "一键卸妆",
+        "清透裸妆",
+        "元气桃桃",
+        "知性豆沙",
+        "氛围港风",
+    };
+    if (index < 0 || index >= kMakeupPresetCount) return kNames[0];
+    return kNames[index];
+}
+
+void ApplyMakeupPreset(int index, BeautyParams& p) {
+    p.muteMakeup = false;
+    switch (index) {
+        case 1:  // 清透裸妆
+            p.lipstick = 3.0f; p.lipstickColor = 4;
+            p.blusher = 2.5f;  p.blusherStyle = 0;
+            p.eyeshadow = 2.0f; p.eyeshadowColor = 0;
+            p.eyebrow = 2.5f;
+            p.brightEye = 2.5f;
+            p.whitenTeeth = 2.0f;
+            break;
+        case 2:  // 元气桃桃
+            p.lipstick = 4.5f; p.lipstickColor = 2;
+            p.blusher = 4.0f;  p.blusherStyle = 1;
+            p.eyeshadow = 3.5f; p.eyeshadowColor = 1;
+            p.eyebrow = 2.5f;
+            p.brightEye = 3.5f;
+            p.whitenTeeth = 3.0f;
+            break;
+        case 3:  // 知性豆沙
+            p.lipstick = 4.5f; p.lipstickColor = 0;
+            p.blusher = 3.0f;  p.blusherStyle = 2;
+            p.eyeshadow = 3.0f; p.eyeshadowColor = 2;
+            p.eyebrow = 3.5f;
+            p.brightEye = 3.0f;
+            p.whitenTeeth = 2.5f;
+            break;
+        case 4:  // 氛围港风
+            p.lipstick = 5.5f; p.lipstickColor = 3;
+            p.blusher = 3.5f;  p.blusherStyle = 2;
+            p.eyeshadow = 4.0f; p.eyeshadowColor = 3;
+            p.eyebrow = 4.5f;
+            p.brightEye = 3.5f;
+            p.whitenTeeth = 3.5f;
+            break;
+        default:  // 一键卸妆
+            p.lipstick = 0.0f; p.lipstickColor = 0;
+            p.blusher = 0.0f;  p.blusherStyle = 0;
+            p.eyeshadow = 0.0f; p.eyeshadowColor = 0;
+            p.eyebrow = 0.0f;
+            p.brightEye = 0.0f;
+            p.whitenTeeth = 0.0f;
+            break;
+    }
+}
+
 Preset PresetFromKey(const std::string& key) {
     if (key == "natural") return Preset::Natural;
     if (key == "fresh") return Preset::Fresh;
@@ -305,6 +365,8 @@ Preset MatchPreset(const BeautyParams& params) {
             probe.lipstickColor == params.lipstickColor &&
             fabsf(probe.blusher - params.blusher) < 0.01f &&
             probe.blusherStyle == params.blusherStyle &&
+            fabsf(probe.eyeshadow - params.eyeshadow) < 0.01f &&
+            probe.eyeshadowColor == params.eyeshadowColor &&
             fabsf(probe.brightEye - params.brightEye) < 0.01f &&
             fabsf(probe.whitenTeeth - params.whitenTeeth) < 0.01f &&
             fabsf(probe.shadowLift - params.shadowLift) < 0.01f &&
@@ -348,6 +410,8 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     GetFloat(json, "lipstick", cfg.beauty.lipstick);
     GetFloat(json, "blusher", cfg.beauty.blusher);
     GetInt(json, "blusher_style", cfg.beauty.blusherStyle);
+    GetFloat(json, "eyeshadow", cfg.beauty.eyeshadow);
+    GetInt(json, "eyeshadow_color", cfg.beauty.eyeshadowColor);
     GetFloat(json, "bright_eye", cfg.beauty.brightEye);
     GetFloat(json, "whiten_teeth", cfg.beauty.whitenTeeth);
     {
@@ -381,6 +445,19 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     GetBool(json, "flip_v", cfg.beauty.flipV);
     GetInt(json, "rotation", cfg.beauty.rotation);
     GetBool(json, "crop_43", cfg.beauty.crop43);
+    GetBool(json, "portrait_916", cfg.beauty.portrait916);
+
+    // GPU ambient animations, micro-expression triggers & face stickers
+    GetInt(json, "anim_style", cfg.beauty.animStyle);
+    GetFloat(json, "anim_strength", cfg.beauty.animStrength);
+    GetFloat(json, "anim_speed", cfg.beauty.animSpeed);
+    GetBool(json, "expr_smile", cfg.beauty.exprSmile);
+    GetBool(json, "expr_mouth", cfg.beauty.exprMouth);
+    GetBool(json, "expr_wink", cfg.beauty.exprWink);
+    GetBool(json, "expr_brow", cfg.beauty.exprBrow);
+    GetString(json, "sticker_path", cfg.beauty.stickerPath);
+    GetFloat(json, "sticker_scale", cfg.beauty.stickerScale);
+    GetFloat(json, "sticker_offset_y", cfg.beauty.stickerOffsetY);
 
     // Overlay / PNG border & mask pass
     GetString(json, "overlay_path", cfg.beauty.overlayPath);
@@ -444,12 +521,23 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     clamp01(cfg.beauty.eyebrow);
     clamp01(cfg.beauty.lipstick);
     clamp01(cfg.beauty.blusher);
+    clamp01(cfg.beauty.eyeshadow);
     clamp01(cfg.beauty.brightEye);
     clamp01(cfg.beauty.whitenTeeth);
     if (cfg.beauty.lipstickColor < 0 || cfg.beauty.lipstickColor >= kLipShadeCount)
         cfg.beauty.lipstickColor = 0;
     if (cfg.beauty.blusherStyle < 0 || cfg.beauty.blusherStyle >= kBlushStyleCount)
         cfg.beauty.blusherStyle = 0;
+    if (cfg.beauty.eyeshadowColor < 0 || cfg.beauty.eyeshadowColor >= kEyeshadowShadeCount)
+        cfg.beauty.eyeshadowColor = 0;
+    if (cfg.beauty.animStyle < 0 || cfg.beauty.animStyle >= kAnimStyleCount)
+        cfg.beauty.animStyle = 0;
+    clamp01(cfg.beauty.animStrength);
+    clamp01(cfg.beauty.animSpeed);
+    if (cfg.beauty.stickerScale < 0.4f) cfg.beauty.stickerScale = 0.4f;
+    if (cfg.beauty.stickerScale > 2.2f) cfg.beauty.stickerScale = 2.2f;
+    if (cfg.beauty.stickerOffsetY < -0.5f) cfg.beauty.stickerOffsetY = -0.5f;
+    if (cfg.beauty.stickerOffsetY > 0.5f) cfg.beauty.stickerOffsetY = 0.5f;
     clamp01(cfg.beauty.shadowLift);
     clamp01(cfg.beauty.highlightRoll);
     clamp01(cfg.beauty.faceLight);
@@ -545,6 +633,10 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"blusher_style\": %d,\n", cfg.beauty.blusherStyle);
     out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"eyeshadow\": %.2f,\n", cfg.beauty.eyeshadow);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"eyeshadow_color\": %d,\n", cfg.beauty.eyeshadowColor);
+    out += buf;
     sprintf_s(buf, sizeof(buf), "  \"bright_eye\": %.2f,\n", cfg.beauty.brightEye);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"whiten_teeth\": %.2f,\n", cfg.beauty.whitenTeeth);
@@ -584,6 +676,30 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     sprintf_s(buf, sizeof(buf), "  \"rotation\": %d,\n", cfg.beauty.rotation & 3);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"crop_43\": %s,\n", cfg.beauty.crop43 ? "true" : "false");
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"portrait_916\": %s,\n",
+              cfg.beauty.portrait916 ? "true" : "false");
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"anim_style\": %d,\n", cfg.beauty.animStyle);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"anim_strength\": %.2f,\n", cfg.beauty.animStrength);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"anim_speed\": %.2f,\n", cfg.beauty.animSpeed);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"expr_smile\": %s,\n", cfg.beauty.exprSmile ? "true" : "false");
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"expr_mouth\": %s,\n", cfg.beauty.exprMouth ? "true" : "false");
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"expr_wink\": %s,\n", cfg.beauty.exprWink ? "true" : "false");
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"expr_brow\": %s,\n", cfg.beauty.exprBrow ? "true" : "false");
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"sticker_path\": \"%s\",\n",
+              EscapeJson(cfg.beauty.stickerPath).c_str());
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"sticker_scale\": %.2f,\n", cfg.beauty.stickerScale);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"sticker_offset_y\": %.2f,\n", cfg.beauty.stickerOffsetY);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"overlay_path\": \"%s\",\n",
               EscapeJson(cfg.beauty.overlayPath).c_str());

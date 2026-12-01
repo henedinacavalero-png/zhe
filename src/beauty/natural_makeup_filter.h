@@ -22,6 +22,7 @@ class Filter;
 
 constexpr int kLipShadeCount = 6;
 constexpr int kBlushStyleCount = 3;
+constexpr int kEyeshadowShadeCount = 4;
 
 struct LipShade {
     const char* nameZh;
@@ -30,17 +31,20 @@ struct LipShade {
 
 const LipShade& GetLipShade(int index);
 const char* BlushStyleNameZh(int index);
+const LipShade& GetEyeshadowShade(int index);
 
 struct NaturalMakeupParams {
-    float lipstick = 0.0f;     // 0..1
-    int lipShade = 0;          // 0..5
-    float blusher = 0.0f;      // 0..1
-    int blushStyle = 0;        // 0..2
-    float brightEye = 0.0f;    // 0..1
-    float whitenTeeth = 0.0f;  // 0..1
-    float darkCircle = 0.0f;   // 0..1 under-eye concealer
-    float nasolabial = 0.0f;   // 0..1 nasolabial fold softening
-    float eyebrow = 0.0f;      // 0..1 natural eyebrow definition
+    float lipstick = 0.0f;      // 0..1
+    int lipShade = 0;           // 0..5
+    float blusher = 0.0f;       // 0..1
+    int blushStyle = 0;         // 0..2
+    float eyeshadow = 0.0f;     // 0..1
+    int eyeshadowShade = 0;     // 0..3
+    float brightEye = 0.0f;     // 0..1
+    float whitenTeeth = 0.0f;   // 0..1
+    float darkCircle = 0.0f;    // 0..1 under-eye concealer
+    float nasolabial = 0.0f;    // 0..1 nasolabial fold softening
+    float eyebrow = 0.0f;       // 0..1 natural eyebrow definition
 };
 
 class NaturalMakeupFilter {
