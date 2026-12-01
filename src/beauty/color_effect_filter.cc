@@ -29,6 +29,7 @@ const char* kColorEffectFragmentShader = R"(
     uniform int toneStyle;
     uniform float toneStrength;
     uniform float exposure;   // same semantics as BrightnessFilter
+    uniform float ruddy;      // 0..1 skin-weighted warming (offloads CPU copy)
 
     // Soft S-curve: pulls the mids, protects both ends from clipping.
     vec3 softCurve(vec3 c, float amount) {
@@ -66,6 +67,14 @@ const char* kColorEffectFragmentShader = R"(
 
     void main() {
         vec3 base = texture2D(inputImageTexture, textureCoordinate).rgb;
+
+        // ---- 0. skin-weighted ruddy (matches legacy CPU ApplyRuddy math) ----
+        if (ruddy > 0.001) {
+            float skinW = clamp((base.r - base.b) / 0.1568627, 0.0, 1.0);
+            float w = ruddy * skinW;
+            base.r = clamp(base.r + (1.0 - base.r) * w * 0.16, 0.0, 1.0);
+            base.b = clamp(base.b - base.b * w * 0.1066667, 0.0, 1.0);
+        }
 
         // ---- 1. style grade ----
         vec3 c = applyTone(base);
@@ -162,6 +171,16 @@ void ColorEffectFilter::SetExposure(float exposure) {
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
         gpupixel::GPUPixelGLProgram* prog = filter_->GetGlProgram();
         if (prog) prog->SetUniformValue("exposure", exposure_);
+    });
+}
+
+void ColorEffectFilter::SetRuddy(float ruddy) {
+    if (!filter_) return;
+    if (std::fabs(ruddy - ruddy_) < 0.002f) return;
+    ruddy_ = ruddy;
+    gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
+        gpupixel::GPUPixelGLProgram* prog = filter_->GetGlProgram();
+        if (prog) prog->SetUniformValue("ruddy", ruddy_);
     });
 }
 

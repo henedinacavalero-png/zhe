@@ -37,6 +37,9 @@ public:
     void SetParams(float shadowLift, float softGlow, float warmth, int toneStyle,
                    float toneStrength);
     void SetExposure(float exposure);
+    // Skin-only warming (0..1, mapped via BeautyEngine::MapRuddy). Folded into
+    // this GPU pass so the CPU frame-copy loop stays on the 32-bit fast path.
+    void SetRuddy(float ruddy);
 
     // Frame size, so the glow pass knows one texel.
     void SetImageSize(int width, int height);
@@ -55,6 +58,7 @@ private:
     int toneStyle_ = -1;
     float toneStrength_ = -1.0f;
     float exposure_ = -99.0f;
+    float ruddy_ = -1.0f;
     int width_ = 0;
     int height_ = 0;
 };

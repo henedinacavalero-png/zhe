@@ -419,6 +419,7 @@ bool MfCapture::Start(int deviceIndex, const CaptureConfig& cfg, FrameCallback c
         deviceName_.clear();
     }
     ready_.store(false);
+    streaming_.store(false);
     openFailed_.store(false);
     running_.store(true);
 
@@ -453,12 +454,14 @@ void MfCapture::ThreadMain() {
     }
 
     if (OpenInternal()) {
+        streaming_.store(true);
         ready_.store(true);
         readyCv_.notify_all();
     } else {
         openFailed_.store(true);
         readyCv_.notify_all();
-        CloseInternal();
+        streaming_.store(false);
+    CloseInternal();
         if (needUninit) CoUninitialize();
         return;
     }
@@ -537,6 +540,7 @@ void MfCapture::ThreadMain() {
         }
     }
 
+    streaming_.store(false);
     CloseInternal();
     // Deliberately no MFShutdown here: taking the platform down between
     // sessions left the next MFStartup alive but unable to stream (reopen

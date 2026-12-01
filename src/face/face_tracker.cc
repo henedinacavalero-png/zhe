@@ -36,6 +36,22 @@
 
 namespace {
 
+// Converts a narrow path (either UTF-8 or system ANSI from GetModuleFileNameA)
+// into UTF-16 so non-ASCII folders like "Desktop\清颜相机" resolve properly.
+std::wstring NarrowPathToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(), (int)s.size(), nullptr, 0);
+    UINT cp = CP_UTF8;
+    if (n <= 0) {
+        cp = CP_ACP;
+        n = MultiByteToWideChar(CP_ACP, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    }
+    if (n <= 0) return std::wstring(s.begin(), s.end());
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(cp, 0, s.c_str(), (int)s.size(), w.data(), n);
+    return w;
+}
+
 constexpr int kDetectShortSide = 320;  // YuNet input short side
 constexpr int kMeshSize = 192;         // FaceMesh input
 constexpr float kScoreThreshold = 0.60f;
@@ -683,10 +699,9 @@ bool FaceTracker::Init(const std::string& modelDir, std::string& err) {
         err = "onnxruntime.dll not found next to the executable";
         return false;
     }
-    const std::wstring detPath = std::wstring(modelDir.begin(), modelDir.end()) +
-                                 L"\\face_detection_yunet_2023mar.onnx";
-    const std::wstring meshPath = std::wstring(modelDir.begin(), modelDir.end()) +
-                                  L"\\face_landmark_468.onnx";
+    const std::wstring wideDir = NarrowPathToWide(modelDir);
+    const std::wstring detPath = wideDir + L"\\face_detection_yunet_2023mar.onnx";
+    const std::wstring meshPath = wideDir + L"\\face_landmark_468.onnx";
     if (GetFileAttributesW(detPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
         err = "models\\face_detection_yunet_2023mar.onnx missing";
         return false;
@@ -843,7 +858,7 @@ bool FaceTracker::DescribeModels(const std::string& modelDir, std::string& out) 
         Ort::SessionOptions opts;
         Ort::AllocatorWithDefaultOptions alloc;
 
-        const std::wstring dir(modelDir.begin(), modelDir.end());
+        const std::wstring dir = NarrowPathToWide(modelDir);
         auto describe = [&](const wchar_t* file) {
             const std::wstring full = dir + L"\\" + file;
             Ort::Session s(env, full.c_str(), opts);

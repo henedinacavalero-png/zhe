@@ -33,6 +33,7 @@ public:
     int Height() const override { return height_.load(); }
     const std::string& DeviceName() const override { return deviceName_; }
     const std::string& LastError() const override { return lastError_; }
+    bool IsStreaming() const override { return streaming_.load(); }
     CameraProps* Props() override { return props_.get(); }
 
     // 2B: negotiated mode + native capability enumeration.
@@ -60,6 +61,7 @@ private:
     std::thread             thread_;
     std::atomic<bool>       running_{false};
     std::atomic<bool>       ready_{false};
+    std::atomic<bool>       streaming_{false};
     std::atomic<bool>       openFailed_{false};
     std::atomic<int>        width_{0};
     std::atomic<int>        height_{0};

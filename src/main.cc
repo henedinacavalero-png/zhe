@@ -1739,9 +1739,26 @@ int RunConfigProbe(const std::string& root) {
     return fail == 0 ? 0 : 1;
 }
 
+// Since beauty_vcam.exe links with /SUBSYSTEM:WINDOWS (no black console window
+// on double-click or autostart), re-attach to the caller's console when run
+// interactively from cmd/PowerShell with CLI arguments, while leaving
+// redirected pipes/files untouched.
+void AttachParentConsoleIfNeeded(int argc) {
+    if (argc <= 1) return;
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    const DWORD ft = (hOut && hOut != INVALID_HANDLE_VALUE) ? GetFileType(hOut) : FILE_TYPE_UNKNOWN;
+    if (ft == FILE_TYPE_PIPE || ft == FILE_TYPE_DISK) return;
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+        FILE* dummy = nullptr;
+        freopen_s(&dummy, "CONOUT$", "w", stdout);
+        freopen_s(&dummy, "CONOUT$", "w", stderr);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    AttachParentConsoleIfNeeded(argc);
     // 1 ms timer resolution. Without it Sleep(8) is rounded up to the default
     // 15.6 ms tick, so the UI paced itself at ~36 ms per frame (=28 fps) while
     // the camera delivered 30 fps: the preview visibly stuttered even though
@@ -1811,13 +1828,13 @@ int main(int argc, char** argv) {
         } else if (strcmp(a, "--list-formats") == 0) {
             listFormats = true;
         } else if (strcmp(a, "--native-props") == 0) {
+            nativeProps = true;
         } else if (strcmp(a, "--engine-color-probe") == 0) {
             engineColorProbe = true;
         } else if (strcmp(a, "--model-check") == 0) {
             modelCheck = true;
         } else if (strcmp(a, "--face-probe") == 0) {
             faceProbe = true;
-            nativeProps = true;
         } else if (strcmp(a, "--dshow-raw") == 0) {
             dshowRaw = true;
         } else if (strncmp(a, "--capture-backend=", 18) == 0) {
@@ -1953,7 +1970,6 @@ int main(int argc, char** argv) {
         fflush(stdout);
         return ok ? 0 : 4;
     }
-    if (engineColorProbe) return RunEngineColorProbe(root);
     if (configProbe) return RunConfigProbe(root);
     if (dumpProps) return RunDumpProps(cfg, deviceIndex, verifyEffects);
     if (testProps) return RunTestProps(cfg, deviceIndex);
@@ -1962,6 +1978,25 @@ int main(int argc, char** argv) {
         return RunSelfTest(root, cfg, deviceIndex, seconds);
     }
 
+    // Single-instance guard (interactive mode only, after CLI probes).
+    // Classroom PCs autostart minimized to tray; if a teacher double-clicks the
+    // desktop shortcut again, wake the running window instead of fighting over
+    // the camera and Softcam singleton.
+    HANDLE singleInstanceMutex =
+        CreateMutexW(nullptr, FALSE, L"Local\\BeautyVcam_SingleInstance_v1");
+    if (singleInstanceMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND existing = FindWindowW(L"BeautyVcamPreview", nullptr);
+        if (existing) PostMessageW(existing, PreviewWindow::kWakeMessage, 0, 0);
+        CloseHandle(singleInstanceMutex);
+        return 0;
+    }
+    struct InstanceMutexGuard {
+        HANDLE h = nullptr;
+        ~InstanceMutexGuard() {
+            if (h) CloseHandle(h);
+        }
+    } instanceGuard{singleInstanceMutex};
+
     LogOpen(root + "\\logs");
     Logf("[APP] beauty_vcam v1.0 start (config=%s)", hadConfig ? "config.json" : "created default");
     Logf("[CAM] device[%d] = %s", deviceIndex,
@@ -1969,19 +2004,22 @@ int main(int argc, char** argv) {
     fflush(stdout);
 
     BeautyEngine engine;
-
-    // Face tracking runs only while at least one face effect is enabled, so the
-    // original-picture mode pays nothing.
-    FaceTracker faceTracker;
-    bool trackerReady = false;
-    {
-        std::string ferr;
-        trackerReady = faceTracker.Init(root + "\\models", ferr);
-        if (!trackerReady) Logf("[FACE] tracker disabled: %s", ferr.c_str());
-    }
     if (!engine.Init(root)) {
         printf("[ERR] beauty engine init failed: %s\n", engine.LastError().c_str());
         return 1;
+    }
+
+    // Lazy-load FaceTracker: skip ONNX Runtime + model sessions entirely when
+    // no face-geometry/makeup filters are active in the engine (saves startup
+    // time and ~100 MB RAM on classroom iGPU machines).
+    FaceTracker faceTracker;
+    bool trackerReady = false;
+    if (engine.HasFaceFilters()) {
+        std::string ferr;
+        trackerReady = faceTracker.Init(root + "\\models", ferr);
+        if (!trackerReady) Logf("[FACE] tracker disabled: %s", ferr.c_str());
+    } else {
+        Logf("[FACE] tracker skipped (face filters inactive)");
     }
 
     auto captureOwned = CreateCaptureSource();
@@ -2040,12 +2078,13 @@ int main(int argc, char** argv) {
     int winH = (std::min)(790, (int)(desktopWork.bottom - desktopWork.top) - 40);
     if (winW < 720) winW = 720;
     if (winH < 520) winH = 520;
-    if (!window.Create(L"美颜虚拟摄像头", winW, winH, cfg.minimized)) {
+    if (!window.Create(L"清颜相机", winW, winH, cfg.minimized)) {
         printf("[ERR] cannot create window\n");
         sink.Stop();
         capture.Stop();
         return 3;
     }
+    window.SetCloseToTray(pushEnabled);
 
     // --hw-panel now opens the driver property sheet (the in-app hardware
     // window was removed: the vendor page covers the same controls, natively).
@@ -2140,9 +2179,12 @@ int main(int argc, char** argv) {
             std::string err;
             if (SaveConfig(configPath, out, err)) {
                 cfg = out;  // so a camera switch later re-applies what we just saved
+                ui.saveFailed = false;
                 Logf("[CFG] saved %s (%d hw entries, preset=%s)", configPath.c_str(),
                      (int)out.cameraHw.size(), out.preset.c_str());
             } else {
+                ui.saveFailed = true;
+                ui.restartNeeded = false;
                 Logf("[CFG] save failed: %s", err.c_str());
             }
             fflush(stdout);
@@ -2183,8 +2225,13 @@ int main(int argc, char** argv) {
         static int accFrames = 0;
         static double accSpanMs = 1000.0;
         static double accSpanStart = NowMs();
+        // Pacing: smooth out 500 ms driver bursts without dropping frames to
+        // phase drift. Only advance nextPresentMs when a frame is actually
+        // consumed, with a small 8% margin so a 30.5-31 fps UVC camera hits a
+        // steady 30 fps instead of sliding down to 25-27 fps.
+        const double frameNowMs = NowMs();
         bool gotFrame = false;
-        if (NowMs() >= nextPresentMs) {
+        if (frameNowMs >= nextPresentMs) {
             {
                 std::lock_guard<std::mutex> lock(frameMutex);
                 if (hasNew) {
@@ -2193,8 +2240,11 @@ int main(int argc, char** argv) {
                     gotFrame = true;
                 }
             }
-            nextPresentMs += 1000.0 / (double)EffectiveFps(capture, cfg.fps);
-            if (nextPresentMs < NowMs()) nextPresentMs = NowMs();
+            if (gotFrame) {
+                const double minStepMs = (1000.0 / (double)EffectiveFps(capture, cfg.fps)) * 0.92;
+                nextPresentMs =
+                    ((frameNowMs > nextPresentMs) ? frameNowMs : nextPresentMs) + minStepMs;
+            }
         }
 
         if (gotFrame) {
@@ -2286,36 +2336,51 @@ int main(int argc, char** argv) {
         ui.outH = engine.OutputHeight();
         ui.fps = (float)fps;
         ui.frameStamp = processedFrames;
-ui.pushEnabled = pushEnabled;
-    ui.props = capture.Props();
-    ui.capW = cfg.width > 0 ? cfg.width : 1920;
-    ui.capH = cfg.height > 0 ? cfg.height : 1080;
+        ui.pushEnabled = pushEnabled;
+        ui.props = capture.Props();
+        ui.capW = cfg.width > 0 ? cfg.width : 1920;
+        ui.capH = cfg.height > 0 ? cfg.height : 1080;
+        ui.captureAlive = capture.IsStreaming();
         ui.pushConnected = pushEnabled && sink.IsConnected();
         ui.sentFrames = sink.Stats().sent;
+        window.SetCloseToTray(pushEnabled);
 
-        // Cap the UI at 60 Hz. Present() does not block on this display, so the loop
-        // was spinning Pump at ~4000 fps and eating a whole core (the "camera looks
-        // laggy" report). Sleep until the next tick, but wake early for a new frame.
+        const bool uiVisible = window.IsVisibleAndRestored();
+        const bool bgThrottled = uiVisible && ui.pushConnected && !window.IsForeground();
+
+        // When hidden in tray or minimized, skip D3D11 texture uploads and
+        // ImGui rendering completely so the teaching app gets 100% of the iGPU.
+        // When visible in background during streaming, throttle preview to 12 Hz.
         {
             const double t0 = NowMs();
-            double wakeMs = (nextUiMs > t0) ? nextUiMs : t0;
-            if (nextPresentMs > t0 && nextPresentMs < wakeMs) wakeMs = nextPresentMs;
+            double wakeMs = t0 + 4.0;  // armed for camera frame: check every ~4 ms
+            if (nextPresentMs > t0) {
+                wakeMs = nextPresentMs;
+                if (!uiVisible && wakeMs > t0 + 16.0) {
+                    wakeMs = t0 + 16.0;  // keep tray icon clicks responsive while hidden
+                } else if (uiVisible && nextUiMs < wakeMs) {
+                    wakeMs = (nextUiMs > t0) ? nextUiMs : t0;
+                }
+            } else if (uiVisible && nextUiMs <= t0) {
+                wakeMs = t0;  // UI tick due now
+            }
             const double waitMs = wakeMs - t0;
             const auto tSleep0 = std::chrono::steady_clock::now();
-            // Sleep the whole remainder: the 8 ms cap combined with a 1 ms timer
-            // made the loop overshoot to ~90 fps and burn GPU time for nothing.
             if (waitMs > 0.8) precise::SleepMs(waitMs);
             if (loopTrace)
                 accSleep += std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - tSleep0).count();
         }
 
-        const auto tPump0 = std::chrono::steady_clock::now();
-        window.Pump(ui, engine.Output(), engine.OutputWidth(), engine.OutputHeight());
-        if (loopTrace) {
-            accPump += std::chrono::duration<double, std::milli>(
-                           std::chrono::steady_clock::now() - tPump0).count();
-            ++accFrames;
+        if (uiVisible && NowMs() >= nextUiMs) {
+            const auto tPump0 = std::chrono::steady_clock::now();
+            window.Pump(ui, engine.Output(), engine.OutputWidth(), engine.OutputHeight());
+            if (loopTrace) {
+                accPump += std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - tPump0).count();
+                ++accFrames;
+            }
+            nextUiMs = NowMs() + (bgThrottled ? (1000.0 / 12.0) : (1000.0 / 60.0));
         }
         // The bottom-bar pill really starts and stops the virtual camera now:
         //  - off -> on : recreate the softcam camera at the current capture size
@@ -2339,8 +2404,8 @@ ui.pushEnabled = pushEnabled;
                 pushEnabled = false;
                 Logf("[PUSH] stopped from UI");
             }
+            window.SetCloseToTray(pushEnabled);
         }
-        nextUiMs = NowMs() + 1000.0 / 60.0;
     }
 
     Logf("[APP] clean exit (loop end)");

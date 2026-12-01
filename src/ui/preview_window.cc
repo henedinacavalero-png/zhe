@@ -42,6 +42,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case kTrayMessage:
             if (self) self->OnTrayMessage(lParam);
             return 0;
+        case PreviewWindow::kWakeMessage:
+            if (self) self->ShowFromTray();
+            return 0;
         case WM_COMMAND:
             if (self) self->OnCommand(wParam);
             return 0;
@@ -52,6 +55,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if ((wParam & 0xfff0) == SC_KEYMENU) return 0;
             break;
         case WM_CLOSE:
+            if (self && self->OnCloseRequested()) return 0;
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
@@ -174,7 +178,7 @@ void PreviewWindow::AddTrayIcon() {
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = kTrayMessage;
     nid.hIcon = icon_;
-    wcscpy_s(nid.szTip, L"美颜虚拟摄像头");
+    wcscpy_s(nid.szTip, L"清颜相机");
     trayAdded_ = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
 }
 
@@ -190,8 +194,38 @@ void PreviewWindow::RemoveTrayIcon() {
 
 void PreviewWindow::ShowFromTray() {
     if (!hwnd_) return;
+    if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
     ShowWindow(hwnd_, SW_SHOW);
     SetForegroundWindow(hwnd_);
+}
+
+bool PreviewWindow::OnCloseRequested() {
+    // While streaming, clicking the title-bar X hides to the system tray so a
+    // teacher cannot accidentally cut off the classroom camera mid-lesson.
+    // Right-click tray -> 退出 (or pausing push first) exits the process.
+    if (!closeToTray_ || !trayAdded_ || !hwnd_) return false;
+    ShowWindow(hwnd_, SW_HIDE);
+    if (!trayBalloonShown_) {
+        trayBalloonShown_ = true;
+        NOTIFYICONDATAW nid = {};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = hwnd_;
+        nid.uID = kTrayIconId;
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+        wcscpy_s(nid.szInfoTitle, L"清颜相机仍在后台推流");
+        wcscpy_s(nid.szInfo, L"虚拟摄像头继续工作。点击托盘图标可恢复界面，右键可退出。");
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+    return true;
+}
+
+bool PreviewWindow::IsVisibleAndRestored() const {
+    return hwnd_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_);
+}
+
+bool PreviewWindow::IsForeground() const {
+    return hwnd_ && GetForegroundWindow() == hwnd_;
 }
 
 void PreviewWindow::OnTrayMessage(LPARAM lParam) {
@@ -541,16 +575,20 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
 
         // live status pill, right aligned
         char pill[128];
-        std::snprintf(pill, sizeof(pill), "%dx%d · %d fps", ui.outW > 0 ? ui.outW : imgWidth,
-                      ui.outH > 0 ? ui.outH : imgHeight, (int)(ui.fps + 0.5f));
+        if (!ui.captureAlive) {
+            std::snprintf(pill, sizeof(pill), "采集已中断 · 请检查摄像头");
+        } else {
+            std::snprintf(pill, sizeof(pill), "%dx%d · %d fps", ui.outW > 0 ? ui.outW : imgWidth,
+                          ui.outH > 0 ? ui.outH : imgHeight, (int)(ui.fps + 0.5f));
+        }
         const float pw = textW(pill);
         const ImVec2 pMax(cw - 20.0f * S, topH * 0.5f + 13.0f * S);
         const ImVec2 pMin(pMax.x - pw - 28.0f * S, pMax.y - 26.0f * S);
         dl->AddRectFilled(pMin, pMax, JellyU32(theme_.pillBg), 13.0f * S);
-        dl->AddCircleFilled(ImVec2(pMin.x + 13.0f * S, (pMin.y + pMax.y) * 0.5f), 3.5f * S,
-                            JellyU32(theme_.mintB));
-        dl->AddText(fontBody_, 13.0f * S, ImVec2(pMin.x + 22.0f * S, pMin.y + 6.0f * S), colInk,
-                    pill);
+        const ImU32 dotCol = ui.captureAlive ? JellyU32(theme_.mintB) : IM_COL32(220, 68, 68, 255);
+        dl->AddCircleFilled(ImVec2(pMin.x + 13.0f * S, (pMin.y + pMax.y) * 0.5f), 3.5f * S, dotCol);
+        dl->AddText(fontBody_, 13.0f * S, ImVec2(pMin.x + 22.0f * S, pMin.y + 6.0f * S),
+                    ui.captureAlive ? colInk : IM_COL32(185, 28, 28, 255), pill);
     }
 
     // ---- left column: camera, presets, save ----------------------------
@@ -569,8 +607,11 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                                   : "(未找到摄像头)";
         dl->AddText(fontBody_, 13.0f * S, ImVec2(cbMin.x + 12.0f * S, cbMin.y + 9.0f * S), colInk,
                     devName);
+        const ImU32 camDot = !ui.captureAlive ? IM_COL32(220, 68, 68, 255)
+                           : (imgWidth > 0)   ? JellyU32(theme_.mintB)
+                                              : JellyU32(theme_.inkDim);
         dl->AddCircleFilled(ImVec2(cbMax.x - 14.0f * S, (cbMin.y + cbMax.y) * 0.5f), 4.0f * S,
-                            imgWidth > 0 ? JellyU32(theme_.mintB) : JellyU32(theme_.inkDim));
+                            camDot);
         if (cam.second) ImGui::OpenPopup("##devlist");
         if (ImGui::BeginPopup("##devlist")) {
             for (int i = 0; i < (int)ui.devices.size(); ++i) {
@@ -629,11 +670,16 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         dl->AddRectFilled(sbMin, sbMax, save.first ? JellyU32(theme_.pillBg) : colWhite,
                           8.0f * S);
         dl->AddRect(sbMin, sbMax, colLine, 8.0f * S, 0, 1.0f);
-        const char* saveLbl = (nowS < toastUntil) ? "已保存" : "保存默认配置";
+        const char* saveLbl = (nowS < toastUntil)
+                                  ? (ui.saveFailed ? "保存失败" : "已保存")
+                                  : "保存默认配置";
         const float sw = textW(saveLbl);
+        const ImU32 saveCol = (nowS < toastUntil)
+                                  ? (ui.saveFailed ? IM_COL32(220, 68, 68, 255)
+                                                   : JellyU32(theme_.mintB))
+                                  : colInk;
         dl->AddText(fontBody_, 14.0f * S,
-                    ImVec2(sbMin.x + (lw - sw) * 0.5f, sbMin.y + 10.0f * S),
-                    (nowS < toastUntil) ? JellyU32(theme_.mintB) : colInk, saveLbl);
+                    ImVec2(sbMin.x + (lw - sw) * 0.5f, sbMin.y + 10.0f * S), saveCol, saveLbl);
         if (save.second) {
             ui.saveRequested = true;
             toastUntil = nowS + 2.0;
@@ -839,7 +885,10 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 }
                 dy += 40.0f * S;
             }
-            if (ui.restartNeeded) {
+            if (ui.saveFailed) {
+                dl->AddText(fontSmall_, 11.0f * S, ImVec2(dx, dy), IM_COL32(220, 68, 68, 255),
+                            "无法写入 config.json，请检查目录权限。");
+            } else if (ui.restartNeeded) {
                 dl->AddText(fontSmall_, 11.0f * S, ImVec2(dx, dy), JellyU32(theme_.mintB),
                             "已保存到 config.json，重启程序生效。");
                 dy += 16.0f * S;

@@ -43,11 +43,16 @@ struct UiState {
     int capW = 1920;         // requested capture size (1080p default)
     int capH = 1080;
     bool restartNeeded = false;  // capture setting changed; needs a restart
+    bool saveFailed = false;     // last SaveConfig failed (e.g. read-only folder)
+    bool captureAlive = true;    // false if MF capture thread stopped unexpectedly
     uint64_t frameStamp = 0;     // bumped by the app once per processed frame
 };
 
 class PreviewWindow {
 public:
+    // Custom window message used by a second launch to wake the running window.
+    static constexpr UINT kWakeMessage = WM_APP + 2;
+
     bool Create(const wchar_t* title, int width, int height, bool startHidden);
     void Destroy();
 
@@ -56,6 +61,9 @@ public:
 
     bool ShouldClose() const { return closed_; }
     void ShowFromTray();
+    void SetCloseToTray(bool enabled) { closeToTray_ = enabled; }
+    bool IsVisibleAndRestored() const;
+    bool IsForeground() const;
 
     // Window handle, used as the owner of modal driver dialogs.
     HWND Handle() const { return hwnd_; }
@@ -80,6 +88,7 @@ public:
     void OnWindowResize() { resizePending_ = true; }
     void OnTrayMessage(LPARAM lParam);
     void OnCommand(WPARAM wParam);
+    bool OnCloseRequested();  // returns true if handled by hiding to tray
 
 private:
     HWND                        hwnd_ = nullptr;
@@ -99,6 +108,8 @@ private:
     bool                        closed_ = false;
     bool                        imguiReady_ = false;
     bool                        trayAdded_ = false;
+    bool                        closeToTray_ = false;
+    bool                        trayBalloonShown_ = false;
     JellyTheme                  theme_;
     ImFont*                     fontBody_ = nullptr;
     ImFont*                     fontSmall_ = nullptr;

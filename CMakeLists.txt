@@ -69,7 +69,11 @@ target_compile_options(beauty_vcam PRIVATE /utf-8 /W3 /MP /permissive- /wd4251)
 # Delay-load the two heavy runtime DLLs: they are only needed once beauty or
 # push starts, and loading them at process start measurably disturbs
 # DirectShow capture on this machine (2 fps vs 30 fps in a clean process).
-target_link_options(beauty_vcam PRIVATE /MAP /DELAYLOAD:gpupixel.dll /DELAYLOAD:softcam.dll
+# GUI subsystem: no black console window when teachers double-click the exe or
+# autostart minimized. CLI diagnostic probes (--self-test, --beauty-probe, ...)
+# still work via AttachConsole(ATTACH_PARENT_PROCESS) + inherited pipes in main().
+target_link_options(beauty_vcam PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /MAP
+  /DELAYLOAD:gpupixel.dll /DELAYLOAD:softcam.dll
   /DELAYLOAD:mfplat.dll /DELAYLOAD:mfreadwrite.dll /DELAYLOAD:mf.dll /DELAYLOAD:onnxruntime.dll)
 
 target_link_libraries(beauty_vcam PRIVATE
@@ -97,3 +101,12 @@ add_custom_command(TARGET beauty_vcam POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory
           "${CMAKE_SOURCE_DIR}/models" "$<TARGET_FILE_DIR:beauty_vcam>/models"
   COMMENT "Copying gpupixel.dll, softcam.dll, res/, onnxruntime.dll and models/ next to beauty_vcam.exe")
+
+# Standalone camera driver property-sheet helper. Linked with static CRT (/MT)
+# and GUI subsystem so it lives in dist\tools\ with zero VC redist dependency
+# and never flashes a black console window on clean classroom machines.
+add_executable(show_cam_props src/tools/show_cam_props.cpp)
+set_property(TARGET show_cam_props PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+target_compile_options(show_cam_props PRIVATE /utf-8 /W3)
+target_link_options(show_cam_props PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup)
+target_link_libraries(show_cam_props PRIVATE ole32 oleaut32 strmiids uuid user32)

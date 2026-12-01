@@ -22,6 +22,7 @@ pushd "%ROOT%" || goto :fail
 set "APP=%ROOT%\build\app\Release"
 set "SC=%ROOT%\build\softcam"
 set "DIST=%ROOT%\dist"
+if not "%~1"=="" set "DIST=%~f1"
 set "CRT=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Redist\MSVC\14.44.35112\x64\Microsoft.VC143.CRT"
 
 if not exist "%APP%\beauty_vcam.exe" (
@@ -52,12 +53,20 @@ copy /y "%APP%\models\face_landmark_468.onnx"           "%DIST%\models\" >nul ||
 xcopy /y /q "%APP%\res\*" "%DIST%\res\" >nul || goto :failcopy
 
 echo [3/4] copying both softcam architectures + registrar ...
-call :copy_bin "%SC%\bin\x64\softcam.dll"    "%DIST%\softcam\x64\softcam.dll"
-call :copy_bin "%SC%\bin\Win32\softcam.dll"  "%DIST%\softcam\x86\softcam.dll"
-call :copy_bin "%SC%\tools\x64\reg_softcam.exe"   "%DIST%\tools\reg_softcam_x64.exe"
-call :copy_bin "%SC%\tools\Win32\reg_softcam.exe" "%DIST%\tools\reg_softcam_x86.exe"
-rem helper that opens the camera driver's own property sheet (used by the UI)
-if exist "%ROOT%\tools\bin\show_cam_props.exe" copy /y "%ROOT%\tools\bin\show_cam_props.exe" "%DIST%\tools\show_cam_props.exe" >nul
+call :copy_bin "%SC%\bin\x64\softcam.dll"    "%DIST%\softcam\x64\softcam.dll" || goto :fail
+call :copy_bin "%SC%\bin\Win32\softcam.dll"  "%DIST%\softcam\x86\softcam.dll" || goto :fail
+call :copy_bin "%SC%\tools\x64\reg_softcam.exe"   "%DIST%\tools\reg_softcam_x64.exe" || goto :fail
+call :copy_bin "%SC%\tools\Win32\reg_softcam.exe" "%DIST%\tools\reg_softcam_x86.exe" || goto :fail
+rem helper that opens the camera driver's own property sheet (used by the UI).
+rem Prefer the freshly built static-CRT binary from build\app\Release.
+if exist "%APP%\show_cam_props.exe" (
+    call :copy_bin "%APP%\show_cam_props.exe" "%DIST%\tools\show_cam_props.exe" || goto :fail
+) else if exist "%ROOT%\tools\bin\show_cam_props.exe" (
+    call :copy_bin "%ROOT%\tools\bin\show_cam_props.exe" "%DIST%\tools\show_cam_props.exe" || goto :fail
+) else (
+    echo [ERR] show_cam_props.exe missing - run scripts\build_app.bat first.
+    goto :fail
+)
 
 echo [4/4] copying MSVC runtime ...
 rem onnxruntime.dll imports MSVCP140_1.dll - verified with dumpbin. Shipping it
@@ -76,9 +85,9 @@ if exist "%CRT%" (
     copy /y "%SystemRoot%\System32\msvcp140_1.dll"     "%DIST%\" >nul
 )
 
-rem Default config: first camera, 4:3, mild beauty + sharpen, push on, window
-rem visible. Written on every run so the package is deterministic (a stale
-rem config from an older build would otherwise ship without "sharpen"/"preset").
+rem Default config: first camera, 1080p30, clean original defaults + all colour
+rem keys, push on, window visible. Written on every run so the package is
+rem deterministic and strictly valid JSON (no trailing comma).
 > "%DIST%\config.json" echo {
 >> "%DIST%\config.json" echo   "device": "",
 >> "%DIST%\config.json" echo   "width": 1920,
@@ -88,6 +97,12 @@ rem config from an older build would otherwise ship without "sharpen"/"preset").
 >> "%DIST%\config.json" echo   "white": 0.00,
 >> "%DIST%\config.json" echo   "brightness": 0.00,
 >> "%DIST%\config.json" echo   "sharpen": 0.00,
+>> "%DIST%\config.json" echo   "ruddy": 0.00,
+>> "%DIST%\config.json" echo   "shadow_lift": 0.00,
+>> "%DIST%\config.json" echo   "soft_glow": 0.00,
+>> "%DIST%\config.json" echo   "warmth": 0.00,
+>> "%DIST%\config.json" echo   "tone_style": 0,
+>> "%DIST%\config.json" echo   "tone_strength": 0.00,
 >> "%DIST%\config.json" echo   "mirror": false,
 >> "%DIST%\config.json" echo   "preset": "original",
 >> "%DIST%\config.json" echo   "push": true,
@@ -111,14 +126,17 @@ echo [ERR] a file was missing while copying - build the app and softcam first.
 goto :fail
 
 :copy_bin
-rem copy "%~1" -> "%~2"; missing source is fatal, a locked destination is not
+rem copy "%~1" -> "%~2"; fail loudly if the destination is locked so a stale
+rem (e.g. old /MD) DLL can never silently survive inside dist\.
 if not exist "%~1" (
     echo [ERR] missing source: %~1
     goto :failcopy
 )
 copy /y "%~1" "%~2" >nul 2>&1
 if errorlevel 1 (
-    echo [WARN] %~nx2 is locked by another process, keeping the existing copy
+    echo [ERR] cannot overwrite locked file: %~2
+    echo       close browsers / video apps holding softcam.dll and re-run make_dist.bat
+    exit /b 1
 )
 exit /b 0
 

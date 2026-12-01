@@ -92,6 +92,7 @@ public:
     int OutputHeight() const { return outputHeight_; }
 
     const std::string& LastError() const { return lastError_; }
+    bool HasFaceFilters() const { return reshape_ != nullptr; }
 
     // Exposed for the UI / tests so the displayed value matches the shader.
     static float MapSmooth(float sliderValue);   // 0..10 -> blurAlpha 0..1

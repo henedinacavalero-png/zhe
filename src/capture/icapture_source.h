@@ -109,6 +109,7 @@ public:
     virtual int Height() const = 0;
     virtual const std::string& DeviceName() const = 0;
     virtual const std::string& LastError() const = 0;
+    virtual bool IsStreaming() const { return true; }
 
     // Hardware property access; nullptr when the backend has none.
     virtual CameraProps* Props() { return nullptr; }

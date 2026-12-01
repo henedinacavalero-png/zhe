@@ -7,19 +7,60 @@ function Add-Check([string]$name, [bool]$ok, [string]$detail) {
     $null = $results.Add([pscustomobject]@{ Name = $name; Ok = $ok; Detail = $detail })
 }
 
-function Get-PEMachine([string]$path) {
+function Get-PEInfo([string]$path) {
+    $res = [pscustomobject]@{ Machine = 'unreadable'; Subsystem = -1; Imports = @() }
     try {
-        $fs = [IO.File]::OpenRead($path)
-        try {
-            $br = New-Object IO.BinaryReader($fs)
-            $fs.Position = 0x3C
-            $off = $br.ReadInt32()
-            $fs.Position = $off
-            $null = $br.ReadUInt32()
-            $m = $br.ReadUInt16()
-            switch ($m) { 0x8664 { 'x64' } 0x14c { 'x86' } default { "0x{0:X}" -f $m } }
-        } finally { $fs.Dispose() }
-    } catch { 'unreadable' }
+        $bytes = [IO.File]::ReadAllBytes($path)
+        $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+        $m = [BitConverter]::ToUInt16($bytes, $pe + 4)
+        $nsec = [BitConverter]::ToUInt16($bytes, $pe + 6)
+        $optSize = [BitConverter]::ToUInt16($bytes, $pe + 20)
+        $opt = $pe + 24
+        $magic = [BitConverter]::ToUInt16($bytes, $opt)
+        $res.Subsystem = [BitConverter]::ToUInt16($bytes, $opt + 68)
+        $res.Machine = switch ($m) { 0x8664 { 'x64' } 0x14c { 'x86' } default { "0x{0:X}" -f $m } }
+        $ddOff = $opt + $(if ($magic -eq 0x20B) { 112 } else { 96 })
+        $impRva = [BitConverter]::ToUInt32($bytes, $ddOff + 8)
+        $secOff = $opt + $optSize
+        $secs = @()
+        for ($i = 0; $i -lt $nsec; $i++) {
+            $s = $secOff + $i * 40
+            $vsz = [BitConverter]::ToUInt32($bytes, $s + 8)
+            $va  = [BitConverter]::ToUInt32($bytes, $s + 12)
+            $rsz = [BitConverter]::ToUInt32($bytes, $s + 16)
+            $rptr = [BitConverter]::ToUInt32($bytes, $s + 20)
+            $secs += [pscustomobject]@{ Va = $va; Sz = [Math]::Max($vsz, $rsz); Ptr = $rptr }
+        }
+        $rva2off = {
+            param([uint32]$rva)
+            foreach ($sc in $secs) {
+                if ($rva -ge $sc.Va -and $rva -lt ($sc.Va + $sc.Sz)) {
+                    return [int]($sc.Ptr + ($rva - $sc.Va))
+                }
+            }
+            return -1
+        }
+        $imps = New-Object System.Collections.ArrayList
+        if ($impRva -ne 0) {
+            $off = & $rva2off $impRva
+            while ($off -ge 0 -and ($off + 20) -le $bytes.Length) {
+                $nameRva = [BitConverter]::ToUInt32($bytes, $off + 12)
+                if ($nameRva -eq 0) { break }
+                $noff = & $rva2off $nameRva
+                if ($noff -lt 0) { break }
+                $end = $noff
+                while ($end -lt $bytes.Length -and $bytes[$end] -ne 0) { $end++ }
+                $null = $imps.Add([Text.Encoding]::ASCII.GetString($bytes, $noff, $end - $noff))
+                $off += 20
+            }
+        }
+        $res.Imports = @($imps)
+    } catch {}
+    return $res
+}
+
+function Get-PEMachine([string]$path) {
+    return (Get-PEInfo $path).Machine
 }
 
 $required = @(
@@ -42,7 +83,8 @@ $required = @(
     'softcam\x64\softcam.dll',
     'softcam\x86\softcam.dll',
     'tools\reg_softcam_x64.exe',
-    'tools\reg_softcam_x86.exe'
+    'tools\reg_softcam_x86.exe',
+    'tools\show_cam_props.exe'
 )
 
 foreach ($f in $required) {
@@ -57,13 +99,36 @@ foreach ($f in $required) {
 $junk = @(Get-ChildItem -LiteralPath $Dist -Recurse -File -Filter *.bak -ErrorAction SilentlyContinue)
 Add-Check 'no *.bak leftovers' ($junk.Count -eq 0) "$($junk.Count) found"
 
-$m64 = Get-PEMachine (Join-Path $Dist 'softcam\x64\softcam.dll')
-$m86 = Get-PEMachine (Join-Path $Dist 'softcam\x86\softcam.dll')
-Add-Check 'softcam x64 dll architecture' ($m64 -eq 'x64') $m64
-Add-Check 'softcam x86 dll architecture' ($m86 -eq 'x86') $m86
+$info64  = Get-PEInfo (Join-Path $Dist 'softcam\x64\softcam.dll')
+$info86  = Get-PEInfo (Join-Path $Dist 'softcam\x86\softcam.dll')
+$infoRootSc = Get-PEInfo (Join-Path $Dist 'softcam.dll')
+$infoExe = Get-PEInfo (Join-Path $Dist 'beauty_vcam.exe')
+$infoProps = Get-PEInfo (Join-Path $Dist 'tools\show_cam_props.exe')
 
-$exeArch = Get-PEMachine (Join-Path $Dist 'beauty_vcam.exe')
-Add-Check 'beauty_vcam.exe architecture' ($exeArch -eq 'x64') $exeArch
+Add-Check 'softcam x64 dll architecture' ($info64.Machine -eq 'x64') $info64.Machine
+Add-Check 'softcam x86 dll architecture' ($info86.Machine -eq 'x86') $info86.Machine
+Add-Check 'beauty_vcam.exe architecture' ($infoExe.Machine -eq 'x64') $infoExe.Machine
+Add-Check 'beauty_vcam.exe GUI subsystem (no console)' ($infoExe.Subsystem -eq 2) "subsystem=$($infoExe.Subsystem)"
+Add-Check 'show_cam_props.exe GUI subsystem (no console)' ($infoProps.Subsystem -eq 2) "subsystem=$($infoProps.Subsystem)"
+
+# Static CRT guard: filters and standalone tools run inside other processes or
+# subdirs where app-local VC++ DLLs are not searched, so they must never import
+# vcruntime140 / msvcp140 / ucrt dynamic DLLs.
+$dynCrtPattern = '(?i)^(vcruntime|msvcp|api-ms-win-crt|ucrtbase)'
+foreach ($pair in @(
+    @('softcam.dll (root)', $infoRootSc),
+    @('softcam\x64\softcam.dll', $info64),
+    @('softcam\x86\softcam.dll', $info86),
+    @('tools\show_cam_props.exe', $infoProps)
+)) {
+    $bad = @($pair[1].Imports | Where-Object { $_ -match $dynCrtPattern })
+    Add-Check ("static CRT: " + $pair[0]) ($bad.Count -eq 0) $(if ($bad.Count -eq 0) { $pair[1].Imports -join ',' } else { 'dynamic CRT imports: ' + ($bad -join ',') })
+}
+
+# Both x64 softcam copies must be byte-identical (catches locked stale copies).
+$hRoot = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Dist 'softcam.dll')).Hash
+$hSub  = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Dist 'softcam\x64\softcam.dll')).Hash
+Add-Check 'softcam x64 hash parity (root vs softcam\x64)' ($hRoot -eq $hSub) "$($hRoot.Substring(0,12)) vs $($hSub.Substring(0,12))"
 
 # config.json must parse and carry every documented key
 $cfgPath = Join-Path $Dist 'config.json'

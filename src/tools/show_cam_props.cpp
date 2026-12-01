@@ -12,9 +12,23 @@
 #include <stdio.h>
 #include <string>
 
+static std::wstring ArgToWide(const char* s) {
+    if (!s || !s[0]) return {};
+    int len = (int)strlen(s);
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, len, nullptr, 0);
+    UINT cp = CP_UTF8;
+    if (n <= 0) {
+        cp = CP_ACP;
+        n = MultiByteToWideChar(CP_ACP, 0, s, len, nullptr, 0);
+    }
+    if (n <= 0) return {};
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(cp, 0, s, len, w.data(), n);
+    return w;
+}
+
 int main(int argc, char** argv) {
-    const std::wstring wanted = (argc > 1) ? std::wstring(argv[1], argv[1] + strlen(argv[1]))
-                                           : L"";
+    const std::wstring wanted = (argc > 1) ? ArgToWide(argv[1]) : L"";
     wchar_t filterName[256] = L"Camera Properties";
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
