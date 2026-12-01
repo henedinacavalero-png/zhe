@@ -360,6 +360,18 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     GetFloat(json, "overlay_scale", cfg.beauty.overlayScale);
     GetFloat(json, "overlay_margin", cfg.beauty.overlayMargin);
 
+    // Pure GPU Chroma Key (green/blue screen)
+    GetBool(json, "chroma_enabled", cfg.beauty.chromaEnabled);
+    GetFloat(json, "chroma_key_r", cfg.beauty.chromaKeyR);
+    GetFloat(json, "chroma_key_g", cfg.beauty.chromaKeyG);
+    GetFloat(json, "chroma_key_b", cfg.beauty.chromaKeyB);
+    GetFloat(json, "chroma_similarity", cfg.beauty.chromaSimilarity);
+    GetFloat(json, "chroma_smoothness", cfg.beauty.chromaSmoothness);
+    GetFloat(json, "chroma_spill", cfg.beauty.chromaSpill);
+    GetInt(json, "chroma_bg_mode", cfg.beauty.chromaBgMode);
+    GetInt(json, "chroma_solid_index", cfg.beauty.chromaSolidIndex);
+    GetString(json, "chroma_bg_path", cfg.beauty.chromaBgPath);
+
     GetBool(json, "mirror", cfg.beauty.mirror);
     GetString(json, "preset", cfg.preset);
     GetBool(json, "push", cfg.push);
@@ -431,6 +443,16 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     if (cfg.beauty.overlayScale > 0.60f) cfg.beauty.overlayScale = 0.60f;
     if (cfg.beauty.overlayMargin < 0.0f) cfg.beauty.overlayMargin = 0.0f;
     if (cfg.beauty.overlayMargin > 0.12f) cfg.beauty.overlayMargin = 0.12f;
+    auto clampUnit = [](float& v) { if (v < 0.0f) v = 0.0f; if (v > 1.0f) v = 1.0f; };
+    clampUnit(cfg.beauty.chromaKeyR);
+    clampUnit(cfg.beauty.chromaKeyG);
+    clampUnit(cfg.beauty.chromaKeyB);
+    clamp01(cfg.beauty.chromaSimilarity);
+    clamp01(cfg.beauty.chromaSmoothness);
+    clamp01(cfg.beauty.chromaSpill);
+    cfg.beauty.chromaBgMode = (cfg.beauty.chromaBgMode == 1) ? 1 : 0;
+    if (cfg.beauty.chromaSolidIndex < 0 || cfg.beauty.chromaSolidIndex >= kSolidBgCount)
+        cfg.beauty.chromaSolidIndex = 0;
     return true;
 }
 
@@ -526,6 +548,28 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     sprintf_s(buf, sizeof(buf), "  \"overlay_scale\": %.3f,\n", cfg.beauty.overlayScale);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"overlay_margin\": %.3f,\n", cfg.beauty.overlayMargin);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"chroma_enabled\": %s,\n",
+              cfg.beauty.chromaEnabled ? "true" : "false");
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"chroma_key_r\": %.3f,\n", cfg.beauty.chromaKeyR);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"chroma_key_g\": %.3f,\n", cfg.beauty.chromaKeyG);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"chroma_key_b\": %.3f,\n", cfg.beauty.chromaKeyB);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"chroma_similarity\": %.2f,\n", cfg.beauty.chromaSimilarity);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"chroma_smoothness\": %.2f,\n", cfg.beauty.chromaSmoothness);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"chroma_spill\": %.2f,\n", cfg.beauty.chromaSpill);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"chroma_bg_mode\": %d,\n", cfg.beauty.chromaBgMode);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"chroma_solid_index\": %d,\n", cfg.beauty.chromaSolidIndex);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"chroma_bg_path\": \"%s\",\n",
+              EscapeJson(cfg.beauty.chromaBgPath).c_str());
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"mirror\": %s,\n", cfg.beauty.mirror ? "true" : "false");
     out += buf;

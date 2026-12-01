@@ -44,6 +44,7 @@ add_executable(beauty_vcam
   src/beauty/color_effect_filter.cc
   src/beauty/cube_lut.cc
   src/beauty/transform_filter.cc
+  src/beauty/chroma_key_filter.cc
   src/beauty/overlay_filter.cc
   src/beauty/natural_makeup_filter.cc
   src/beauty/face_warp_filter.cc
@@ -108,7 +109,9 @@ add_custom_command(TARGET beauty_vcam POST_BUILD
           "${CMAKE_SOURCE_DIR}/luts" "$<TARGET_FILE_DIR:beauty_vcam>/luts"
   COMMAND ${CMAKE_COMMAND} -E copy_directory
           "${CMAKE_SOURCE_DIR}/overlays" "$<TARGET_FILE_DIR:beauty_vcam>/overlays"
-  COMMENT "Copying gpupixel.dll, softcam.dll, res/, onnxruntime.dll, models/, luts/ and overlays/ next to beauty_vcam.exe")
+  COMMAND ${CMAKE_COMMAND} -E copy_directory
+          "${CMAKE_SOURCE_DIR}/backgrounds" "$<TARGET_FILE_DIR:beauty_vcam>/backgrounds"
+  COMMENT "Copying gpupixel.dll, softcam.dll, res/, onnxruntime.dll, models/, luts/, overlays/ and backgrounds/ next to beauty_vcam.exe")
 
 # Standalone camera driver property-sheet helper. Linked with static CRT (/MT)
 # and GUI subsystem so it lives in dist\tools\ with zero VC redist dependency

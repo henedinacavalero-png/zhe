@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "beauty/chroma_key_filter.h"
 #include "beauty/color_effect_filter.h"
 #include "beauty/face_warp_filter.h"
 #include "beauty/natural_makeup_filter.h"
@@ -94,6 +95,18 @@ struct BeautyParams {
     float overlayScale = 0.18f;  // 角标宽度占比 0.05..0.60
     float overlayMargin = 0.03f; // 角标边距 0..0.12
 
+    // Pure GPU YCbCr Chroma Key pass (ChromaKeyFilter).
+    bool chromaEnabled = false;
+    float chromaKeyR = 0.13f;        // 0..1 幕布背景色（默认标准绿幕）
+    float chromaKeyG = 0.70f;
+    float chromaKeyB = 0.30f;
+    float chromaSimilarity = 4.0f;   // 相似度 0..10
+    float chromaSmoothness = 2.0f;   // 边缘平滑 0..10
+    float chromaSpill = 5.0f;        // 去绿边 / 溢色抑制 0..10
+    int chromaBgMode = 0;            // 0 纯色背景 / 1 图片背景
+    int chromaSolidIndex = 0;        // 0..3 纯色预设
+    std::string chromaBgPath;        // 可选自定义背景图路径
+
     // "Hold to compare": zero the look parameters for this frame but keep
     // running through the same pipeline, so there is no re-link / stall.
     bool bypass = false;
@@ -136,6 +149,7 @@ private:
     std::shared_ptr<gpupixel::BeautyFaceFilter> beauty_;
     std::shared_ptr<gpupixel::BrightnessFilter> brightness_;
     TransformFilter transform_;       // front framing pass (zoom/pan/mirror/flip/rot/4:3)
+    ChromaKeyFilter chroma_;          // YCbCr green/blue screen key + background replacement
     FaceWarpFilter warp_;             // restrained local reshape (slim/eye/nose/chin)
     NaturalMakeupFilter makeup_;      // exact-polygon lips / blush / brightEye / teeth
     ColorEffectFilter color_;         // portrait light / colour / 3D LUT pass

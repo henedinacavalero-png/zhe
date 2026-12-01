@@ -557,6 +557,38 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             dl->AddLine(ImVec2(cx, cy0 - 8.0f * S), ImVec2(cx, cy0 + 8.0f * S),
                         IM_COL32(255, 212, 38, 170), 1.5f);
         }
+        // Interactive canvas eyedropper for Chroma Key backdrop sampling.
+        if (ui.chromaPicking) {
+            ImGui::SetCursorScreenPos(ImVec2(offX, offY));
+            ImGui::InvisibleButton("##chroma_pick_canvas", ImVec2(drawW, drawH));
+            const bool hov = ImGui::IsItemHovered();
+            if (hov) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+                const ImVec2 mp = ImGui::GetIO().MousePos;
+                dl->AddCircle(mp, 12.0f * S, IM_COL32(255, 255, 255, 235), 24, 2.0f);
+                dl->AddCircle(mp, 13.5f * S, IM_COL32(20, 20, 20, 180), 24, 1.0f);
+                dl->AddLine(ImVec2(mp.x - 18.0f * S, mp.y), ImVec2(mp.x + 18.0f * S, mp.y),
+                            IM_COL32(255, 255, 255, 220), 1.2f);
+                dl->AddLine(ImVec2(mp.x, mp.y - 18.0f * S), ImVec2(mp.x, mp.y + 18.0f * S),
+                            IM_COL32(255, 255, 255, 220), 1.2f);
+                if (ImGui::IsMouseClicked(0)) {
+                    ui.chromaPickU = bwclamp((mp.x - offX) / bwmax(1.0f, drawW), 0.0f, 1.0f);
+                    ui.chromaPickV = bwclamp((mp.y - offY) / bwmax(1.0f, drawH), 0.0f, 1.0f);
+                    ui.chromaPickCommit = true;
+                    ui.chromaPicking = false;
+                }
+            }
+            if (ImGui::IsMouseClicked(1) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                ui.chromaPicking = false;
+            }
+            const char* hint = "吸管取色中：点击绿幕背景任意区域（右键或 Esc 取消）";
+            const float hw = fontSmall_ ? fontSmall_->CalcTextSizeA(12.5f * S, 10000.0f, 0.0f, hint).x : 260.0f;
+            const ImVec2 bMin(offX + (drawW - hw) * 0.5f - 14.0f * S, offY + 14.0f * S);
+            const ImVec2 bMax(offX + (drawW + hw) * 0.5f + 14.0f * S, offY + 40.0f * S);
+            dl->AddRectFilled(bMin, bMax, IM_COL32(20, 24, 31, 205), 13.0f * S);
+            dl->AddText(fontSmall_, 12.5f * S, ImVec2(bMin.x + 14.0f * S, bMin.y + 6.0f * S),
+                        IM_COL32(255, 255, 255, 245), hint);
+        }
     }
 
     // ---- helpers -------------------------------------------------------
@@ -845,6 +877,18 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     ui.params.overlayOpacity = 0.0f;
                     ui.params.overlayScale = 0.18f;
                     ui.params.overlayMargin = 0.03f;
+                } else if (ui.drawer == 4 && ui.frameSubTab == 2) {
+                    ui.params.chromaEnabled = false;
+                    ui.params.chromaKeyR = 0.13f;
+                    ui.params.chromaKeyG = 0.70f;
+                    ui.params.chromaKeyB = 0.30f;
+                    ui.params.chromaSimilarity = 4.0f;
+                    ui.params.chromaSmoothness = 2.0f;
+                    ui.params.chromaSpill = 5.0f;
+                    ui.params.chromaBgMode = 0;
+                    ui.params.chromaSolidIndex = 0;
+                    ui.params.chromaBgPath.clear();
+                    ui.chromaPicking = false;
                 }
             }
         }
@@ -858,11 +902,11 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         static int prevSubTab = -1;
         int curSubTab = 0;
         if (ui.drawer == 1 || ui.drawer == 2 || ui.drawer == 4) {
-            const int tabCount = (ui.drawer == 1) ? 3 : 2;
+            const int tabCount = (ui.drawer == 1 || ui.drawer == 4) ? 3 : 2;
             const char* subLabels[3] = {
-                ui.drawer == 1 ? "美肤" : (ui.drawer == 2 ? "风格滤镜" : "画面构图"),
-                ui.drawer == 1 ? "淡妆" : (ui.drawer == 2 ? "专业调色" : "贴图与遮罩"),
-                "微调"};
+                ui.drawer == 1 ? "美肤" : (ui.drawer == 2 ? "风格滤镜" : "构图"),
+                ui.drawer == 1 ? "淡妆" : (ui.drawer == 2 ? "专业调色" : "遮罩"),
+                ui.drawer == 1 ? "微调" : "绿幕抠图"};
             int* tabPtr = (ui.drawer == 1)
                               ? &ui.beautySubTab
                               : ((ui.drawer == 2) ? &ui.colorSubTab : &ui.frameSubTab);
@@ -1474,6 +1518,233 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx, cy + 2.0f * S), colInkDim,
                          "提示：将 PNG/JPG 放入 overlays\\ 目录即可自动识别。");
             cy += 22.0f * S;
+        } else if (ui.drawer == 4 && ui.frameSubTab == 2) {
+            // ---- Pure GPU YCbCr Chroma Key (Green / Blue Screen) ----
+            {
+                const ImVec2 mn(cdx, cy);
+                const ImVec2 mx(cdx + cdw, cy + 36.0f * S);
+                auto hit = cprobe("##ck_toggle", mn, mx);
+                const bool on = ui.params.chromaEnabled;
+                cdl->AddRectFilled(mn, mx, on ? colSelBg : colWhite, 8.0f * S);
+                cdl->AddRect(mn, mx, on ? colSelBorder : (hit.first ? colInkDim : colLine),
+                             8.0f * S, 0, on ? 1.5f : 1.0f);
+                cdl->AddCircleFilled(ImVec2(mn.x + 15.0f * S, (mn.y + mx.y) * 0.5f), 4.5f * S,
+                                     on ? JellyU32(theme_.mintB) : colLine);
+                cdl->AddText(fontBody_, 13.5f * S, ImVec2(mn.x + 28.0f * S, mn.y + 9.0f * S),
+                             colInk, on ? "绿幕抠图已开启" : "启用绿幕抠图（纯 GPU 零卡顿）");
+                if (hit.second) {
+                    ui.params.chromaEnabled = !ui.params.chromaEnabled;
+                    if (!ui.params.chromaEnabled) ui.chromaPicking = false;
+                }
+                cy += 44.0f * S;
+            }
+
+            sectionHdr("幕布取色");
+            {
+                // Live swatch of current key colour + Eyedropper + Auto corner sample
+                const ImU32 keyCol = IM_COL32((int)(ui.params.chromaKeyR * 255.0f),
+                                              (int)(ui.params.chromaKeyG * 255.0f),
+                                              (int)(ui.params.chromaKeyB * 255.0f), 255);
+                const float swW = 34.0f * S;
+                const float btnH = 32.0f * S;
+                const float gap = 6.0f * S;
+                const float bW = (cdw - swW - gap * 2.0f) * 0.5f;
+
+                cdl->AddRectFilled(ImVec2(cdx, cy), ImVec2(cdx + swW, cy + btnH), keyCol, 7.0f * S);
+                cdl->AddRect(ImVec2(cdx, cy), ImVec2(cdx + swW, cy + btnH), colLine, 7.0f * S, 0,
+                             1.0f);
+
+                const ImVec2 pMin(cdx + swW + gap, cy);
+                const ImVec2 pMax(pMin.x + bW, cy + btnH);
+                auto phit = cprobe("##ck_pick", pMin, pMax);
+                cdl->AddRectFilled(pMin, pMax, ui.chromaPicking ? colSelBg : colWhite, 7.0f * S);
+                cdl->AddRect(pMin, pMax,
+                             ui.chromaPicking ? colSelBorder : (phit.first ? colInkDim : colLine),
+                             7.0f * S, 0, ui.chromaPicking ? 1.5f : 1.0f);
+                const char* pLbl = ui.chromaPicking ? "点击画面中…" : "吸管取色";
+                const float pw = textW(pLbl);
+                cdl->AddText(fontBody_, 12.5f * S,
+                             ImVec2(pMin.x + (bW - pw) * 0.5f, pMin.y + 8.0f * S), colInk, pLbl);
+                if (phit.second) ui.chromaPicking = !ui.chromaPicking;
+
+                const ImVec2 aMin(pMax.x + gap, cy);
+                const ImVec2 aMax(cdx + cdw, cy + btnH);
+                auto ahit = cprobe("##ck_auto", aMin, aMax);
+                cdl->AddRectFilled(aMin, aMax, ahit.first ? JellyU32(theme_.tagBg) : colWhite,
+                                   7.0f * S);
+                cdl->AddRect(aMin, aMax, ahit.first ? colInkDim : colLine, 7.0f * S, 0, 1.0f);
+                const char* aLbl = "自动采样";
+                const float aw = textW(aLbl);
+                cdl->AddText(fontBody_, 12.5f * S,
+                             ImVec2(aMin.x + (bW - aw) * 0.5f, aMin.y + 8.0f * S), colInk, aLbl);
+                if (ahit.second) {
+                    ui.chromaPicking = false;
+                    ui.chromaAutoSampleRequested = true;
+                }
+                cy += btnH + 8.0f * S;
+
+                // Quick Green / Blue screen presets
+                const float qW = (cdw - gap) * 0.5f;
+                const float qH = 28.0f * S;
+                struct QuickKey { const char* lbl; float r, g, b; };
+                const QuickKey qk[2] = {{"标准绿幕", 0.13f, 0.70f, 0.30f},
+                                        {"标准蓝幕", 0.12f, 0.33f, 0.78f}};
+                for (int q = 0; q < 2; ++q) {
+                    const ImVec2 mn(cdx + q * (qW + gap), cy);
+                    const ImVec2 mx(mn.x + qW, mn.y + qH);
+                    char qid[24];
+                    std::snprintf(qid, sizeof(qid), "##ck_qk%d", q);
+                    auto qhit = cprobe(qid, mn, mx);
+                    cdl->AddRectFilled(mn, mx, qhit.first ? JellyU32(theme_.tagBg) : colWhite,
+                                       6.0f * S);
+                    cdl->AddRect(mn, mx, qhit.first ? colInkDim : colLine, 6.0f * S, 0, 1.0f);
+                    cdl->AddCircleFilled(ImVec2(mn.x + 14.0f * S, (mn.y + mx.y) * 0.5f), 4.5f * S,
+                                         IM_COL32((int)(qk[q].r * 255), (int)(qk[q].g * 255),
+                                                  (int)(qk[q].b * 255), 255));
+                    cdl->AddText(fontSmall_, 11.5f * S, ImVec2(mn.x + 25.0f * S, mn.y + 6.5f * S),
+                                 colInkDim, qk[q].lbl);
+                    if (qhit.second) {
+                        ui.params.chromaKeyR = qk[q].r;
+                        ui.params.chromaKeyG = qk[q].g;
+                        ui.params.chromaKeyB = qk[q].b;
+                        ui.params.chromaEnabled = true;
+                    }
+                }
+                cy += qH + 12.0f * S;
+            }
+
+            sectionHdr("抠图精细调节");
+            slider("##s_cksim", "相似度（抠除范围）", &ui.params.chromaSimilarity, 0.0f, 10.0f,
+                   "%.1f", !ui.params.chromaEnabled);
+            slider("##s_cksmo", "边缘平滑（发丝柔边）", &ui.params.chromaSmoothness, 0.0f, 10.0f,
+                   "%.1f", !ui.params.chromaEnabled);
+            slider("##s_ckspl", "去绿边（溢色抑制）", &ui.params.chromaSpill, 0.0f, 10.0f, "%.1f",
+                   !ui.params.chromaEnabled);
+
+            cdl->AddLine(ImVec2(cdx, cy), ImVec2(cdx + cdw, cy), colLine, 1.0f);
+            cy += 12.0f * S;
+
+            sectionHdr("替换背景");
+            {
+                const char* mLbls[2] = {"纯色演播背景", "自定义图片背景"};
+                const float mGap = 6.0f * S;
+                const float mW = (cdw - mGap) * 0.5f;
+                const float mH = 30.0f * S;
+                for (int m = 0; m < 2; ++m) {
+                    const ImVec2 mn(cdx + m * (mW + mGap), cy);
+                    const ImVec2 mx(mn.x + mW, mn.y + mH);
+                    char mid[24];
+                    std::snprintf(mid, sizeof(mid), "##ck_bm%d", m);
+                    auto hit = cprobe(mid, mn, mx);
+                    const bool sel = (ui.params.chromaBgMode == m);
+                    cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
+                    cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
+                                 6.0f * S, 0, sel ? 1.5f : 1.0f);
+                    const float tw = textW(mLbls[m]);
+                    cdl->AddText(fontSmall_, 11.5f * S,
+                                 ImVec2(mn.x + (mW - tw) * 0.5f, mn.y + 8.0f * S),
+                                 sel ? colInk : colInkDim, mLbls[m]);
+                    if (hit.second) ui.params.chromaBgMode = m;
+                }
+                cy += mH + 10.0f * S;
+            }
+
+            if (ui.params.chromaBgMode == 0) {
+                const float gGap = 8.0f * S;
+                const float cW = (cdw - gGap) * 0.5f;
+                const float cH = 32.0f * S;
+                for (int i = 0; i < kSolidBgCount; ++i) {
+                    const int col = i % 2, row = i / 2;
+                    const ImVec2 mn(cdx + col * (cW + gGap), cy + row * (cH + gGap));
+                    const ImVec2 mx(mn.x + cW, mn.y + cH);
+                    char sid[24];
+                    std::snprintf(sid, sizeof(sid), "##ck_sol%d", i);
+                    auto hit = cprobe(sid, mn, mx);
+                    const bool sel = (ui.params.chromaSolidIndex == i);
+                    cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 7.0f * S);
+                    cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
+                                 7.0f * S, 0, sel ? 1.5f : 1.0f);
+                    const SolidBgPreset& sb = GetSolidBgPreset(i);
+                    cdl->AddCircleFilled(ImVec2(mn.x + 14.0f * S, (mn.y + mx.y) * 0.5f), 5.5f * S,
+                                         IM_COL32((int)(sb.r * 255), (int)(sb.g * 255),
+                                                  (int)(sb.b * 255), 255));
+                    cdl->AddCircle(ImVec2(mn.x + 14.0f * S, (mn.y + mx.y) * 0.5f), 5.5f * S,
+                                   IM_COL32(0, 0, 0, 35), 16, 1.0f);
+                    cdl->AddText(fontBody_, 12.5f * S, ImVec2(mn.x + 26.0f * S, mn.y + 8.0f * S),
+                                 sel ? colInk : colInkDim, sb.nameZh);
+                    if (hit.second) ui.params.chromaSolidIndex = i;
+                }
+                cy += ((kSolidBgCount + 1) / 2) * (cH + gGap) + 6.0f * S;
+            } else {
+                cdl->AddText(fontSmall_, 11.5f * S, ImVec2(cdx, cy + 3.0f * S), colInkDim,
+                             "背景图库（自动铺满裁切）");
+                {
+                    const float impW = 54.0f * S;
+                    const float refW = 42.0f * S;
+                    const ImVec2 impMin(cdx + cdw - impW, cy);
+                    const ImVec2 impMax(cdx + cdw, cy + 22.0f * S);
+                    auto ihit = cprobe("##bg_imp", impMin, impMax);
+                    cdl->AddRectFilled(impMin, impMax,
+                                       ihit.first ? JellyU32(theme_.tagBg) : colWhite, 5.0f * S);
+                    cdl->AddRect(impMin, impMax, ihit.first ? colInkDim : colLine, 5.0f * S, 0,
+                                 1.0f);
+                    cdl->AddText(fontSmall_, 11.5f * S,
+                                 ImVec2(impMin.x + 9.0f * S, impMin.y + 4.0f * S), colInk,
+                                 "导入…");
+                    if (ihit.second) ui.bgImportRequested = true;
+
+                    const ImVec2 refMin(impMin.x - refW - 6.0f * S, cy);
+                    const ImVec2 refMax(impMin.x - 6.0f * S, cy + 22.0f * S);
+                    auto rhit = cprobe("##bg_ref", refMin, refMax);
+                    cdl->AddRectFilled(refMin, refMax,
+                                       rhit.first ? JellyU32(theme_.tagBg) : colWhite, 5.0f * S);
+                    cdl->AddRect(refMin, refMax, rhit.first ? colInkDim : colLine, 5.0f * S, 0,
+                                 1.0f);
+                    cdl->AddText(fontSmall_, 11.5f * S,
+                                 ImVec2(refMin.x + 8.0f * S, refMin.y + 4.0f * S), colInkDim,
+                                 "刷新");
+                    if (rhit.second) ui.bgRefreshRequested = true;
+                }
+                cy += 28.0f * S;
+
+                bool bgListed = ui.params.chromaBgPath.empty();
+                for (size_t i = 0; i < ui.backgrounds.size(); ++i) {
+                    const BgEntry& e = ui.backgrounds[i];
+                    const bool sel = (ui.params.chromaBgPath == e.fullPath);
+                    if (sel) bgListed = true;
+                    const ImVec2 mn(cdx, cy);
+                    const ImVec2 mx(cdx + cdw, cy + 30.0f * S);
+                    char bid[32];
+                    std::snprintf(bid, sizeof(bid), "##bg_%zu", i);
+                    auto hit = cprobe(bid, mn, mx);
+                    cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
+                    cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
+                                 6.0f * S, 0, sel ? 1.5f : 1.0f);
+                    cdl->AddText(fontBody_, 12.5f * S, ImVec2(mn.x + 12.0f * S, mn.y + 7.0f * S),
+                                 sel ? colInk : colInkDim, e.name.c_str());
+                    if (hit.second) {
+                        ui.params.chromaBgPath = e.fullPath;
+                        ui.params.chromaBgMode = 1;
+                        ui.params.chromaEnabled = true;
+                    }
+                    cy += 36.0f * S;
+                }
+                if (!bgListed && !ui.params.chromaBgPath.empty()) {
+                    std::string label = ui.params.chromaBgPath;
+                    const size_t slash = label.find_last_of("\\/");
+                    if (slash != std::string::npos) label = label.substr(slash + 1);
+                    const ImVec2 mn(cdx, cy);
+                    const ImVec2 mx(cdx + cdw, cy + 30.0f * S);
+                    cdl->AddRectFilled(mn, mx, colSelBg, 6.0f * S);
+                    cdl->AddRect(mn, mx, colSelBorder, 6.0f * S, 0, 1.5f);
+                    cdl->AddText(fontBody_, 12.5f * S, ImVec2(mn.x + 12.0f * S, mn.y + 7.0f * S),
+                                 colInk, label.c_str());
+                    cy += 36.0f * S;
+                }
+                cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx, cy + 2.0f * S), colInkDim,
+                             "提示：将任意 PNG/JPG 放入 backgrounds\\ 自动识别。");
+                cy += 22.0f * S;
+            }
         } else if (ui.drawer == 3) {
             char res[96];
             std::snprintf(res, sizeof(res), "当前采集 %dx%d · %d fps", imgWidth, imgHeight,

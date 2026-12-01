@@ -1773,6 +1773,42 @@ int RunBeautyProbe(const std::string& root) {
     const bool lutOk = (lutPatchB > 210.0 && lutPatchR < 160.0);
     printf("3D .cube LUT     : R=%.1f B=%.1f (expect B~221 R~149) -> %s\n", lutPatchR, lutPatchB,
            lutOk ? "OK" : "FAIL");
+    // Stage 5: synthetic green-screen keying test (green backdrop + warm skin
+    // square, replaced with Chinese-named studio blue PNG background).
+    bool chromaOk = false;
+    {
+        Frame gf;
+        gf.Allocate(W, H, PixelFormat::BGRA);
+        for (int y = 0; y < H; ++y) {
+            uint8_t* row = gf.data.data() + (size_t)y * gf.stride;
+            for (int x = 0; x < W; ++x) {
+                const bool inSkin = (x >= W / 3 && x < W * 2 / 3 && y >= H / 3 && y < H * 2 / 3);
+                row[x * 4 + 0] = inSkin ? 136 : 76;   // B
+                row[x * 4 + 1] = inSkin ? 160 : 180;  // G
+                row[x * 4 + 2] = inSkin ? 220 : 34;   // R
+                row[x * 4 + 3] = 255;
+            }
+        }
+        BeautyParams cp;
+        cp.chromaEnabled = true;
+        cp.chromaKeyR = 34.0f / 255.0f;
+        cp.chromaKeyG = 180.0f / 255.0f;
+        cp.chromaKeyB = 76.0f / 255.0f;
+        cp.chromaSimilarity = 4.0f;
+        cp.chromaSmoothness = 2.0f;
+        cp.chromaSpill = 5.0f;
+        cp.chromaBgMode = 1;
+        cp.chromaBgPath = root + "\\backgrounds\\演播室科技蓝.png";
+        if (engine.Process(gf, cp)) {
+            const uint8_t* co = engine.Output();
+            const int ow = engine.OutputWidth(), oh = engine.OutputHeight();
+            const uint8_t* bgPx = co + ((size_t)(oh / 8) * ow + (ow / 8)) * 4;
+            const uint8_t* fgPx = co + ((size_t)(oh / 2) * ow + (ow / 2)) * 4;
+            chromaOk = (bgPx[2] > bgPx[1] && bgPx[2] > 70 && fgPx[0] > 190 && fgPx[0] > fgPx[2]);
+            printf("chroma key       : bg=(%u,%u,%u) fg=(%u,%u,%u) -> %s\n", bgPx[0], bgPx[1],
+                   bgPx[2], fgPx[0], fgPx[1], fgPx[2], chromaOk ? "OK" : "FAIL");
+        }
+    }
     const bool bypassOk = (detailBypass > 0 && detailOrig > 0 && fabs(detailBypass - detailOrig) < 0.001);
     if (detailBypass > 0 && detailOrig > 0) {
         printf("bypass           : detail %.3f vs original %.3f (delta %.4f)\n", detailBypass,
@@ -1781,7 +1817,7 @@ int RunBeautyProbe(const std::string& root) {
     printf("===========================================================\n");
     fflush(stdout);
     engine.Shutdown();
-    return (detailSharp > detailSmooth && lutOk && bypassOk) ? 0 : 3;
+    return (detailSharp > detailSmooth && lutOk && chromaOk && bypassOk) ? 0 : 3;
 }
 
 // ------------------------------------------------------------------
@@ -1832,6 +1868,16 @@ int RunConfigProbe(const std::string& root) {
     a.beauty.overlayOpacity = 8.5f;
     a.beauty.overlayScale = 0.25f;
     a.beauty.overlayMargin = 0.04f;
+    a.beauty.chromaEnabled = true;
+    a.beauty.chromaKeyR = 0.14f;
+    a.beauty.chromaKeyG = 0.72f;
+    a.beauty.chromaKeyB = 0.28f;
+    a.beauty.chromaSimilarity = 4.5f;
+    a.beauty.chromaSmoothness = 2.5f;
+    a.beauty.chromaSpill = 6.0f;
+    a.beauty.chromaBgMode = 1;
+    a.beauty.chromaSolidIndex = 2;
+    a.beauty.chromaBgPath = "backgrounds\\studio.png";
     a.beauty.mirror = true;
     a.preset = "custom";
     a.push = true;
@@ -1902,6 +1948,17 @@ int RunConfigProbe(const std::string& root) {
               fabs(b.beauty.overlayOpacity - a.beauty.overlayOpacity) < 0.01f &&
               fabs(b.beauty.overlayScale - a.beauty.overlayScale) < 0.01f &&
               fabs(b.beauty.overlayMargin - a.beauty.overlayMargin) < 0.01f);
+    check("chroma",
+          b.beauty.chromaEnabled == a.beauty.chromaEnabled &&
+              fabs(b.beauty.chromaKeyR - a.beauty.chromaKeyR) < 0.01f &&
+              fabs(b.beauty.chromaKeyG - a.beauty.chromaKeyG) < 0.01f &&
+              fabs(b.beauty.chromaKeyB - a.beauty.chromaKeyB) < 0.01f &&
+              fabs(b.beauty.chromaSimilarity - a.beauty.chromaSimilarity) < 0.01f &&
+              fabs(b.beauty.chromaSmoothness - a.beauty.chromaSmoothness) < 0.01f &&
+              fabs(b.beauty.chromaSpill - a.beauty.chromaSpill) < 0.01f &&
+              b.beauty.chromaBgMode == a.beauty.chromaBgMode &&
+              b.beauty.chromaSolidIndex == a.beauty.chromaSolidIndex &&
+              b.beauty.chromaBgPath == a.beauty.chromaBgPath);
     check("mirror", b.beauty.mirror == a.beauty.mirror);
     check("preset", b.preset == a.preset);
     check("minimized", b.minimized == a.minimized);
@@ -1921,6 +1978,74 @@ int RunConfigProbe(const std::string& root) {
            fail == 0 ? "PASS" : "FAIL", fail);
     fflush(stdout);
     return fail == 0 ? 0 : 1;
+}
+
+// Native Windows file picker for importing a PNG/JPG/BMP virtual background (UTF-8).
+std::string PickBackgroundFile(HWND owner) {
+    wchar_t fileBuf[MAX_PATH * 2] = {};
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = L"背景图片 (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = (DWORD)(sizeof(fileBuf) / sizeof(fileBuf[0]));
+    ofn.lpstrTitle = L"选择绿幕替换背景图片";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, fileBuf, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string utf8((size_t)n - 1, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, fileBuf, -1, utf8.data(), n, nullptr, nullptr);
+    return utf8;
+}
+
+// Samples a 7x7 averaged RGB patch from the raw BGRA camera frame corresponding
+// to preview UV (u, v), inverting zoom/pan/mirror/flip/rotation so eyedropper
+// clicks always hit the exact backdrop pixel under the cursor.
+bool SampleFramePatchRgb(const Frame& f, const BeautyParams& bp, float u, float v, float& outR,
+                         float& outG, float& outB) {
+    if (!f.Valid()) return false;
+    float x = u, y = v;
+    if (bp.mirror) x = 1.0f - x;
+    if (bp.flipV) y = 1.0f - y;
+    const float z = bp.zoom < 1.0f ? 1.0f : (bp.zoom > 2.0f ? 2.0f : bp.zoom);
+    const float maxPan = (1.0f - 1.0f / z) * 0.5f;
+    x = (x - 0.5f) / z + 0.5f + bp.panX * maxPan;
+    y = (y - 0.5f) / z + 0.5f + bp.panY * maxPan;
+    const int rot = bp.rotation & 3;
+    if (rot == 2) {
+        x = 1.0f - x;
+        y = 1.0f - y;
+    } else if (rot == 1 || rot == 3) {
+        const float asp = (float)f.width / (float)std::max(1, f.height);
+        const float dx = x - 0.5f;
+        const float dy = (y - 0.5f) / asp;
+        const float rx = (rot == 1) ? dy : -dy;
+        const float ry = (rot == 1) ? -dx : dx;
+        x = rx + 0.5f;
+        y = ry * asp + 0.5f;
+    }
+    const int cx = std::max(0, std::min(f.width - 1, (int)(x * (float)f.width)));
+    const int cy = std::max(0, std::min(f.height - 1, (int)(y * (float)f.height)));
+    double sr = 0.0, sg = 0.0, sb = 0.0;
+    int cnt = 0;
+    for (int dy = -3; dy <= 3; ++dy) {
+        const int py = std::max(0, std::min(f.height - 1, cy + dy));
+        const uint8_t* row = f.data.data() + (size_t)py * f.stride;
+        for (int dx = -3; dx <= 3; ++dx) {
+            const int px = std::max(0, std::min(f.width - 1, cx + dx));
+            const uint8_t* q = row + (size_t)px * 4;
+            sb += q[0];
+            sg += q[1];
+            sr += q[2];
+            ++cnt;
+        }
+    }
+    if (cnt <= 0) return false;
+    outR = (float)(sr / (cnt * 255.0));
+    outG = (float)(sg / (cnt * 255.0));
+    outB = (float)(sb / (cnt * 255.0));
+    return true;
 }
 
 // Native Windows file picker for importing a PNG/JPG overlay (UTF-8 return).
@@ -2329,6 +2454,8 @@ int main(int argc, char** argv) {
     ui.luts = ScanCubeLutDir(lutDir);
     const std::string overlayDir = root + "\\overlays";
     ui.overlays = ScanOverlayDir(overlayDir);
+    const std::string bgDir = root + "\\backgrounds";
+    ui.backgrounds = ScanBackgroundDir(bgDir);
 
     Frame work;
     // Fixed present cadence: the camera delivers frames in bursts, so consuming
@@ -2449,6 +2576,55 @@ int main(int argc, char** argv) {
             if (!picked.empty()) {
                 ui.params.overlayPath = picked;
                 if (ui.params.overlayOpacity < 1.0f) ui.params.overlayOpacity = 9.0f;
+            }
+        }
+
+        // ---- Background image scan / import & Chroma Key eyedropper ----
+        if (ui.bgRefreshRequested) {
+            ui.bgRefreshRequested = false;
+            ui.backgrounds = ScanBackgroundDir(bgDir);
+        }
+        if (ui.bgImportRequested) {
+            ui.bgImportRequested = false;
+            const std::string picked = PickBackgroundFile(window.Handle());
+            if (!picked.empty()) {
+                ui.params.chromaBgPath = picked;
+                ui.params.chromaBgMode = 1;
+                ui.params.chromaEnabled = true;
+            }
+        }
+        if (ui.chromaPickCommit) {
+            ui.chromaPickCommit = false;
+            float r = 0.0f, g = 0.0f, b = 0.0f;
+            if (SampleFramePatchRgb(work, ui.params, ui.chromaPickU, ui.chromaPickV, r, g, b)) {
+                ui.params.chromaKeyR = r;
+                ui.params.chromaKeyG = g;
+                ui.params.chromaKeyB = b;
+                ui.params.chromaEnabled = true;
+                Logf("[CHROMA] picked key rgb=(%.2f,%.2f,%.2f) at uv=(%.2f,%.2f)", r, g, b,
+                     ui.chromaPickU, ui.chromaPickV);
+            }
+        }
+        if (ui.chromaAutoSampleRequested) {
+            ui.chromaAutoSampleRequested = false;
+            // Sample upper-left and upper-right backdrop corners and choose the
+            // cleaner chroma patch (avoids accidentally sampling a whiteboard edge).
+            float r1 = 0, g1 = 0, b1 = 0, r2 = 0, g2 = 0, b2 = 0;
+            const bool ok1 = SampleFramePatchRgb(work, ui.params, 0.08f, 0.14f, r1, g1, b1);
+            const bool ok2 = SampleFramePatchRgb(work, ui.params, 0.92f, 0.14f, r2, g2, b2);
+            if (ok1 || ok2) {
+                auto chromaScore = [](float r, float g, float b) {
+                    const float mx = (std::max)(r, (std::max)(g, b));
+                    const float mn = (std::min)(r, (std::min)(g, b));
+                    return mx - mn;
+                };
+                const bool use2 = ok2 && (!ok1 || chromaScore(r2, g2, b2) > chromaScore(r1, g1, b1));
+                ui.params.chromaKeyR = use2 ? r2 : r1;
+                ui.params.chromaKeyG = use2 ? g2 : g1;
+                ui.params.chromaKeyB = use2 ? b2 : b1;
+                ui.params.chromaEnabled = true;
+                Logf("[CHROMA] auto-sampled corner key rgb=(%.2f,%.2f,%.2f)", ui.params.chromaKeyR,
+                     ui.params.chromaKeyG, ui.params.chromaKeyB);
             }
         }
 

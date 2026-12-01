@@ -1,0 +1,391 @@
+// ------------------------------------------------------------------
+// chroma_key_filter.cc
+// ------------------------------------------------------------------
+#include "beauty/chroma_key_filter.h"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <wincodec.h>
+#include <wrl/client.h>
+
+#include <gpupixel/gpupixel.h>
+
+#include "core/gpupixel_context.h"
+#include "core/gpupixel_program.h"
+#include "log.h"
+
+#include <algorithm>
+#include <cmath>
+
+using Microsoft::WRL::ComPtr;
+
+const SolidBgPreset& GetSolidBgPreset(int index) {
+    static const SolidBgPreset kPresets[kSolidBgCount] = {
+        {"演播柔灰", 0.88f, 0.90f, 0.92f},
+        {"纯净白板", 0.96f, 0.97f, 0.98f},
+        {"演播深蓝", 0.14f, 0.22f, 0.36f},
+        {"温暖米白", 0.95f, 0.92f, 0.87f},
+    };
+    if (index < 0 || index >= kSolidBgCount) return kPresets[0];
+    return kPresets[index];
+}
+
+namespace {
+
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(), (int)s.size(), nullptr, 0);
+    UINT cp = CP_UTF8;
+    if (n <= 0) {
+        cp = CP_ACP;
+        n = MultiByteToWideChar(CP_ACP, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    }
+    if (n <= 0) return std::wstring(s.begin(), s.end());
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(cp, 0, s.c_str(), (int)s.size(), w.data(), n);
+    return w;
+}
+
+std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string s((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+bool HasImageExt(const std::wstring& name) {
+    const size_t dot = name.rfind(L'.');
+    if (dot == std::wstring::npos) return false;
+    std::wstring ext = name.substr(dot);
+    for (wchar_t& c : ext) c = (wchar_t)towlower(c);
+    return ext == L".png" || ext == L".jpg" || ext == L".jpeg" || ext == L".bmp";
+}
+
+// Decodes PNG / JPG / BMP via Windows WIC into top-down RGBA8.
+bool DecodeImageWicRgba(const std::string& utf8Path, std::vector<uint8_t>& outRgba, int& outW,
+                        int& outH) {
+    const std::wstring wpath = Utf8ToWide(utf8Path);
+    if (wpath.empty()) return false;
+
+    const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool didInit = SUCCEEDED(hrCo);
+
+    bool ok = false;
+    {
+        ComPtr<IWICImagingFactory> factory;
+        HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                      IID_PPV_ARGS(&factory));
+        ComPtr<IWICBitmapDecoder> decoder;
+        if (SUCCEEDED(hr)) {
+            hr = factory->CreateDecoderFromFilename(wpath.c_str(), nullptr, GENERIC_READ,
+                                                    WICDecodeMetadataCacheOnLoad, &decoder);
+        }
+        ComPtr<IWICBitmapFrameDecode> frame;
+        if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, &frame);
+
+        UINT w = 0, h = 0;
+        if (SUCCEEDED(hr)) hr = frame->GetSize(&w, &h);
+        if (SUCCEEDED(hr) && w > 0 && h > 0 && w <= 4096 && h <= 4096) {
+            ComPtr<IWICFormatConverter> conv;
+            hr = factory->CreateFormatConverter(&conv);
+            if (SUCCEEDED(hr)) {
+                hr = conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA,
+                                      WICBitmapDitherTypeNone, nullptr, 0.0,
+                                      WICBitmapPaletteTypeCustom);
+            }
+            if (SUCCEEDED(hr)) {
+                const UINT stride = w * 4;
+                outRgba.resize((size_t)stride * h);
+                hr = conv->CopyPixels(nullptr, stride, (UINT)outRgba.size(), outRgba.data());
+                if (SUCCEEDED(hr)) {
+                    outW = (int)w;
+                    outH = (int)h;
+                    ok = true;
+                }
+            }
+        }
+    }
+    if (didInit) CoUninitialize();
+    return ok;
+}
+
+const char* kPassthroughFrag = R"(
+    varying vec2 textureCoordinate;
+    uniform sampler2D inputImageTexture;
+    void main() {
+        gl_FragColor = texture2D(inputImageTexture, textureCoordinate);
+    }
+)";
+
+// 2-input GLSL 1.20 YCbCr Chroma Key shader (NEVER write `precision` or `active`!).
+// Slot 0 = inputImageTexture (camera), Slot 1 = inputImageTexture1 (background).
+const char* kChromaKeyFragmentShader = R"(
+    varying vec2 textureCoordinate;
+    varying vec2 textureCoordinate1;
+    uniform sampler2D inputImageTexture;
+    uniform sampler2D inputImageTexture1;
+
+    uniform float keyOn;
+    uniform float keyR;
+    uniform float keyG;
+    uniform float keyB;
+    uniform float similarity;   // chroma distance threshold (~0.02..0.48)
+    uniform float smoothness;   // edge feather width (~0.005..0.28)
+    uniform float spill;        // despill strength (0..1)
+    uniform float useBgImage;   // 1.0 = sample inputImageTexture1, 0.0 = solid colour
+    uniform float solidR;
+    uniform float solidG;
+    uniform float solidB;
+    uniform float frameAspect;
+    uniform float bgAspect;
+
+    vec2 rgbToCbCr(vec3 c) {
+        float cb = -0.1146 * c.r - 0.3854 * c.g + 0.5000 * c.b;
+        float cr =  0.5000 * c.r - 0.4542 * c.g - 0.0458 * c.b;
+        return vec2(cb, cr);
+    }
+
+    vec2 coverUv(vec2 uv, float dstAsp, float srcAsp) {
+        vec2 o = uv;
+        if (srcAsp > dstAsp) {
+            float scale = dstAsp / max(srcAsp, 0.01);
+            o.x = (uv.x - 0.5) * scale + 0.5;
+        } else {
+            float scale = srcAsp / max(dstAsp, 0.01);
+            o.y = (uv.y - 0.5) * scale + 0.5;
+        }
+        return clamp(o, vec2(0.0), vec2(1.0));
+    }
+
+    void main() {
+        vec4 fg = texture2D(inputImageTexture, textureCoordinate);
+        if (keyOn < 0.5) {
+            gl_FragColor = fg;
+            return;
+        }
+
+        vec3 rgb = fg.rgb;
+        vec3 keyRgb = vec3(keyR, keyG, keyB);
+        vec2 pixCC = rgbToCbCr(rgb);
+        vec2 keyCC = rgbToCbCr(keyRgb);
+        float chromaDist = length(pixCC - keyCC);
+
+        // Smooth foreground alpha from YCbCr chroma distance
+        float edge = max(smoothness, 0.006);
+        float alpha = smoothstep(similarity, similarity + edge, chromaDist);
+
+        // Spill suppression (removes green/blue bounce light on hair, skin & white clothes)
+        vec3 cleanFg = rgb;
+        if (spill > 0.001) {
+            float spillBand = max(edge * 2.2, 0.08);
+            float spillFactor = 1.0 - smoothstep(similarity * 0.85, similarity + spillBand, chromaDist);
+            float luma = dot(cleanFg, vec3(0.2126, 0.7152, 0.0722));
+            // Neutralise chroma tint along the matte transition fringe
+            cleanFg = mix(cleanFg, vec3(luma), spillFactor * spill * 0.72);
+            // Dedicated green-screen / blue-screen excess channel clamp
+            if (keyG >= keyR && keyG >= keyB) {
+                float rbAvg = 0.5 * (cleanFg.r + cleanFg.b);
+                float excessG = max(0.0, cleanFg.g - rbAvg);
+                cleanFg.g -= excessG * spill * (0.55 + 0.45 * spillFactor);
+            } else if (keyB >= keyR && keyB >= keyG) {
+                float rgAvg = 0.5 * (cleanFg.r + cleanFg.g);
+                float excessB = max(0.0, cleanFg.b - rgAvg);
+                cleanFg.b -= excessB * spill * (0.55 + 0.45 * spillFactor);
+            }
+        }
+
+        vec3 bgCol = vec3(solidR, solidG, solidB);
+        if (useBgImage > 0.5) {
+            vec2 buv = coverUv(textureCoordinate1, frameAspect, bgAspect);
+            bgCol = texture2D(inputImageTexture1, buv).rgb;
+        }
+
+        vec3 outRgb = mix(bgCol, clamp(cleanFg, 0.0, 1.0), alpha);
+        gl_FragColor = vec4(outRgb, fg.a);
+    }
+)";
+
+bool Diff(float a, float b) {
+    return std::fabs(a - b) > 0.001f;
+}
+
+}  // namespace
+
+std::vector<BgEntry> ScanBackgroundDir(const std::string& dirUtf8) {
+    std::vector<BgEntry> out;
+    const std::wstring wdir = Utf8ToWide(dirUtf8);
+    if (wdir.empty()) return out;
+
+    WIN32_FIND_DATAW fd = {};
+    const std::wstring pattern = wdir + L"\\*";
+    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        const std::wstring fn = fd.cFileName;
+        if (!HasImageExt(fn)) continue;
+        const size_t dot = fn.rfind(L'.');
+        const std::wstring stem = (dot != std::wstring::npos) ? fn.substr(0, dot) : fn;
+        BgEntry e;
+        e.name = WideToUtf8(stem);
+        e.fullPath = WideToUtf8(wdir + L"\\" + fn);
+        out.push_back(std::move(e));
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+
+    std::sort(out.begin(), out.end(),
+              [](const BgEntry& a, const BgEntry& b) { return a.name < b.name; });
+    return out;
+}
+
+bool ChromaKeyFilter::Init(const std::string& name) {
+    bool ok = false;
+    gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
+        filter_ = gpupixel::Filter::CreateWithFragmentShaderString(kPassthroughFrag);
+        if (filter_ && filter_->InitWithFragmentShaderString(kChromaKeyFragmentShader, 2)) {
+            filter_->SetFilterClassName(name);
+            ok = true;
+        }
+    });
+    if (!ok) {
+        filter_.reset();
+        return false;
+    }
+
+    const uint8_t px[4] = {224, 229, 235, 255};
+    dummySource_ = gpupixel::SourceImage::CreateFromBuffer(1, 1, 4, px);
+    if (dummySource_) dummySource_->AddSink(filter_, 1);
+    return true;
+}
+
+void ChromaKeyFilter::Shutdown() {
+    if (!filter_ && !bgSource_ && !dummySource_) return;
+    auto f = filter_;
+    auto bg = bgSource_;
+    auto dm = dummySource_;
+    filter_.reset();
+    bgSource_.reset();
+    dummySource_.reset();
+    bgLoaded_ = false;
+    loadedPath_.clear();
+    uploaded_ = false;
+    gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
+        bg.reset();
+        dm.reset();
+        f.reset();
+    });
+}
+
+void ChromaKeyFilter::SetImageSize(int width, int height) {
+    if (!filter_ || width <= 0 || height <= 0) return;
+    if (width == width_ && height == height_) return;
+    width_ = width;
+    height_ = height;
+    const float asp = (float)width_ / (float)height_;
+    gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
+        gpupixel::GPUPixelGLProgram* p = filter_->GetGlProgram();
+        if (p) p->SetUniformValue("frameAspect", asp);
+    });
+}
+
+bool ChromaKeyFilter::UploadBgRgba(const uint8_t* rgba, int w, int h) {
+    if (!filter_ || !rgba || w <= 0 || h <= 0) return false;
+    auto src = gpupixel::SourceImage::CreateFromBuffer(w, h, 4, rgba);
+    if (!src) return false;
+    src->AddSink(filter_, 1);
+    bgSource_ = src;
+    bgWidth_ = w;
+    bgHeight_ = h;
+    const float bgAsp = (float)bgWidth_ / (float)std::max(1, bgHeight_);
+    gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
+        gpupixel::GPUPixelGLProgram* p = filter_->GetGlProgram();
+        if (p) p->SetUniformValue("bgAspect", bgAsp);
+    });
+    return true;
+}
+
+bool ChromaKeyFilter::SetBackgroundFile(const std::string& utf8Path) {
+    if (utf8Path == loadedPath_) return bgLoaded_;
+    loadedPath_ = utf8Path;
+    if (utf8Path.empty()) {
+        bgLoaded_ = false;
+        bgSource_.reset();
+        if (dummySource_ && filter_) dummySource_->AddSink(filter_, 1);
+        return false;
+    }
+
+    std::vector<uint8_t> rgba;
+    int w = 0, h = 0;
+    if (!DecodeImageWicRgba(utf8Path, rgba, w, h)) {
+        Logf("[CHROMA] failed to decode background '%s'", utf8Path.c_str());
+        bgLoaded_ = false;
+        bgSource_.reset();
+        if (dummySource_ && filter_) dummySource_->AddSink(filter_, 1);
+        return false;
+    }
+    if (!UploadBgRgba(rgba.data(), w, h)) {
+        bgLoaded_ = false;
+        return false;
+    }
+    bgLoaded_ = true;
+    Logf("[CHROMA] loaded background '%s' (%dx%d)", utf8Path.c_str(), w, h);
+    return true;
+}
+
+void ChromaKeyFilter::SetParams(const ChromaKeyParams& p) {
+    if (!filter_) return;
+    const bool useImg = (p.bgMode == 1) && bgLoaded_;
+    const bool changed = !uploaded_ || p.enabled != params_.enabled || Diff(p.keyR, params_.keyR) ||
+                         Diff(p.keyG, params_.keyG) || Diff(p.keyB, params_.keyB) ||
+                         Diff(p.similarity, params_.similarity) ||
+                         Diff(p.smoothness, params_.smoothness) || Diff(p.spill, params_.spill) ||
+                         p.bgMode != params_.bgMode || p.solidIndex != params_.solidIndex;
+    if (!changed && uploaded_) {
+        // Still keep useBgImage synced if background image just loaded/cleared
+        gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
+            gpupixel::GPUPixelGLProgram* prog = filter_->GetGlProgram();
+            if (prog) prog->SetUniformValue("useBgImage", useImg ? 1.0f : 0.0f);
+        });
+        return;
+    }
+    params_ = p;
+    uploaded_ = true;
+
+    const SolidBgPreset& sb = GetSolidBgPreset(params_.solidIndex);
+    // Map friendly 0..1 sliders to perceptual YCbCr chroma distance ranges:
+    // similarity: 0.04..0.46 (green screen typically sits around 0.16..0.28)
+    // smoothness: 0.008..0.24
+    const float simDist = 0.04f + std::max(0.0f, std::min(1.0f, params_.similarity)) * 0.42f;
+    const float smWidth = 0.008f + std::max(0.0f, std::min(1.0f, params_.smoothness)) * 0.232f;
+    const float sp = std::max(0.0f, std::min(1.0f, params_.spill));
+    const float fAsp = (float)width_ / (float)std::max(1, height_);
+    const float bAsp = (float)bgWidth_ / (float)std::max(1, bgHeight_);
+
+    gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
+        gpupixel::GPUPixelGLProgram* prog = filter_->GetGlProgram();
+        if (!prog) return;
+        prog->SetUniformValue("keyOn", params_.enabled ? 1.0f : 0.0f);
+        prog->SetUniformValue("keyR", params_.keyR);
+        prog->SetUniformValue("keyG", params_.keyG);
+        prog->SetUniformValue("keyB", params_.keyB);
+        prog->SetUniformValue("similarity", simDist);
+        prog->SetUniformValue("smoothness", smWidth);
+        prog->SetUniformValue("spill", sp);
+        prog->SetUniformValue("useBgImage", useImg ? 1.0f : 0.0f);
+        prog->SetUniformValue("solidR", sb.r);
+        prog->SetUniformValue("solidG", sb.g);
+        prog->SetUniformValue("solidB", sb.b);
+        prog->SetUniformValue("frameAspect", fAsp);
+        prog->SetUniformValue("bgAspect", bAsp);
+    });
+}
+
+void ChromaKeyFilter::RenderBackgroundInput() {
+    if (!filter_) return;
+    auto& activeSrc = (bgLoaded_ && bgSource_) ? bgSource_ : dummySource_;
+    if (activeSrc) activeSrc->Render();
+}

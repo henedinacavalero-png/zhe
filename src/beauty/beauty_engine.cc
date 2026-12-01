@@ -103,6 +103,8 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
     // still holds.
     const bool transformOk = transform_.Init();
     if (!transformOk) Logf("[ENGINE] transform filter unavailable, mirror falls back to CPU");
+    const bool chromaOk = chroma_.Init();
+    if (!chromaOk) Logf("[ENGINE] chroma key filter unavailable");
     const bool warpOk = warp_.Init();
     if (!warpOk) Logf("[ENGINE] face warp filter unavailable");
     const bool makeupOk = makeup_.Init();
@@ -139,8 +141,13 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
         warp_.Shared()->AddSink(head);
         head = warp_.Shared();
     }
+    if (chromaOk && chroma_.Shared()) {
+        chroma_.Shared()->AddSink(head);
+        head = chroma_.Shared();
+    }
     if (transformOk && transform_.Shared()) {
-        transform_.Shared()->AddSink(head);
+        // Explicit slot 0: if head is ChromaKeyFilter, slot 1 owns the background image.
+        transform_.Shared()->AddSink(head, 0);
     }
 
     // Natural makeup pass sits after skin smoothing and before colour grading so
@@ -182,6 +189,7 @@ void BeautyEngine::Shutdown() {
     lipstick_.reset();
     blusher_.reset();
     transform_.Shutdown();
+    chroma_.Shutdown();
     warp_.Shutdown();
     makeup_.Shutdown();
     color_.Shutdown();
@@ -369,6 +377,27 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         transform_.SetParams(tp);
     }
 
+    // Pure GPU YCbCr Chroma Key (green/blue screen replacement).
+    // Sits before skin smoothing & colour grading so hair edges remain sharp
+    // and backdrop hue is unaffected by LUTs / warmth / tint.
+    if (chroma_.Ready()) {
+        chroma_.SetImageSize(in.width, in.height);
+        const bool bgOk = chroma_.SetBackgroundFile(params.chromaBgPath);
+        ChromaKeyParams cp;
+        cp.enabled = params.chromaEnabled && !params.bypass;
+        cp.keyR = Clamp01(params.chromaKeyR);
+        cp.keyG = Clamp01(params.chromaKeyG);
+        cp.keyB = Clamp01(params.chromaKeyB);
+        cp.similarity = Clamp01(params.chromaSimilarity / 10.0f);
+        cp.smoothness = Clamp01(params.chromaSmoothness / 10.0f);
+        cp.spill = Clamp01(params.chromaSpill / 10.0f);
+        cp.bgMode = (params.chromaBgMode == 1 && bgOk) ? 1 : 0;
+        cp.solidIndex = (params.chromaSolidIndex >= 0 && params.chromaSolidIndex < kSolidBgCount)
+                            ? params.chromaSolidIndex
+                            : 0;
+        chroma_.SetParams(cp);
+    }
+
     // Restrained local face reshape (slim / big eye / slim nose / chin).
     // Uses transformed landmarks and compact C2 kernels to protect glasses & whiteboards.
     if (warp_.Ready()) {
@@ -549,14 +578,17 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     }
     if (transform_.Ready())
         src->AddSink(transform_.Shared());
+    else if (chroma_.Ready())
+        src->AddSink(chroma_.Shared(), 0);
     else if (warp_.Ready())
         src->AddSink(warp_.Shared());
     else if (reshape_)
         src->AddSink(reshape_);
     else
         src->AddSink(beauty_);
-    // Feed secondary texture slots (LUT + Overlay) before firing slot 0 so
-    // GPUPixel's multi-input sinks mark ready on this frame.
+    // Feed secondary texture slots (Background + LUT + Overlay) before firing
+    // slot 0 so GPUPixel's multi-input sinks mark ready on this frame.
+    if (chroma_.Ready()) chroma_.RenderBackgroundInput();
     if (color_.Ready()) color_.RenderLutInput();
     if (overlay_.Ready()) overlay_.RenderOverlayInput();
     src->Render();
