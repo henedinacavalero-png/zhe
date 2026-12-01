@@ -87,15 +87,25 @@ dist\install.bat
 
 ---
 
-## 五、构建时的四个坑（都踩过）
+## 五、构建时的五个坑（都踩过）
 
 1. **CMake 4.x 移除了对 `cmake_minimum_required(<3.5)` 的兼容**，gpupixel 的子模块（glfw / libyuv）可能触发。
    `build_app.bat` 已带 `-DCMAKE_POLICY_VERSION_MINIMUM=3.5`，手工配置时别忘了。
 2. **必须保留 `/DELAYLOAD`**（gpupixel / softcam / mfplat / mfreadwrite / mf / onnxruntime）。
    实测：静态加载 `gpupixel.dll` 会把同进程的 DirectShow 采集从 30fps 压到 2fps。
-3. **不要去掉 `scSendFrame` 的帧格式约束**：packed、top-down、BGR、3 字节/像素，长度 `3*w*h`。宽高必须是 4 的倍数。
-4. **不要在 exe 里派生 `gpupixel::Filter`**：跨模块继承会崩。自定义滤镜一律用
+3. **`softcam.dll` 必须用静态 CRT（/MT）**。理由不是省事，是**加载方不是我们**：
+   这个 DLL 被授课软件、浏览器、会议软件加载，那些进程只在自己的目录和 System32/SysWOW64
+   找依赖，永远看不到我们包里的 `msvcp140.dll`。用 /MD 的话，没装 VC++ 运行库的干净机器上
+   摄像头会“凭空消失”。
+   `build_softcam.bat` 会生成 `third_party/softcam/Directory.Build.targets` 强制 /MT 并去掉工程里
+   硬编码的 `msvcrt.lib`，然后**全量 Rebuild**（增量构建会留下旧的 /MD 目标文件，依赖又会回来）。
+   验收方法：`dumpbin /dependents softcam.dll` 应该只剩 `kernel32 / ole32 / winmm / advapi32`。
+4. **不要去掉 `scSendFrame` 的帧格式约束**：packed、top-down、BGR、3 字节/像素，长度 `3*w*h`。宽高必须是 4 的倍数。
+5. **不要在 exe 里派生 `gpupixel::Filter`**：跨模块继承会崩。自定义滤镜一律用
    `Filter::CreateWithFragmentShaderString()`，并且整个创建/传参过程必须包在 `GPUPixelContext::SyncRunWithContext{}` 内。
+
+> 另一个部署期的坑：滤镜一旦注册，**任何枚举摄像头的程序都会把它加载进自己的进程**（Chrome、Edge、
+> 会议软件……），此时 `softcam.dll` 被占用、无法覆盖。更新这个 DLL 前需要先关掉这些程序，或者重启。
 
 更多集成细节见 [AI_BRIEF.md](AI_BRIEF.md)。
 

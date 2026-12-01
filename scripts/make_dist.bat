@@ -37,7 +37,9 @@ for %%d in ("%DIST%" "%DIST%\res" "%DIST%\softcam\x64" "%DIST%\softcam\x86" "%DI
 echo [2/4] copying program + dependencies ...
 copy /y "%APP%\beauty_vcam.exe" "%DIST%\beauty_vcam.exe" >nul || goto :failcopy
 copy /y "%APP%\gpupixel.dll"    "%DIST%\gpupixel.dll"    >nul || goto :failcopy
-copy /y "%APP%\softcam.dll"     "%DIST%\softcam.dll"     >nul || goto :failcopy
+rem The copy next to the exe must be the same build as the registered filter,
+rem otherwise the package ships two different softcam.dll binaries.
+copy /y "%SC%\bin\x64\softcam.dll" "%DIST%\softcam.dll" >nul || goto :failcopy
 rem ONNX Runtime DLL + the two face models are REQUIRED (delay-loaded, so a
 rem missing file only shows up as "no face tracking" at run time, never as a
 rem load error - easy to ship broken).
@@ -106,6 +108,20 @@ exit /b 0
 
 :failcopy
 echo [ERR] a file was missing while copying - build the app and softcam first.
+goto :fail
+
+:copy_bin
+rem copy "%~1" -> "%~2"; missing source is fatal, a locked destination is not
+if not exist "%~1" (
+    echo [ERR] missing source: %~1
+    goto :failcopy
+)
+copy /y "%~1" "%~2" >nul 2>&1
+if errorlevel 1 (
+    echo [WARN] %~nx2 is locked by another process, keeping the existing copy
+)
+exit /b 0
+
 :fail
 echo.
 echo [FAILED]
