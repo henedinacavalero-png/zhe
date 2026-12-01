@@ -809,6 +809,11 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     ui.params.blusherStyle = 0;
                     ui.params.brightEye = 0.0f;
                     ui.params.whitenTeeth = 0.0f;
+                } else if (ui.drawer == 1 && ui.beautySubTab == 2) {
+                    ui.params.slimFace = 0.0f;
+                    ui.params.bigEye = 0.0f;
+                    ui.params.noseSlim = 0.0f;
+                    ui.params.chin = 0.0f;
                 } else if (ui.drawer == 2 && ui.colorSubTab == 0) {
                     ui.params.toneStyle = 0;
                     ui.params.toneStrength = 0.0f;
@@ -853,16 +858,19 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         static int prevSubTab = -1;
         int curSubTab = 0;
         if (ui.drawer == 1 || ui.drawer == 2 || ui.drawer == 4) {
-            const char* subLabels[2] = {
+            const int tabCount = (ui.drawer == 1) ? 3 : 2;
+            const char* subLabels[3] = {
                 ui.drawer == 1 ? "美肤" : (ui.drawer == 2 ? "风格滤镜" : "画面构图"),
-                ui.drawer == 1 ? "淡妆" : (ui.drawer == 2 ? "专业调色" : "贴图与遮罩")};
+                ui.drawer == 1 ? "淡妆" : (ui.drawer == 2 ? "专业调色" : "贴图与遮罩"),
+                "微调"};
             int* tabPtr = (ui.drawer == 1)
                               ? &ui.beautySubTab
                               : ((ui.drawer == 2) ? &ui.colorSubTab : &ui.frameSubTab);
+            if (*tabPtr < 0 || *tabPtr >= tabCount) *tabPtr = 0;
             const float tabGap = 6.0f * S;
-            const float tabW = (dw - tabGap) * 0.5f;
+            const float tabW = (dw - tabGap * (float)(tabCount - 1)) / (float)tabCount;
             const float tabH = 30.0f * S;
-            for (int t = 0; t < 2; ++t) {
+            for (int t = 0; t < tabCount; ++t) {
                 const ImVec2 mn(dx + t * (tabW + tabGap), dy);
                 const ImVec2 mx(mn.x + tabW, mn.y + tabH);
                 char tid[24];
@@ -1061,6 +1069,47 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             sectionHdr("眼神与笑容提亮");
             slider("##s_beye", "亮眼提神", &ui.params.brightEye, 0.0f, 10.0f, "%.1f", false);
             slider("##s_teeth", "牙齿美白", &ui.params.whitenTeeth, 0.0f, 10.0f, "%.1f", false);
+        } else if (ui.drawer == 1 && ui.beautySubTab == 2) {
+            // ---- Restrained Face Reshape sub-tab (default all 0; glasses/whiteboard safe) ----
+            const char* fStatus = "默认全部归零 · 拖动滑块时自动启用人脸追踪";
+            ImU32 fDot = JellyU32(theme_.inkDim);
+            if (ui.faceTrackState == 1) {
+                fStatus = "正在后台加载人脸模型（不卡画面）…";
+                fDot = JellyU32(theme_.amber);
+            } else if (ui.faceTrackState == 2) {
+                fStatus = "人脸追踪已锁定 · 镜框与白板防畸变保护中";
+                fDot = JellyU32(theme_.mintB);
+            } else if (ui.faceTrackState == 3) {
+                fStatus = "已启用追踪 · 请正对镜头（遮挡自动淡出）";
+                fDot = JellyU32(theme_.amber);
+            } else if (ui.faceTrackState == 4) {
+                fStatus = "人脸模型加载失败，请检查 models\\ 目录";
+                fDot = IM_COL32(220, 68, 68, 255);
+            }
+            {
+                const ImVec2 pMin(cdx, cy);
+                const ImVec2 pMax(cdx + cdw, cy + 26.0f * S);
+                cdl->AddRectFilled(pMin, pMax, JellyU32(theme_.pillBg), 6.0f * S);
+                cdl->AddCircleFilled(ImVec2(pMin.x + 11.0f * S, (pMin.y + pMax.y) * 0.5f),
+                                     3.5f * S, fDot);
+                cdl->AddText(fontSmall_, 11.5f * S, ImVec2(pMin.x + 20.0f * S, pMin.y + 6.0f * S),
+                             colInkDim, fStatus);
+                cy += 34.0f * S;
+            }
+
+            sectionHdr("脸型与五官微调（双击滑块归零）");
+            slider("##s_slim", "自然瘦脸", &ui.params.slimFace, 0.0f, 10.0f, "%.1f", false);
+            slider("##s_bigeye", "自然大眼", &ui.params.bigEye, 0.0f, 10.0f, "%.1f", false);
+            slider("##s_nose", "精致瘦鼻", &ui.params.noseSlim, 0.0f, 10.0f, "%.1f", false);
+            slider("##s_chin", "下巴微调（短 / 长）", &ui.params.chin, -5.0f, 5.0f, "%+.1f", false);
+
+            cy += 6.0f * S;
+            cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx, cy), colInkDim,
+                         "说明：仅作用于镜框下方的下颌与局部五官，");
+            cy += 16.0f * S;
+            cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx, cy), colInkDim,
+                         "采用局部安全限幅，避免眼镜框与身后白板变弯。");
+            cy += 22.0f * S;
         } else if (ui.drawer == 2 && ui.colorSubTab == 0) {
             // ---- Sub-tab 0: 10 built-in styles + .cube 3D LUT library ----
             slider("##s_tonestr", "风格强度", &ui.params.toneStrength, 0.0f, 10.0f, "%.1f",

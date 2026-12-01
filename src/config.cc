@@ -393,7 +393,6 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     auto clamp01 = [](float& v) { if (v < 0.0f) v = 0.0f; if (v > 10.0f) v = 10.0f; };
     clamp01(cfg.beauty.slimFace);
     clamp01(cfg.beauty.bigEye);
-    clamp01(cfg.beauty.chin);
     clamp01(cfg.beauty.noseSlim);
     clamp01(cfg.beauty.lipstick);
     clamp01(cfg.beauty.blusher);
@@ -410,6 +409,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     clamp01(cfg.beauty.toneStrength);
     clamp01(cfg.beauty.lutStrength);
     auto clampSigned = [](float& v) { if (v < -5.0f) v = -5.0f; if (v > 5.0f) v = 5.0f; };
+    clampSigned(cfg.beauty.chin);
     clampSigned(cfg.beauty.contrast);
     clampSigned(cfg.beauty.vibrance);
     clampSigned(cfg.beauty.warmth);

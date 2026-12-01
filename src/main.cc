@@ -778,8 +778,67 @@ int RunFaceImageProbe(const std::string& root, const std::string& imagePath) {
         }
     }
 
-    const std::string outPath = root + "\\face_probe_overlay.bmp";
-    SaveBmpBgra(outPath, img, w, h, stride);
+        const std::string outPath = root + "\\face_probe_overlay.bmp";
+        // Also write logs\reshape_17pts.bmp showing the exact lower-jaw pull
+        // vectors, eye warp circles, nose wings and chin anchor for Stage 4 review.
+        if (lm.valid) {
+            std::vector<uint8_t> rimg = pristine;
+            auto rput = [&](int x, int y, uint8_t b, uint8_t g, uint8_t r) {
+                if (x < 0 || y < 0 || x >= w || y >= h) return;
+                uint8_t* q = rimg.data() + (size_t)y * stride + (size_t)x * 4;
+                q[0] = b; q[1] = g; q[2] = r;
+            };
+            auto rdot = [&](int cx, int cy, int rad, uint8_t b, uint8_t g, uint8_t r) {
+                for (int dy = -rad; dy <= rad; ++dy)
+                    for (int dx = -rad; dx <= rad; ++dx)
+                        if (dx * dx + dy * dy <= rad * rad) rput(cx + dx, cy + dy, b, g, r);
+            };
+            auto rseg = [&](int x0, int y0, int x1, int y1, uint8_t b, uint8_t g, uint8_t r) {
+                const int steps = std::max(std::abs(x1 - x0), std::abs(y1 - y0));
+                for (int s = 0; s <= steps; ++s) {
+                    const float f = steps ? (float)s / steps : 0.0f;
+                    rput(x0 + (int)((x1 - x0) * f), y0 + (int)((y1 - y0) * f), b, g, r);
+                }
+            };
+            static const int kJawSrc[8] = {58, 288, 172, 397, 136, 365, 150, 379};
+            static const int kJawDst[8] = {2, 2, 0, 0, 17, 17, 175, 175};
+            for (int i = 0; i < 8; ++i) {
+                const int sx = (int)(lm.pts[kJawSrc[i] * 2] * w);
+                const int sy = (int)(lm.pts[kJawSrc[i] * 2 + 1] * h);
+                const int dx = (int)(lm.pts[kJawDst[i] * 2] * w);
+                const int dy = (int)(lm.pts[kJawDst[i] * 2 + 1] * h);
+                rseg(sx, sy, dx, dy, 255, 220, 0);  // cyan pull vector
+                rdot(sx, sy, 3, 0, 80, 255);        // red/orange jaw point
+                rdot(dx, dy, 3, 255, 180, 0);       // blue midline anchor
+            }
+            // Nose wings -> base & chin tip
+            const int nLx = (int)(lm.pts[129 * 2] * w), nLy = (int)(lm.pts[129 * 2 + 1] * h);
+            const int nRx = (int)(lm.pts[358 * 2] * w), nRy = (int)(lm.pts[358 * 2 + 1] * h);
+            const int nCx = (int)(lm.pts[2 * 2] * w), nCy = (int)(lm.pts[2 * 2 + 1] * h);
+            rseg(nLx, nLy, nCx, nCy, 255, 0, 255);
+            rseg(nRx, nRy, nCx, nCy, 255, 0, 255);
+            rdot(nLx, nLy, 3, 255, 0, 255);
+            rdot(nRx, nRy, 3, 255, 0, 255);
+            rdot((int)(lm.pts[152 * 2] * w), (int)(lm.pts[152 * 2 + 1] * h), 4, 0, 255, 255);
+            // Eye circles (exact 0.85 * eyeWidth warp boundary)
+            auto drawEyeCircle = [&](int c0, int c1, int top, int bot) {
+                const float cx = (lm.pts[c0 * 2] + lm.pts[c1 * 2] + lm.pts[top * 2] + lm.pts[bot * 2]) * 0.25f * w;
+                const float cy = (lm.pts[c0 * 2 + 1] + lm.pts[c1 * 2 + 1] + lm.pts[top * 2 + 1] + lm.pts[bot * 2 + 1]) * 0.25f * h;
+                const float ew = std::hypot((lm.pts[c1 * 2] - lm.pts[c0 * 2]) * w,
+                                            (lm.pts[c1 * 2 + 1] - lm.pts[c0 * 2 + 1]) * h);
+                const float rad = ew * 0.72f;
+                for (int a = 0; a < 72; ++a) {
+                    const float ang = a * 6.2831853f / 72.0f;
+                    rput((int)(cx + std::cos(ang) * rad), (int)(cy + std::sin(ang) * rad), 0, 255, 0);
+                }
+                rdot((int)cx, (int)cy, 2, 0, 255, 0);
+            };
+            drawEyeCircle(33, 133, 159, 145);
+            drawEyeCircle(362, 263, 386, 374);
+            SaveBmpBgra(root + "\\logs\\reshape_17pts.bmp", rimg, w, h, stride);
+            printf("reshape map written: %s\\logs\\reshape_17pts.bmp\n", root.c_str());
+        }
+        SaveBmpBgra(outPath, img, w, h, stride);
     printf("overlay written: %s\n", outPath.c_str());
 
     const bool pass = lm.valid && st.hits > 0 && st.badCoords == 0;
@@ -1742,6 +1801,10 @@ int RunConfigProbe(const std::string& root) {
     a.beauty.white = 2.0f;
     a.beauty.brightness = -0.1f;
     a.beauty.sharpen = 4.0f;
+    a.beauty.slimFace = 4.5f;
+    a.beauty.bigEye = 3.0f;
+    a.beauty.noseSlim = 2.5f;
+    a.beauty.chin = -2.0f;
     a.beauty.lipstick = 5.0f;
     a.beauty.lipstickColor = 4;
     a.beauty.blusher = 3.5f;
@@ -1808,6 +1871,10 @@ int RunConfigProbe(const std::string& root) {
     check("white", fabs(b.beauty.white - a.beauty.white) < 0.01f);
     check("brightness", fabs(b.beauty.brightness - a.beauty.brightness) < 0.01f);
     check("sharpen", fabs(b.beauty.sharpen - a.beauty.sharpen) < 0.01f);
+    check("reshape", fabs(b.beauty.slimFace - a.beauty.slimFace) < 0.01f &&
+                         fabs(b.beauty.bigEye - a.beauty.bigEye) < 0.01f &&
+                         fabs(b.beauty.noseSlim - a.beauty.noseSlim) < 0.01f &&
+                         fabs(b.beauty.chin - a.beauty.chin) < 0.01f);
     check("makeup", fabs(b.beauty.lipstick - a.beauty.lipstick) < 0.01f &&
                         b.beauty.lipstickColor == a.beauty.lipstickColor &&
                         fabs(b.beauty.blusher - a.beauty.blusher) < 0.01f &&
@@ -2447,7 +2514,7 @@ int main(int argc, char** argv) {
             // Only load & run FaceTracker while a face-driven slider is active.
             const BeautyParams& bp0 = ui.params;
             const bool needFace = bp0.slimFace > 0.01f || bp0.bigEye > 0.01f ||
-                                  bp0.chin > 0.01f || bp0.noseSlim > 0.01f ||
+                                  std::fabs(bp0.chin) > 0.01f || bp0.noseSlim > 0.01f ||
                                   bp0.lipstick > 0.01f || bp0.blusher > 0.01f ||
                                   bp0.brightEye > 0.01f || bp0.whitenTeeth > 0.01f;
             if (needFace) {

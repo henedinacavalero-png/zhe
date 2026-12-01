@@ -103,6 +103,8 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
     // still holds.
     const bool transformOk = transform_.Init();
     if (!transformOk) Logf("[ENGINE] transform filter unavailable, mirror falls back to CPU");
+    const bool warpOk = warp_.Init();
+    if (!warpOk) Logf("[ENGINE] face warp filter unavailable");
     const bool makeupOk = makeup_.Init();
     if (!makeupOk) Logf("[ENGINE] natural makeup filter unavailable");
     const bool colorOk = color_.Init();
@@ -110,16 +112,16 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
     const bool overlayOk = overlay_.Init();
     if (!overlayOk) Logf("[ENGINE] overlay filter unavailable");
 
-    // Face-shape (reshape) remains off by default until Stage 4 jaw calibration;
-    // geometry-free natural makeup (lips / blush / brightEye / whitenTeeth) sits
-    // directly after BeautyFaceFilter and skips cleanly when all sliders are 0.
+    // Legacy GPUPixel face filters stay opt-in via env var; Stage 3 & 4 use
+    // our custom GPU FaceWarpFilter (before skin smoothing) and
+    // NaturalMakeupFilter (after skin smoothing), both aligned to TransformFilter.
     const bool faceFiltersOn = std::getenv("BEAUTY_FACE_FILTERS") != nullptr;
     if (faceFiltersOn) {
         reshape_ = gpupixel::FaceReshapeFilter::Create();
         lipstick_ = gpupixel::LipstickFilter::Create();
         blusher_ = gpupixel::BlusherFilter::Create();
     }
-    // Head of the skin chain (after optional TransformFilter).
+    // Head of the skin chain (after optional TransformFilter & FaceWarpFilter).
     std::shared_ptr<gpupixel::Filter> head = beauty_;
     std::shared_ptr<gpupixel::Filter> tail = beauty_;
     if (reshape_ && lipstick_ && blusher_) {
@@ -132,6 +134,10 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
         reshape_.reset();
         lipstick_.reset();
         blusher_.reset();
+    }
+    if (warpOk && warp_.Shared()) {
+        warp_.Shared()->AddSink(head);
+        head = warp_.Shared();
     }
     if (transformOk && transform_.Shared()) {
         transform_.Shared()->AddSink(head);
@@ -176,6 +182,7 @@ void BeautyEngine::Shutdown() {
     lipstick_.reset();
     blusher_.reset();
     transform_.Shutdown();
+    warp_.Shutdown();
     makeup_.Shutdown();
     color_.Shutdown();
     overlay_.Shutdown();
@@ -362,6 +369,18 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         transform_.SetParams(tp);
     }
 
+    // Restrained local face reshape (slim / big eye / slim nose / chin).
+    // Uses transformed landmarks and compact C2 kernels to protect glasses & whiteboards.
+    if (warp_.Ready()) {
+        warp_.SetImageSize(in.width, in.height);
+        FaceWarpParams wp;
+        wp.slimFace = MapFace(slimFaceV);
+        wp.bigEye = MapFace(bigEyeV);
+        wp.noseSlim = MapFace(noseV);
+        wp.chin = chinV < -5.0f ? -1.0f : (chinV > 5.0f ? 1.0f : chinV / 5.0f);
+        warp_.Update(landmarks_, tp, wp);
+    }
+
     beauty_->SetBlurAlpha(MapSmooth(smooth));
     beauty_->SetWhite(MapWhite(white));
     beauty_->SetSharpen(MapSharpen(sharpen));
@@ -530,6 +549,8 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     }
     if (transform_.Ready())
         src->AddSink(transform_.Shared());
+    else if (warp_.Ready())
+        src->AddSink(warp_.Shared());
     else if (reshape_)
         src->AddSink(reshape_);
     else

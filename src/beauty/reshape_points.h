@@ -39,6 +39,17 @@
 
 inline int ReshapePoint468(int i) {
     switch (i) {
+        // Outer jaw / cheek contour (9 slots read by GPUPixel FaceReshapeFilter)
+        // mapped to true MediaPipe 468 face-contour landmarks.
+        case 3:  return 234;  // left temple / upper cheek
+        case 7:  return 132;  // left mid cheek
+        case 10: return 172;  // left jaw angle
+        case 14: return 150;  // left lower jaw
+        case 16: return 152;  // chin tip (menton)
+        case 18: return 379;  // right lower jaw
+        case 22: return 397;  // right jaw angle
+        case 25: return 361;  // right mid cheek
+        case 29: return 454;  // right temple / upper cheek
         // Face midline anchors, ordered top -> bottom so that each contour
         // pair pulls horizontally towards the centre of the face.
         case 44: return 168;  // nose root (nasion)

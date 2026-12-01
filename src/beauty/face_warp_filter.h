@@ -1,63 +1,54 @@
 // ------------------------------------------------------------------
-// face_warp_filter.h - geometry warp driven by 468-point landmarks
+// face_warp_filter.h - Restrained, glasses- & whiteboard-safe GPU face warp
 //
-// Integration note: this does NOT inherit gpupixel::Filter. Deriving from the
-// exported Filter in our exe crashed inside gpupixel.dll (0xC0000005 at
-// +0x151c6, reproducible with the default shader and with no uniforms set).
-// The supported path is gpupixel::Filter::CreateWithFragmentShaderString(),
-// which gives us a plain Filter we drive through its GL program.
+// Single-pass GLSL 1.20 filter built via GPUPixel's factory (never subclasses
+// gpupixel::Filter). Mounted after TransformFilter and before BeautyFaceFilter
+// so landmarks stay aligned under zoom / pan / mirror / flip / rotation.
 //
-// Uniform uploads must happen on the GL context thread, so Upload() wraps them
-// in GPUPixelContext::SyncRunWithContext.
+// Safety guarantees:
+//   - Slim Face uses ONLY lower-jaw / below-glasses contour points with
+//     inward-shifted, compact C2 kernels so glasses rims & background
+//     whiteboard straight lines remain mathematically untouched.
+//   - Big Eye radius stays inside the eye socket / glasses lens.
+//   - Slim Nose & Chin Sculpt use tight local kernels with restrained caps.
+//   - All 0 sliders (or bypass / invalid face) take a 1-instruction passthrough.
 // ------------------------------------------------------------------
 #pragma once
 
 #include <memory>
+#include <string>
 
-#include "gpupixel/filter/filter.h"
+#include "beauty/transform_filter.h"
+#include "face/face_tracker.h"
 
 namespace gpupixel {
+class Filter;
+}
 
 struct FaceWarpParams {
-    bool hasFace = false;
-    float aspect = 1.0f;
-
-    float faceCx = 0.5f, faceCy = 0.5f;
-    float faceR = 0.35f;
-
-    float eyeLx = 0.4f, eyeLy = 0.4f;
-    float eyeRx = 0.6f, eyeRy = 0.4f;
-    float eyeR = 0.05f;
-
-    float cheekLx = 0.32f, cheekLy = 0.55f;
-    float cheekRx = 0.68f, cheekRy = 0.55f;
-
-    float chinX = 0.5f, chinY = 0.78f;
-    float chinHalfW = 0.08f;
-
-    float noseLx = 0.44f, noseLy = 0.55f;
-    float noseRx = 0.56f, noseRy = 0.55f;
-    float noseHalfW = 0.07f;
-
-    float slim = 0.0f;
-    float bigEye = 0.0f;
-    float chin = 0.0f;
-    float nose = 0.0f;
+    float slimFace = 0.0f;  // 0..1 mapped strength
+    float bigEye = 0.0f;    // 0..1 mapped strength
+    float noseSlim = 0.0f;  // 0..1 mapped strength
+    float chin = 0.0f;      // -1..+1 signed (- = shorten, + = lengthen)
 };
 
 class FaceWarpFilter {
 public:
-    static std::shared_ptr<FaceWarpFilter> Create();
+    FaceWarpFilter() = default;
+    ~FaceWarpFilter() { Shutdown(); }
 
-    // The library object to put in the chain.
-    std::shared_ptr<Filter> filter() const { return filter_; }
+    bool Init(const std::string& name = "FaceWarpFilter");
+    void Shutdown();
 
-    void SetParams(const FaceWarpParams& p) { params_ = p; }
-    void Upload();  // must be called before Render, on the caller thread
+    bool Ready() const { return filter_ != nullptr; }
+    std::shared_ptr<gpupixel::Filter> Shared() const { return filter_; }
+
+    void SetImageSize(int width, int height);
+    void Update(const FaceLandmarks& lm, const TransformParams& xf, const FaceWarpParams& p);
 
 private:
-    std::shared_ptr<Filter> filter_;
-    FaceWarpParams params_;
+    std::shared_ptr<gpupixel::Filter> filter_;
+    int width_ = 1920;
+    int height_ = 1080;
+    bool wasActive_ = false;
 };
-
-}  // namespace gpupixel

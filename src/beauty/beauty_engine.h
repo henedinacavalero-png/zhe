@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "beauty/color_effect_filter.h"
+#include "beauty/face_warp_filter.h"
 #include "beauty/natural_makeup_filter.h"
 #include "beauty/overlay_filter.h"
 #include "beauty/transform_filter.h"
@@ -50,12 +51,12 @@ struct BeautyParams {
     float ruddy = 0.0f;       // 红润 0..10: warms skin only, neutrals untouched
 
     // Face-driven parameters. Makeup (lipstick / blusher / brightEye / whitenTeeth)
-    // is wired to NaturalMakeupFilter; reshape (slimFace / bigEye / chin / noseSlim)
-    // stays off by default until Stage 4 calibration.
-    float slimFace = 0.0f;    // 瘦脸
-    float bigEye = 0.0f;      // 大眼
-    float chin = 0.0f;        // 下巴
-    float noseSlim = 0.0f;    // 瘦鼻
+    // is wired to NaturalMakeupFilter; restrained reshape (slimFace / bigEye /
+    // chin / noseSlim) is wired to FaceWarpFilter (default 0, glasses/whiteboard safe).
+    float slimFace = 0.0f;    // 瘦脸 0..10
+    float bigEye = 0.0f;      // 大眼 0..10
+    float chin = 0.0f;        // 下巴 -5..+5 (- 短 / + 长)
+    float noseSlim = 0.0f;    // 瘦鼻 0..10
     float lipstick = 0.0f;    // 口红 0..10
     int lipstickColor = 0;    // 色号 0..5 (见 GetLipShade)
     float blusher = 0.0f;     // 腮红 0..10
@@ -121,7 +122,7 @@ public:
     int OutputHeight() const { return outputHeight_; }
 
     const std::string& LastError() const { return lastError_; }
-    bool HasFaceFilters() const { return reshape_ != nullptr; }
+    bool HasFaceFilters() const { return warp_.Ready() || makeup_.Ready() || reshape_ != nullptr; }
 
     // Exposed for the UI / tests so the displayed value matches the shader.
     static float MapSmooth(float sliderValue);   // 0..10 -> blurAlpha 0..1
@@ -135,6 +136,7 @@ private:
     std::shared_ptr<gpupixel::BeautyFaceFilter> beauty_;
     std::shared_ptr<gpupixel::BrightnessFilter> brightness_;
     TransformFilter transform_;       // front framing pass (zoom/pan/mirror/flip/rot/4:3)
+    FaceWarpFilter warp_;             // restrained local reshape (slim/eye/nose/chin)
     NaturalMakeupFilter makeup_;      // exact-polygon lips / blush / brightEye / teeth
     ColorEffectFilter color_;         // portrait light / colour / 3D LUT pass
     OverlayFilter overlay_;           // tail PNG frame / glow mask / logo pass
