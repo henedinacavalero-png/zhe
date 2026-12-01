@@ -31,6 +31,12 @@ echo [1/2] unregistering 64-bit filter ...
 echo [2/2] unregistering 32-bit filter ...
 "%HERE%tools\reg_softcam_x86.exe" unregister "%HERE%softcam\x86\softcam.dll"
 
+rem Also clean up per-user (HKCU) zero-admin COM registration if present
+reg delete "HKCU\Software\Classes\CLSID\{AEF3B972-5FA5-4647-9571-358EB472BC9E}" /f >nul 2>&1
+reg delete "HKCU\Software\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\DirectShow Softcam" /f >nul 2>&1
+reg delete "HKCU\Software\Classes\WOW6432Node\CLSID\{AEF3B972-5FA5-4647-9571-358EB472BC9E}" /f >nul 2>&1
+reg delete "HKCU\Software\Classes\WOW6432Node\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\DirectShow Softcam" /f >nul 2>&1
+
 reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v BeautyVcam /f >nul 2>&1
 if errorlevel 1 (
     echo [--] no autostart entry found.

@@ -2315,13 +2315,26 @@ std::string PickPresetExportFile(HWND owner, const std::string& defaultNameUtf8)
     return utf8;
 }
 
-// Checks whether DirectShow Softcam COM (x64 + x86) is registered and points to
-// an existing softcam.dll on disk (detects reboot-restore registry wipes).
+// Pure UTF-16 executable directory (Chinese-path safe for COM registration).
+std::wstring ExeDirW() {
+    wchar_t wbuf[MAX_PATH * 2] = {};
+    DWORD n = GetModuleFileNameW(nullptr, wbuf, (DWORD)(sizeof(wbuf) / sizeof(wbuf[0])));
+    if (n == 0 || n >= sizeof(wbuf) / sizeof(wbuf[0])) return {};
+    std::wstring s(wbuf, n);
+    const size_t sl = s.find_last_of(L"\\/");
+    if (sl != std::wstring::npos) s.resize(sl);
+    return s;
+}
+
+// Checks whether DirectShow Softcam COM (x64 + x86) is registered in either
+// HKLM (machine-wide) or HKCU (per-user zero-admin) and points to existing
+// softcam.dll binaries on disk (detects brand-new PCs, moved folders &
+// reboot-restore registry wipes).
 bool IsSoftcamRegistered() {
-    auto checkKey = [](const wchar_t* subkey) -> bool {
+    auto checkHive = [](HKEY rootHive, const wchar_t* inprocKey,
+                        const wchar_t* instKey) -> bool {
         HKEY hk = nullptr;
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey, 0, KEY_READ, &hk) != ERROR_SUCCESS)
-            return false;
+        if (RegOpenKeyExW(rootHive, inprocKey, 0, KEY_READ, &hk) != ERROR_SUCCESS) return false;
         wchar_t path[MAX_PATH * 2] = {};
         DWORD sz = sizeof(path);
         DWORD type = 0;
@@ -2329,12 +2342,91 @@ bool IsSoftcamRegistered() {
         RegCloseKey(hk);
         if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || path[0] == L'\0')
             return false;
-        return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+        if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return false;
+
+        HKEY ih = nullptr;
+        if (RegOpenKeyExW(rootHive, instKey, 0, KEY_READ, &ih) != ERROR_SUCCESS) return false;
+        RegCloseKey(ih);
+        return true;
     };
-    const bool ok64 = checkKey(
-        L"SOFTWARE\\Classes\\CLSID\\{AEF3B972-5FA5-4647-9571-358EB472BC9E}\\InprocServer32");
-    const bool ok32 = checkKey(
-        L"SOFTWARE\\Classes\\WOW6432Node\\CLSID\\{AEF3B972-5FA5-4647-9571-358EB472BC9E}\\InprocServer32");
+    const wchar_t* kInproc64 =
+        L"SOFTWARE\\Classes\\CLSID\\{AEF3B972-5FA5-4647-9571-358EB472BC9E}\\InprocServer32";
+    const wchar_t* kInst64 =
+        L"SOFTWARE\\Classes\\CLSID\\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\\Instance\\DirectShow Softcam";
+    const wchar_t* kInproc32 =
+        L"SOFTWARE\\Classes\\WOW6432Node\\CLSID\\{AEF3B972-5FA5-4647-9571-358EB472BC9E}\\InprocServer32";
+    const wchar_t* kInst32 =
+        L"SOFTWARE\\Classes\\WOW6432Node\\CLSID\\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\\Instance\\DirectShow Softcam";
+
+    const bool ok64 = checkHive(HKEY_LOCAL_MACHINE, kInproc64, kInst64) ||
+                      checkHive(HKEY_CURRENT_USER, kInproc64, kInst64);
+    const bool ok32 = checkHive(HKEY_LOCAL_MACHINE, kInproc32, kInst32) ||
+                      checkHive(HKEY_CURRENT_USER, kInproc32, kInst32);
+    return ok64 && ok32;
+}
+
+// Registers DirectShow Softcam (x64 + x86) per-user under HKCU\Software\Classes
+// with ZERO admin privileges and ZERO UAC prompt so extracting the portable
+// folder on any Windows 10/11 PC is truly double-click plug-and-play.
+bool RegisterSoftcamPerUser() {
+    const std::wstring dir = ExeDirW();
+    if (dir.empty()) return false;
+
+    std::wstring dll64 = dir + L"\\softcam\\x64\\softcam.dll";
+    if (GetFileAttributesW(dll64.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        dll64 = dir + L"\\softcam.dll";
+    }
+    const std::wstring dll32 = dir + L"\\softcam\\x86\\softcam.dll";
+
+    static const uint8_t kFilterData[88] = {
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x30, 0x70, 0x69, 0x33, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x74, 0x79, 0x33, 0x00,
+        0x00, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00, 0x48, 0x00, 0x00, 0x00, 0x76, 0x69, 0x64, 0x73,
+        0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+
+    auto setStr = [](HKEY hk, const wchar_t* name, const std::wstring& val) -> bool {
+        return RegSetValueExW(hk, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(val.c_str()),
+                              (DWORD)((val.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+    };
+
+    auto regArch = [&](const std::wstring& clsidRoot, const std::wstring& dllPath) -> bool {
+        if (GetFileAttributesW(dllPath.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+        const std::wstring clsidKey = clsidRoot + L"\\{AEF3B972-5FA5-4647-9571-358EB472BC9E}";
+        const std::wstring inprocKey = clsidKey + L"\\InprocServer32";
+        const std::wstring instKey =
+            clsidRoot + L"\\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\\Instance\\DirectShow Softcam";
+
+        HKEY hk = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, clsidKey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr,
+                            &hk, nullptr) != ERROR_SUCCESS)
+            return false;
+        bool ok = setStr(hk, nullptr, L"DirectShow Softcam");
+        RegCloseKey(hk);
+        if (!ok) return false;
+
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, inprocKey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr,
+                            &hk, nullptr) != ERROR_SUCCESS)
+            return false;
+        ok = setStr(hk, nullptr, dllPath) && setStr(hk, L"ThreadingModel", L"Both");
+        RegCloseKey(hk);
+        if (!ok) return false;
+
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, instKey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr,
+                            &hk, nullptr) != ERROR_SUCCESS)
+            return false;
+        ok = setStr(hk, L"FriendlyName", L"DirectShow Softcam") &&
+             setStr(hk, L"CLSID", L"{AEF3B972-5FA5-4647-9571-358EB472BC9E}") &&
+             (RegSetValueExW(hk, L"FilterData", 0, REG_BINARY, kFilterData, sizeof(kFilterData)) ==
+              ERROR_SUCCESS);
+        RegCloseKey(hk);
+        return ok;
+    };
+
+    const bool ok64 = regArch(L"Software\\Classes\\CLSID", dll64);
+    const bool has32 = (GetFileAttributesW(dll32.c_str()) != INVALID_FILE_ATTRIBUTES);
+    const bool ok32 = has32 ? regArch(L"Software\\Classes\\WOW6432Node\\CLSID", dll32) : true;
     return ok64 && ok32;
 }
 
@@ -2755,13 +2847,16 @@ int main(int argc, char** argv) {
              capture.DeviceName().c_str());
     }
 
-    // Boot-restore self-heal: if COM registration was wiped on reboot and we
-    // have admin rights, silently re-register x64 + x86 Softcam before push starts.
+    // Plug-and-play & boot-restore self-heal: if COM registration is missing or
+    // points to a moved/deleted DLL, silently register machine-wide when elevated
+    // or per-user (HKCU\Software\Classes, zero-admin / zero-UAC) otherwise!
     if (!IsSoftcamRegistered()) {
         if (TrySilentRegisterSoftcam(root)) {
-            Logf("[SOFTCAM] boot-restore auto-registered x64+x86 COM silently");
+            Logf("[SOFTCAM] auto-registered x64+x86 COM system-wide (HKLM)");
+        } else if (RegisterSoftcamPerUser()) {
+            Logf("[SOFTCAM] auto-registered x64+x86 COM per-user (HKCU, zero-admin ready)");
         } else {
-            Logf("[SOFTCAM] COM registration missing (user can 1-click register in 基础)");
+            Logf("[SOFTCAM] COM auto-registration failed (user can retry in 基础)");
         }
     }
 
@@ -3066,7 +3161,7 @@ int main(int argc, char** argv) {
         }
         if (ui.registerSoftcamRequested) {
             ui.registerSoftcamRequested = false;
-            if (!TrySilentRegisterSoftcam(root)) {
+            if (!TrySilentRegisterSoftcam(root) && !RegisterSoftcamPerUser()) {
                 LaunchRegisterSoftcamElevated(root, window.Handle());
             }
             ui.softcamRegistered = IsSoftcamRegistered();
