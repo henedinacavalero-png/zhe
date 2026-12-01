@@ -25,6 +25,7 @@ struct FaceLandmarks {
     float boxH = 0.0f;
     bool valid = false;     // landmarks from the most recent detection window
     float weight = 0.0f;    // smoothed 0..1 gate for all face-driven effects
+    float yawFactor = 1.0f; // 1.0 = frontal, fades toward 0 on extreme side profile
     uint64_t seq = 0;       // frame sequence the last result came from
 };
 

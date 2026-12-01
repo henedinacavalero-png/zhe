@@ -161,7 +161,9 @@ void ApplyPreset(Preset p, BeautyParams& params) {
         params.lipstick = 0.0f;
         params.lipstickColor = 0;
         params.blusher = 0.0f;
+        params.blusherStyle = 0;
         params.brightEye = 0.0f;
+        params.whitenTeeth = 0.0f;
         params.lutPath.clear();
         params.lutStrength = 0.0f;
     };
@@ -277,7 +279,9 @@ Preset MatchPreset(const BeautyParams& params) {
             fabsf(probe.lipstick - params.lipstick) < 0.01f &&
             probe.lipstickColor == params.lipstickColor &&
             fabsf(probe.blusher - params.blusher) < 0.01f &&
+            probe.blusherStyle == params.blusherStyle &&
             fabsf(probe.brightEye - params.brightEye) < 0.01f &&
+            fabsf(probe.whitenTeeth - params.whitenTeeth) < 0.01f &&
             fabsf(probe.shadowLift - params.shadowLift) < 0.01f &&
             fabsf(probe.highlightRoll - params.highlightRoll) < 0.01f &&
             fabsf(probe.faceLight - params.faceLight) < 0.01f &&
@@ -313,7 +317,9 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     GetFloat(json, "nose_slim", cfg.beauty.noseSlim);
     GetFloat(json, "lipstick", cfg.beauty.lipstick);
     GetFloat(json, "blusher", cfg.beauty.blusher);
+    GetInt(json, "blusher_style", cfg.beauty.blusherStyle);
     GetFloat(json, "bright_eye", cfg.beauty.brightEye);
+    GetFloat(json, "whiten_teeth", cfg.beauty.whitenTeeth);
     {
         float lipColorIdx = (float)cfg.beauty.lipstickColor;
         GetFloat(json, "lipstick_color", lipColorIdx);
@@ -392,8 +398,11 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     clamp01(cfg.beauty.lipstick);
     clamp01(cfg.beauty.blusher);
     clamp01(cfg.beauty.brightEye);
-    if (cfg.beauty.lipstickColor < 0) cfg.beauty.lipstickColor = 0;
-    if (cfg.beauty.lipstickColor > 3) cfg.beauty.lipstickColor = 3;
+    clamp01(cfg.beauty.whitenTeeth);
+    if (cfg.beauty.lipstickColor < 0 || cfg.beauty.lipstickColor >= kLipShadeCount)
+        cfg.beauty.lipstickColor = 0;
+    if (cfg.beauty.blusherStyle < 0 || cfg.beauty.blusherStyle >= kBlushStyleCount)
+        cfg.beauty.blusherStyle = 0;
     clamp01(cfg.beauty.shadowLift);
     clamp01(cfg.beauty.highlightRoll);
     clamp01(cfg.beauty.faceLight);
@@ -463,7 +472,11 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"blusher\": %.2f,\n", cfg.beauty.blusher);
     out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"blusher_style\": %d,\n", cfg.beauty.blusherStyle);
+    out += buf;
     sprintf_s(buf, sizeof(buf), "  \"bright_eye\": %.2f,\n", cfg.beauty.brightEye);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"whiten_teeth\": %.2f,\n", cfg.beauty.whitenTeeth);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"shadow_lift\": %.2f,\n", cfg.beauty.shadowLift);
     out += buf;

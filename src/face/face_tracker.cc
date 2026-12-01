@@ -174,6 +174,11 @@ struct FaceTracker::Impl {
     FaceLandmarks published;
     OneEuro fx[FaceLandmarks::kCount];
     OneEuro fy[FaceLandmarks::kCount];
+    std::array<float, FaceLandmarks::kCount * 2> prevRawPts{};
+    bool hasPrevTrack = false;
+    int framesSinceDetect = 99;
+    int badJumpStreak = 0;
+    float prevBoxX = 0.0f, prevBoxY = 0.0f, prevBoxW = 0.0f, prevBoxH = 0.0f;
     uint64_t lastPublishedSeq = 0;
     double lastFadeMs = 0.0;
     bool diagDone = false;
@@ -306,216 +311,199 @@ bool FaceTracker::Impl::RunOnce(const uint8_t* bgra, int w, int h, int stride, u
         }
     }
 
-    // ---------------- 1. YuNet on a letterboxed 640x640 ----------------
-    static std::vector<float> detBuf;
-    const Letterbox lb = FillLetterbox(bgra, w, h, stride, 640, 640, detBuf);
-    if (getenv("DUMP_DET") && !dumpDone) {
-        dumpDone = true;
-        const size_t pl = 640u * 640u;
-        std::vector<uint8_t> img(640 * 640 * 3);
-        for (size_t p = 0; p < pl; ++p) {
-            img[p * 3 + 0] = (uint8_t)std::min(255.0f, detBuf[p] * 255.0f);
-            img[p * 3 + 1] = (uint8_t)std::min(255.0f, detBuf[pl + p] * 255.0f);
-            img[p * 3 + 2] = (uint8_t)std::min(255.0f, detBuf[2 * pl + p] * 255.0f);
-        }
-        FILE* fp = nullptr;
-        if (fopen_s(&fp, "det_input.bmp", "wb") == 0 && fp) {
-            const int rowBytes = (640 * 3 + 3) & ~3;
-            const uint32_t dataSize = (uint32_t)rowBytes * 640;
-            uint8_t hdr[54] = {0};
-            hdr[0] = (uint8_t)(0x42); hdr[1] = (uint8_t)0x4D;
-            const uint32_t fileSize = 54 + dataSize;
-            memcpy(hdr + 2, &fileSize, 4);
-            const uint32_t off = 54;
-            memcpy(hdr + 10, &off, 4);
-            const uint32_t biSize = 40;
-            memcpy(hdr + 14, &biSize, 4);
-            const int32_t bw = 640, bh = 640;
-            memcpy(hdr + 18, &bw, 4);
-            memcpy(hdr + 22, &bh, 4);
-            const uint16_t planes = 1, bpp = 24;
-            memcpy(hdr + 26, &planes, 2);
-            memcpy(hdr + 28, &bpp, 2);
-            memcpy(hdr + 34, &dataSize, 4);
-            fwrite(hdr, 1, 54, fp);
-            std::vector<uint8_t> row(rowBytes, 0);
-            for (int y = 639; y >= 0; --y) {
-                for (int x = 0; x < 640; ++x) {
-                    row[x * 3 + 0] = img[((size_t)y * 640 + x) * 3 + 2];  // B
-                    row[x * 3 + 1] = img[((size_t)y * 640 + x) * 3 + 1];  // G
-                    row[x * 3 + 2] = img[((size_t)y * 640 + x) * 3 + 0];  // R
-                }
-                fwrite(row.data(), 1, rowBytes, fp);
+    // ---------------- 1. YuNet detection OR fast previous-ROI tracking ----------------
+    // YuNet costs ~20 ms while FaceMesh costs ~14 ms. Once we have a clean lock,
+    // reuse the previous landmark bounding box as ROI for 4 frames and only
+    // re-run YuNet every 5th frame (or immediately upon loss/jump), cutting
+    // steady-state inference roughly in half.
+    float fx0 = 0.0f, fy0 = 0.0f, fw = 0.0f, fh = 0.0f;
+    bool usedRoiTrack = false;
+    double tDetMs = 0.0;
+    FaceBox best;
+
+    const bool canReuseRoi =
+        hasPrevTrack && framesSinceDetect < 5 && !getenv("YUNET_PROBE") && !getenv("DUMP_DET") &&
+        !getenv("DUMP_CLS") && !getenv("YUNET_RAW") && prevBoxW > 0.04f && prevBoxH > 0.04f;
+
+    if (canReuseRoi) {
+        fx0 = prevBoxX;
+        fy0 = prevBoxY;
+        fw = prevBoxW;
+        fh = prevBoxH;
+        usedRoiTrack = true;
+        ++framesSinceDetect;
+    } else {
+        static std::vector<float> detBuf;
+        const Letterbox lb = FillLetterbox(bgra, w, h, stride, 640, 640, detBuf);
+        (void)lb;
+        if (getenv("DUMP_DET") && !dumpDone) {
+            dumpDone = true;
+            const size_t pl = 640u * 640u;
+            std::vector<uint8_t> img(640 * 640 * 3);
+            for (size_t p = 0; p < pl; ++p) {
+                img[p * 3 + 0] = (uint8_t)std::min(255.0f, detBuf[p] * 255.0f);
+                img[p * 3 + 1] = (uint8_t)std::min(255.0f, detBuf[pl + p] * 255.0f);
+                img[p * 3 + 2] = (uint8_t)std::min(255.0f, detBuf[2 * pl + p] * 255.0f);
             }
-            fclose(fp);
-        }
-    }
-
-    std::vector<int64_t> detDims = {1, 3, 640, 640};
-    Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-    Ort::Value detIn = Ort::Value::CreateTensor<float>(mem, detBuf.data(), detBuf.size(),
-                                                       detDims.data(), detDims.size());
-    std::vector<const char*> inNames, outNames;
-    for (auto& s : detInNames) inNames.push_back(s.c_str());
-    for (auto& s : detOutNames) outNames.push_back(s.c_str());
-    const double tDet0 = NowMs();
-    auto detOuts = det->Run(Ort::RunOptions{nullptr}, inNames.data(), &detIn, 1, outNames.data(),
-                            outNames.size());
-
-    const double tDetMs = NowMs() - tDet0;
-    // Index the 12 outputs by "<kind>_<stride>" once.
-    auto find = [&](const char* want) -> int {
-        for (size_t i = 0; i < detOutNames.size(); ++i)
-            if (detOutNames[i] == want) return (int)i;
-        return -1;
-    };
-
-    float top1Cls = 0.0f; int top1Stride = 0, top1R = 0, top1C = 0; float top1Box[4] = {0};
-    if (getenv("DUMP_CLS") && !clsDumpDone) {
-        clsDumpDone = true;
-        const int ic8 = find("cls_8"), ik8 = find("kps_8");
-        if (ic8 >= 0 && ik8 >= 0) {
-            const float* c8 = detOuts[ic8].GetTensorMutableData<float>();
-            const float* k8 = detOuts[ik8].GetTensorMutableData<float>();
-            int bi = 0;
-            for (int i = 1; i < 80 * 80; ++i) if (c8[i] > c8[bi]) bi = i;
-            Logf("[cls] hot cell row=%d col=%d cls=%.3f kps=%.3f,%.3f %.3f,%.3f %.3f,%.3f", bi / 80,
-                 bi % 80, c8[bi], k8[bi*10+0], k8[bi*10+1], k8[bi*10+2], k8[bi*10+3], k8[bi*10+4],
-                 k8[bi*10+5]);
             FILE* fp = nullptr;
-            if (fopen_s(&fp, "cls8.bmp", "wb") == 0 && fp) {
-                const int W8 = 80 * 6, rowBytes = (W8 * 3 + 3) & ~3;
-                const uint32_t dataSize = (uint32_t)rowBytes * W8;
-                uint8_t hdr[54] = {};
-                hdr[0] = 0x42; hdr[1] = 0x4D;
+            if (fopen_s(&fp, "det_input.bmp", "wb") == 0 && fp) {
+                const int rowBytes = (640 * 3 + 3) & ~3;
+                const uint32_t dataSize = (uint32_t)rowBytes * 640;
+                uint8_t hdr[54] = {0};
+                hdr[0] = (uint8_t)(0x42); hdr[1] = (uint8_t)0x4D;
                 const uint32_t fileSize = 54 + dataSize;
                 memcpy(hdr + 2, &fileSize, 4);
-                const uint32_t off2 = 54;
-                memcpy(hdr + 10, &off2, 4);
-                const uint32_t bs = 40;
-                memcpy(hdr + 14, &bs, 4);
-                memcpy(hdr + 18, &W8, 4);
-                memcpy(hdr + 22, &W8, 4);
-                const uint16_t pl2 = 1, bp2 = 24;
-                memcpy(hdr + 26, &pl2, 2);
-                memcpy(hdr + 28, &bp2, 2);
+                const uint32_t off = 54;
+                memcpy(hdr + 10, &off, 4);
+                const uint32_t biSize = 40;
+                memcpy(hdr + 14, &biSize, 4);
+                const int32_t bw = 640, bh = 640;
+                memcpy(hdr + 18, &bw, 4);
+                memcpy(hdr + 22, &bh, 4);
+                const uint16_t planes = 1, bpp = 24;
+                memcpy(hdr + 26, &planes, 2);
+                memcpy(hdr + 28, &bpp, 2);
                 memcpy(hdr + 34, &dataSize, 4);
                 fwrite(hdr, 1, 54, fp);
-                std::vector<uint8_t> row2(rowBytes, 0);
-                for (int y = W8 - 1; y >= 0; --y) {
-                    for (int x = 0; x < W8; ++x) {
-                        const float v = c8[(y / 6) * 80 + (x / 6)];
-                        const uint8_t g = (uint8_t)std::min(255.0f, v * 255.0f);
-                        row2[x * 3 + 0] = g; row2[x * 3 + 1] = g; row2[x * 3 + 2] = g;
+                std::vector<uint8_t> row(rowBytes, 0);
+                for (int y = 639; y >= 0; --y) {
+                    for (int x = 0; x < 640; ++x) {
+                        row[x * 3 + 0] = img[((size_t)y * 640 + x) * 3 + 2];  // B
+                        row[x * 3 + 1] = img[((size_t)y * 640 + x) * 3 + 1];  // G
+                        row[x * 3 + 2] = img[((size_t)y * 640 + x) * 3 + 0];  // R
                     }
-                    fwrite(row2.data(), 1, rowBytes, fp);
+                    fwrite(row.data(), 1, rowBytes, fp);
                 }
                 fclose(fp);
             }
         }
-    }
 
-    FaceBox best;
-    for (int st : {8, 16, 32}) {
-        char nmCls[16], nmObj[16], nmBox[16];
-        std::snprintf(nmCls, sizeof(nmCls), "cls_%d", st);
-        std::snprintf(nmObj, sizeof(nmObj), "obj_%d", st);
-        std::snprintf(nmBox, sizeof(nmBox), "bbox_%d", st);
-        const int ic = find(nmCls), io = find(nmObj), ib = find(nmBox);
-        if (ic < 0 || io < 0 || ib < 0) continue;
-        const float* cls = detOuts[ic].GetTensorMutableData<float>();
-        const float* obj = detOuts[io].GetTensorMutableData<float>();
-        const float* box = detOuts[ib].GetTensorMutableData<float>();
-        const int cells = 640 / st;
-        for (int r = 0; r < cells; ++r) {
-            for (int c = 0; c < cells; ++c) {
-                const int i = r * cells + c;
-                // This export's obj_* head stays at ~0 for every cell, so the score is the
-                // classification head alone (measured: cls 0.91 on a real face, 0.02 elsewhere).
-                const float score = cls[i];
-                if (getenv("YUNET_RAW") && score > top1Cls) {
-                    top1Cls = score;
-                    top1Stride = st;
-                    top1R = r; top1C = c;
-                    for (int q = 0; q < 4; ++q) top1Box[q] = box[i * 4 + q];
-                }
-                statMaxScore = std::max(statMaxScore, score);
-                if (score < kScoreThreshold || score <= best.score) continue;
-                // OpenCV formula (col + dx) * stride put a 14x20 px box in the corner.
-                const float cx = box[i * 4 + 0] * 640.0f;
-                const float cy = box[i * 4 + 1] * 640.0f;
-                const float bw = box[i * 4 + 2] * 640.0f;
-                const float bh = box[i * 4 + 3] * 640.0f;
-                best.x = cx - bw * 0.5f;
-                best.y = cy - bh * 0.5f;
-                best.w = bw;
-                best.h = bh;
-                best.score = score;
-                {
-                    char nmKps[16];
-                    std::snprintf(nmKps, sizeof(nmKps), "kps_%d", st);
-                    const int ik = find(nmKps);
-                    if (ik >= 0) {
-                        const float* kp = detOuts[ik].GetTensorMutableData<float>();
-                        for (int q = 0; q < 10; ++q) best.kps[q] = kp[i * 10 + q];
+        std::vector<int64_t> detDims = {1, 3, 640, 640};
+        Ort::MemoryInfo memDet = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+        Ort::Value detIn = Ort::Value::CreateTensor<float>(memDet, detBuf.data(), detBuf.size(),
+                                                           detDims.data(), detDims.size());
+        std::vector<const char*> inNames, outNames;
+        for (auto& s : detInNames) inNames.push_back(s.c_str());
+        for (auto& s : detOutNames) outNames.push_back(s.c_str());
+        const double tDet0 = NowMs();
+        auto detOuts = det->Run(Ort::RunOptions{nullptr}, inNames.data(), &detIn, 1, outNames.data(),
+                                outNames.size());
+        tDetMs = NowMs() - tDet0;
+
+        auto find = [&](const char* want) -> int {
+            for (size_t i = 0; i < detOutNames.size(); ++i)
+                if (detOutNames[i] == want) return (int)i;
+            return -1;
+        };
+
+        float top1Cls = 0.0f; int top1Stride = 0, top1R = 0, top1C = 0; float top1Box[4] = {0};
+        if (getenv("DUMP_CLS") && !clsDumpDone) {
+            clsDumpDone = true;
+            const int ic8 = find("cls_8"), ik8 = find("kps_8");
+            if (ic8 >= 0 && ik8 >= 0) {
+                const float* c8 = detOuts[ic8].GetTensorMutableData<float>();
+                const float* k8 = detOuts[ik8].GetTensorMutableData<float>();
+                int bi = 0;
+                for (int i = 1; i < 80 * 80; ++i) if (c8[i] > c8[bi]) bi = i;
+                Logf("[cls] hot cell row=%d col=%d cls=%.3f kps=%.3f,%.3f %.3f,%.3f %.3f,%.3f",
+                     bi / 80, bi % 80, c8[bi], k8[bi*10+0], k8[bi*10+1], k8[bi*10+2], k8[bi*10+3],
+                     k8[bi*10+4], k8[bi*10+5]);
+            }
+        }
+
+        for (int st : {8, 16, 32}) {
+            char nmCls[16], nmObj[16], nmBox[16];
+            std::snprintf(nmCls, sizeof(nmCls), "cls_%d", st);
+            std::snprintf(nmObj, sizeof(nmObj), "obj_%d", st);
+            std::snprintf(nmBox, sizeof(nmBox), "bbox_%d", st);
+            const int ic = find(nmCls), io = find(nmObj), ib = find(nmBox);
+            if (ic < 0 || io < 0 || ib < 0) continue;
+            const float* cls = detOuts[ic].GetTensorMutableData<float>();
+            const float* obj = detOuts[io].GetTensorMutableData<float>();
+            const float* box = detOuts[ib].GetTensorMutableData<float>();
+            const int cells = 640 / st;
+            for (int r = 0; r < cells; ++r) {
+                for (int c = 0; c < cells; ++c) {
+                    const int i = r * cells + c;
+                    const float cVal = std::max(0.0f, std::min(1.0f, cls[i]));
+                    const float oVal = std::max(0.0f, std::min(1.0f, obj[i]));
+                    const float score = std::sqrt(cVal * oVal);
+                    if (getenv("YUNET_RAW") && score > top1Cls) {
+                        top1Cls = score;
+                        top1Stride = st;
+                        top1R = r; top1C = c;
+                        for (int q = 0; q < 4; ++q) top1Box[q] = box[i * 4 + q];
                     }
-                }
-                if (getenv("YUNET_RAW")) {
-                    static int raw = 0;
-                    if (raw < 3) {
-                        ++raw;
-                        Logf("[yunet-raw] stride=%d cell=%d,%d cls=%.3f bbox=%.4f,%.4f,%.4f,%.4f", st, r, c,
-                             cls[i], box[i*4+0], box[i*4+1], box[i*4+2], box[i*4+3]);
-                    }
+                    statMaxScore = std::max(statMaxScore, score);
+                    if (score < kScoreThreshold || score <= best.score) continue;
+                    // Official OpenCV Zoo YuNet (2023mar) anchor-free decode:
+                    //   cx = (col + dx) * stride, cy = (row + dy) * stride
+                    //   bw = exp(dw) * stride,    bh = exp(dh) * stride
+                    const float cx = ((float)c + box[i * 4 + 0]) * (float)st;
+                    const float cy = ((float)r + box[i * 4 + 1]) * (float)st;
+                    const float bw = std::exp(std::max(-4.0f, std::min(6.0f, box[i * 4 + 2]))) * (float)st;
+                    const float bh = std::exp(std::max(-4.0f, std::min(6.0f, box[i * 4 + 3]))) * (float)st;
+                    best.x = cx - bw * 0.5f;
+                    best.y = cy - bh * 0.5f;
+                    best.w = bw;
+                    best.h = bh;
+                    best.score = score;
                 }
             }
         }
+
+        if (getenv("YUNET_RAW")) {
+            Logf("[yunet-top] cls=%.3f stride=%d cell=%d,%d bbox=%.4f,%.4f,%.4f,%.4f", top1Cls,
+                 top1Stride, top1R, top1C, top1Box[0], top1Box[1], top1Box[2], top1Box[3]);
+        }
+        if (best.score <= 0.0f || best.w < 8.0f || best.h < 8.0f) {
+            hasPrevTrack = false;
+            framesSinceDetect = 99;
+            published.valid = false;
+            published.seq = seq;
+            const float a = 1.0f - std::exp(-(float)16.0 / 1000.0f * 8.0f);
+            published.weight += (0.0f - published.weight) * a;
+            lastPublishedSeq = seq;
+            return true;
+        }
+        fx0 = best.x / 640.0f;
+        fy0 = best.y / 640.0f;
+        fw = best.w / 640.0f;
+        fh = best.h / 640.0f;
+        framesSinceDetect = 0;
     }
 
-    if (getenv("YUNET_RAW")) {
-        Logf("[yunet-top] cls=%.3f stride=%d cell=%d,%d bbox=%.4f,%.4f,%.4f,%.4f", top1Cls,
-             top1Stride, top1R, top1C, top1Box[0], top1Box[1], top1Box[2], top1Box[3]);
+    Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    // ---------------- 2. FaceMesh on a true SQUARE pixel ROI ----------------
+    // MediaPipe FaceMesh expects an unstretched square crop (1.5x face box
+    // side in pixels) centred on the face, independent of 16:9 vs 1:1 aspect.
+    const float boxWpx = fw * (float)w;
+    const float boxHpx = fh * (float)h;
+    const float sideF = std::max(48.0f, std::min((float)std::max(w, h),
+                                                 std::max(boxWpx, boxHpx) * 1.50f));
+    const int rw = (int)std::lround(sideF);
+    const int rh = rw;
+    const float centerXpx = (fx0 + fw * 0.5f) * (float)w;
+    const float centerYpx = (fy0 + fh * 0.5f) * (float)h;
+    const float rx = centerXpx - (float)rw * 0.5f;
+    const float ry = centerYpx - (float)rh * 0.5f;
+    if (getenv("FACE_DEBUG")) {
+        static int kk = 0;
+        if (kk < 6) {
+            ++kk;
+            Logf("[roi] track=%d box=%.3f,%.3f %.3fx%.3f crop=%.0f,%.0f %dx%d",
+                 usedRoiTrack ? 1 : 0, fx0, fy0, fw, fh, rx, ry, rw, rh);
+        }
     }
-    if (best.score <= 0.0f || best.w < 8.0f || best.h < 8.0f) {
-        published.valid = false;
-        published.seq = seq;
-        // fade out instead of snapping
-        const float a = 1.0f - std::exp(-(float)16.0 / 1000.0f * 8.0f);
-        published.weight += (0.0f - published.weight) * a;
-        lastPublishedSeq = seq;
-        return true;
-    }
-
-    // letterbox space -> frame normalised
-    // Stretch: x and y have their own scale.
-    const float fx0 = best.x / 640.0f;
-    const float fy0 = best.y / 640.0f;
-    const float fw = best.w / 640.0f;
-    const float fh = best.h / 640.0f;
-    // ---------------- 2. FaceMesh on the face ROI ----------------
-    // ROI from the detector box. YuNet's 5 keypoints come back in a different
-    // (undocumented) space on this export - eyes decode to y=-0.38 - so the crop
-    // is built from the box: the face sits in the upper ~2/3 of a head-and-
-    // shoulders box and is about 0.9x the box width. Verified by dumping the
-    // 256x256 crop (DUMP_ROI=1) against lena.bmp.
-    float sideNorm = std::max(fw, fh * 0.62f) * 0.95f;
-    sideNorm = std::max(0.05f, std::min(sideNorm, 1.0f));
-    const float centerXNorm = fx0 + fw * 0.5f;
-    const float centerYNorm = fy0 + fh * 0.62f;
-    const int rw = std::max(48, (int)std::lround(sideNorm * (float)w));
-    const int rh = std::max(48, (int)std::lround(sideNorm * (float)h));
-    const float rx = std::max(0.0f, std::min(centerXNorm * (float)w - rw * 0.5f, (float)(w - rw)));
-    const float ry = std::max(0.0f, std::min(centerYNorm * (float)h - rh * 0.5f, (float)(h - rh)));
-    if (getenv("FACE_DEBUG")) { static int kk = 0; if (kk < 3) { ++kk; Logf("[roi] side=%.2f center=%.2f,%.2f crop=%.0f,%.0f %dx%d", sideNorm, centerXNorm, centerYNorm, rx, ry, rw, rh); } }
 
     static std::vector<float> meshBuf;
     const int mw = meshW, mh = meshH;
     meshBuf.assign((size_t)mw * mh * 3, 0.0f);
     for (int y = 0; y < mh; ++y) {
-        const int sy = (int)ry + std::min(rh - 1, (int)((y + 0.5f) * rh / (float)mh));
+        const int sy = std::max(0, std::min(h - 1, (int)std::floor(ry + (y + 0.5f) * (float)rh / (float)mh)));
         const uint8_t* row = bgra + (size_t)sy * stride;
         for (int x = 0; x < mw; ++x) {
-            const int sx = (int)rx + std::min(rw - 1, (int)((x + 0.5f) * rw / (float)mw));
+            const int sx = std::max(0, std::min(w - 1, (int)std::floor(rx + (x + 0.5f) * (float)rw / (float)mw)));
             const uint8_t* px = row + (size_t)sx * 4;
             float* d = meshBuf.data() + ((size_t)y * mw + x) * 3;
             d[0] = (float)px[2] / 255.0f;  // MediaPipe: RGB 0..1
@@ -592,59 +580,129 @@ bool FaceTracker::Impl::RunOnce(const uint8_t* bgra, int w, int h, int stride, u
     }
     const float invW = lmScaleX, invH = lmScaleX;
 
-    // Validity from geometry: a real mesh puts nearly all 468 points inside the crop.
+    // Validity from geometry + mesh confidence: a real mesh puts nearly all 468
+    // points inside the crop. When tracking from previous ROI, require a strict
+    // in-crop ratio so drift forces an immediate YuNet re-detect next frame.
     int inside = 0;
     for (int i = 0; i < 468; ++i) {
         const float qx = lm[i * 3] * invW;
         const float qy = lm[i * 3 + 1] * invH;
         if (qx > -0.15f && qx < 1.15f && qy > -0.15f && qy < 1.15f) ++inside;
     }
-    published.valid = inside > 400;
-    published.seq = seq;
+    const bool geomOk = (inside > (usedRoiTrack ? 425 : 400));
 
-    const float target = published.valid ? 1.0f : 0.0f;
-    // 120 ms time constant: no visible pop when detection drops for a frame
-    const float k = 1.0f - std::exp(-(float)(timestamp - lastFadeMs) / 120.0f);
-    published.weight += (target - published.weight) * std::max(0.0f, std::min(1.0f, k));
-    lastFadeMs = timestamp;
-
-    if (published.valid) {
-        // Identity_1 reads like a logit that stays negative even on a good mesh, so
-        // validity is decided by the geometry instead: a real mesh puts nearly all
-        // 468 points inside the crop.
-        int inside = 0;
-        for (int i = 0; i < 468; ++i) {
-            const float qx = lm[i * 3] * invW;
-            const float qy = lm[i * 3 + 1] * invH;
-            if (qx > -0.15f && qx < 1.15f && qy > -0.15f && qy < 1.15f) ++inside;
-        }
-        published.valid = inside > 400;
-        static std::vector<float> rawX(FaceLandmarks::kCount, 0.0f);
+    // Convert raw landmarks to full-frame normalised coordinates first so we can
+    // check jump / occlusion / extreme yaw before touching One-Euro filters.
+    std::array<float, FaceLandmarks::kCount * 2> cand{};
+    float minX = 1.0f, minY = 1.0f, maxX = 0.0f, maxY = 0.0f;
+    const bool swapXY = getenv("FACE_SWAP_XY") != nullptr;
+    if (geomOk) {
         for (int i = 0; i < FaceLandmarks::kCount; ++i) {
-            // Diagnostic: this export may emit (y, x, z). FACE_SWAP_XY flips it.
-            const bool swapXY = getenv("FACE_SWAP_XY") != nullptr;
             const float px = (swapXY ? lm[i * 3 + 1] : lm[i * 3 + 0]) * invW;
             const float py = (swapXY ? lm[i * 3 + 0] : lm[i * 3 + 1]) * invH;
             const float nx = ((float)rx + px * (float)rw) / (float)w;
             const float ny = ((float)ry + py * (float)rh) / (float)h;
+            cand[i * 2 + 0] = nx;
+            cand[i * 2 + 1] = ny;
+            if (nx < minX) minX = nx;
+            if (nx > maxX) maxX = nx;
+            if (ny < minY) minY = ny;
+            if (ny > maxY) maxY = ny;
+        }
+    }
+
+    // Jump / occlusion rejection: compare 8 stable facial anchors against last
+    // accepted frame normalised by inter-ocular distance. Rejects sudden
+    // teleports caused by hands/glasses covering the face.
+    bool accepted = geomOk;
+    if (accepted && hasPrevTrack) {
+        const float dxEye = prevRawPts[263 * 2 + 0] - prevRawPts[33 * 2 + 0];
+        const float dyEye = prevRawPts[263 * 2 + 1] - prevRawPts[33 * 2 + 1];
+        const float iod = std::sqrt(dxEye * dxEye + dyEye * dyEye);
+        static const int kAnchors[8] = {1, 168, 33, 133, 362, 263, 61, 291};
+        float dispSum = 0.0f;
+        for (int id : kAnchors) {
+            const float dx = cand[id * 2 + 0] - prevRawPts[id * 2 + 0];
+            const float dy = cand[id * 2 + 1] - prevRawPts[id * 2 + 1];
+            dispSum += std::sqrt(dx * dx + dy * dy);
+        }
+        const float meanDisp = dispSum / 8.0f;
+        if (iod > 0.02f && meanDisp > 0.45f * iod) {
+            // Sudden jump (hand occlusion / spurious box): hold previous smooth
+            // landmarks for 1 frame and trigger YuNet re-detect next frame.
+            ++badJumpStreak;
+            framesSinceDetect = 99;
+            if (badJumpStreak >= 2) {
+                hasPrevTrack = false;
+                accepted = false;
+            } else {
+                // Softly fade while holding last known position.
+                published.seq = seq;
+                published.weight *= 0.7f;
+                lastPublishedSeq = seq;
+                return true;
+            }
+        } else {
+            badJumpStreak = 0;
+        }
+    } else if (!accepted) {
+        hasPrevTrack = false;
+        framesSinceDetect = 99;
+        badJumpStreak = 0;
+    }
+
+    // Yaw symmetry guard: fade makeup smoothly on extreme side-profile turns so
+    // lipstick/blusher never floats into the background.
+    float yawFactor = 1.0f;
+    if (accepted) {
+        const float noseX = cand[1 * 2 + 0];
+        const float dL = std::fabs(noseX - cand[234 * 2 + 0]);
+        const float dR = std::fabs(cand[454 * 2 + 0] - noseX);
+        const float dMax = std::max(dL, dR);
+        const float sym = (dMax > 0.005f) ? (std::min(dL, dR) / dMax) : 0.0f;
+        // Keep full strength up to ~35-40 deg three-quarter turns (normal
+        // classroom glance at whiteboard); fade smoothly on extreme profiles.
+        yawFactor = std::max(0.0f, std::min(1.0f, (sym - 0.04f) / 0.14f));
+    }
+
+    published.valid = accepted;
+    published.yawFactor = yawFactor;
+    published.seq = seq;
+
+    const float target = accepted ? yawFactor : 0.0f;
+    // 120 ms time constant: no visible pop when detection drops or head turns.
+    const float k = 1.0f - std::exp(-(float)(timestamp - lastFadeMs) / 120.0f);
+    published.weight += (target - published.weight) * std::max(0.0f, std::min(1.0f, k));
+    lastFadeMs = timestamp;
+
+    if (accepted) {
+        prevRawPts = cand;
+        hasPrevTrack = true;
+        prevBoxX = std::max(0.0f, minX);
+        prevBoxY = std::max(0.0f, minY);
+        prevBoxW = std::max(0.01f, std::min(1.0f, maxX) - prevBoxX);
+        prevBoxH = std::max(0.01f, std::min(1.0f, maxY) - prevBoxY);
+
+        for (int i = 0; i < FaceLandmarks::kCount; ++i) {
+            const float nx = cand[i * 2 + 0];
+            const float ny = cand[i * 2 + 1];
             if (nx < 0.0f || nx > 1.0f || ny < 0.0f || ny > 1.0f) ++statBad;
-            rawX[i] = nx;
             published.pts[i * 2 + 0] = fx[i].Filter(nx, timestamp);
             published.pts[i * 2 + 1] = fy[i].Filter(ny, timestamp);
         }
         // jitter probe: x of a few stable points, raw vs filtered
         for (int s = 0; s < 5; ++s) {
             const int pi = kSamplePts[s];
-            rawS[s] += rawX[pi];
-            rawQ[s] += (double)rawX[pi] * rawX[pi];
+            rawS[s] += cand[pi * 2 + 0];
+            rawQ[s] += (double)cand[pi * 2 + 0] * cand[pi * 2 + 0];
             smS[s] += published.pts[pi * 2 + 0];
             smQ[s] += (double)published.pts[pi * 2 + 0] * published.pts[pi * 2 + 0];
         }
         ++jitterN;
-        published.boxX = fx0;
-        published.boxY = fy0;
-        published.boxW = fw;
-        published.boxH = fh;
+        published.boxX = prevBoxX;
+        published.boxY = prevBoxY;
+        published.boxW = prevBoxW;
+        published.boxH = prevBoxH;
         ++statHits;
     } else {
         for (int i = 0; i < FaceLandmarks::kCount; ++i) {

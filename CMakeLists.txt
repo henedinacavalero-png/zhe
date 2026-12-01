@@ -45,6 +45,7 @@ add_executable(beauty_vcam
   src/beauty/cube_lut.cc
   src/beauty/transform_filter.cc
   src/beauty/overlay_filter.cc
+  src/beauty/natural_makeup_filter.cc
   src/beauty/face_warp_filter.cc
   src/beauty/makeup_filter.cc
   src/sender/softcam_sink.cc

@@ -103,18 +103,16 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
     // still holds.
     const bool transformOk = transform_.Init();
     if (!transformOk) Logf("[ENGINE] transform filter unavailable, mirror falls back to CPU");
+    const bool makeupOk = makeup_.Init();
+    if (!makeupOk) Logf("[ENGINE] natural makeup filter unavailable");
     const bool colorOk = color_.Init();
     if (!colorOk) Logf("[ENGINE] color effect unavailable, chain stays classical");
     const bool overlayOk = overlay_.Init();
     if (!overlayOk) Logf("[ENGINE] overlay filter unavailable");
 
-    // Face-shape / makeup filters are BUILT but kept OFF the default chain.
-    // Reason: FaceReshapeFilter's outer contour (3,7,10,...,29) still maps to
-    // the hairline instead of the left ear -> chin -> right ear jaw line, so any
-    // non-zero slim/eye warps the whole picture. Until that mapping is rewritten
-    // the shipped chain stays Source -> Transform -> BeautyFace -> ColorEffect -> Overlay -> Sink,
-    // which cannot distort anything. Re-enable for experiments with
-    // BEAUTY_FACE_FILTERS=1 (chain: reshape -> beauty -> lipstick -> blusher).
+    // Face-shape (reshape) remains off by default until Stage 4 jaw calibration;
+    // geometry-free natural makeup (lips / blush / brightEye / whitenTeeth) sits
+    // directly after BeautyFaceFilter and skips cleanly when all sliders are 0.
     const bool faceFiltersOn = std::getenv("BEAUTY_FACE_FILTERS") != nullptr;
     if (faceFiltersOn) {
         reshape_ = gpupixel::FaceReshapeFilter::Create();
@@ -137,6 +135,13 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
     }
     if (transformOk && transform_.Shared()) {
         transform_.Shared()->AddSink(head);
+    }
+
+    // Natural makeup pass sits after skin smoothing and before colour grading so
+    // lip/cheek shades blend harmoniously with the chosen portrait filter.
+    if (makeupOk && makeup_.Shared()) {
+        tail->AddSink(makeup_.Shared());
+        tail = makeup_.Shared();
     }
 
     // Colour pass sits between the skin smoothing and the final overlay/readback.
@@ -171,6 +176,7 @@ void BeautyEngine::Shutdown() {
     lipstick_.reset();
     blusher_.reset();
     transform_.Shutdown();
+    makeup_.Shutdown();
     color_.Shutdown();
     overlay_.Shutdown();
     beauty_.reset();
@@ -207,6 +213,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     float lipV = params.lipstick;
     float blushV = params.blusher;
     float brightV = params.brightEye;
+    float teethV = params.whitenTeeth;
     float shadowLiftV = params.shadowLift;
     float highlightRollV = params.highlightRoll;
     float faceLightV = params.faceLight;
@@ -224,7 +231,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         brightness = 0.0f;
         sharpen = 0.0f;
         ruddy = 0.0f;
-        slimFaceV = bigEyeV = chinV = noseV = lipV = blushV = brightV = 0.0f;
+        slimFaceV = bigEyeV = chinV = noseV = lipV = blushV = brightV = teethV = 0.0f;
         shadowLiftV = highlightRollV = faceLightV = softGlowV = 0.0f;
         contrastV = vibranceV = warmthV = tintV = 0.0f;
         toneStrengthV = lutStrengthV = 0.0f;
@@ -359,6 +366,20 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     beauty_->SetWhite(MapWhite(white));
     beauty_->SetSharpen(MapSharpen(sharpen));
     if (brightnessActive_) brightness_->setBrightness(brightness);
+
+    // Single-pass exact-polygon natural makeup (lips / blush / brightEye / teeth).
+    // Uses transformed landmarks so zoom / pan / mirror / rotation stay aligned.
+    if (makeup_.Ready()) {
+        makeup_.SetImageSize(in.width, in.height);
+        NaturalMakeupParams mp;
+        mp.lipstick = MapFace(lipV);
+        mp.lipShade = params.lipstickColor;
+        mp.blusher = MapFace(blushV);
+        mp.blushStyle = params.blusherStyle;
+        mp.brightEye = MapFace(brightV);
+        mp.whitenTeeth = MapFace(teethV);
+        makeup_.Update(landmarks_, tp, mp);
+    }
 
     // Colour / light / 3D LUT pass. Slider ranges are mapped here so the shader
     // stays in 0..1 / -1..1 and the UI keeps its friendly 0..10 / -5..5 world.

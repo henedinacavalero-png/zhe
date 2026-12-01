@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "beauty/color_effect_filter.h"
+#include "beauty/natural_makeup_filter.h"
 #include "beauty/overlay_filter.h"
 #include "beauty/transform_filter.h"
 #include "frame.h"
@@ -48,16 +49,19 @@ struct BeautyParams {
     float sharpen = 0.0f;     // 锐化补偿 0..10, only takes effect while smooth > 0
     float ruddy = 0.0f;       // 红润 0..10: warms skin only, neutrals untouched
 
-    // Face-driven parameters. Kept in the struct so config.json and the UI can
-    // round-trip them; the effects themselves are not wired to the GPU yet.
+    // Face-driven parameters. Makeup (lipstick / blusher / brightEye / whitenTeeth)
+    // is wired to NaturalMakeupFilter; reshape (slimFace / bigEye / chin / noseSlim)
+    // stays off by default until Stage 4 calibration.
     float slimFace = 0.0f;    // 瘦脸
     float bigEye = 0.0f;      // 大眼
     float chin = 0.0f;        // 下巴
     float noseSlim = 0.0f;    // 瘦鼻
-    float lipstick = 0.0f;    // 口红
-    int lipstickColor = 0;    // 色号 0..3
-    float blusher = 0.0f;     // 腮红
-    float brightEye = 0.0f;   // 亮眼
+    float lipstick = 0.0f;    // 口红 0..10
+    int lipstickColor = 0;    // 色号 0..5 (见 GetLipShade)
+    float blusher = 0.0f;     // 腮红 0..10
+    int blusherStyle = 0;     // 腮红风格 0..2 (见 BlushStyleNameZh)
+    float brightEye = 0.0f;   // 亮眼 0..10
+    float whitenTeeth = 0.0f; // 亮牙 0..10
 
     // Colour / light / LUT pass (ColorEffectFilter). Geometry-free on purpose.
     float shadowLift = 0.0f;     // 阴影补光 0..10
@@ -130,9 +134,10 @@ private:
     std::shared_ptr<gpupixel::SinkRawData> sink_;
     std::shared_ptr<gpupixel::BeautyFaceFilter> beauty_;
     std::shared_ptr<gpupixel::BrightnessFilter> brightness_;
-    TransformFilter transform_;  // front framing pass (zoom/pan/mirror/flip/rot/4:3)
-    ColorEffectFilter color_;    // portrait light / colour / 3D LUT pass
-    OverlayFilter overlay_;      // tail PNG frame / glow mask / logo pass
+    TransformFilter transform_;       // front framing pass (zoom/pan/mirror/flip/rot/4:3)
+    NaturalMakeupFilter makeup_;      // exact-polygon lips / blush / brightEye / teeth
+    ColorEffectFilter color_;         // portrait light / colour / 3D LUT pass
+    OverlayFilter overlay_;           // tail PNG frame / glow mask / logo pass
     bool brightnessActive_ = true;  // false when the colour pass owns the trim
     std::shared_ptr<gpupixel::FaceReshapeFilter> reshape_;
     std::shared_ptr<gpupixel::LipstickFilter> lipstick_;

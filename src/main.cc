@@ -1742,6 +1742,12 @@ int RunConfigProbe(const std::string& root) {
     a.beauty.white = 2.0f;
     a.beauty.brightness = -0.1f;
     a.beauty.sharpen = 4.0f;
+    a.beauty.lipstick = 5.0f;
+    a.beauty.lipstickColor = 4;
+    a.beauty.blusher = 3.5f;
+    a.beauty.blusherStyle = 2;
+    a.beauty.brightEye = 4.0f;
+    a.beauty.whitenTeeth = 3.0f;
     a.beauty.highlightRoll = 4.5f;
     a.beauty.faceLight = 3.0f;
     a.beauty.contrast = 1.5f;
@@ -1802,6 +1808,12 @@ int RunConfigProbe(const std::string& root) {
     check("white", fabs(b.beauty.white - a.beauty.white) < 0.01f);
     check("brightness", fabs(b.beauty.brightness - a.beauty.brightness) < 0.01f);
     check("sharpen", fabs(b.beauty.sharpen - a.beauty.sharpen) < 0.01f);
+    check("makeup", fabs(b.beauty.lipstick - a.beauty.lipstick) < 0.01f &&
+                        b.beauty.lipstickColor == a.beauty.lipstickColor &&
+                        fabs(b.beauty.blusher - a.beauty.blusher) < 0.01f &&
+                        b.beauty.blusherStyle == a.beauty.blusherStyle &&
+                        fabs(b.beauty.brightEye - a.beauty.brightEye) < 0.01f &&
+                        fabs(b.beauty.whitenTeeth - a.beauty.whitenTeeth) < 0.01f);
     check("highlight_roll", fabs(b.beauty.highlightRoll - a.beauty.highlightRoll) < 0.01f);
     check("face_light", fabs(b.beauty.faceLight - a.beauty.faceLight) < 0.01f);
     check("contrast", fabs(b.beauty.contrast - a.beauty.contrast) < 0.01f);
@@ -2152,18 +2164,26 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Lazy-load FaceTracker: skip ONNX Runtime + model sessions entirely when
-    // no face-geometry/makeup filters are active in the engine (saves startup
-    // time and ~100 MB RAM on classroom iGPU machines).
+    // Truly on-demand async lazy-loading of FaceTracker: zero ONNX load cost at
+    // startup when all face sliders are 0. The first time a user enables any
+    // makeup/reshape slider > 0, a background thread loads ONNX without ever
+    // stalling the UI or virtual camera.
     FaceTracker faceTracker;
-    bool trackerReady = false;
-    if (engine.HasFaceFilters()) {
-        std::string ferr;
-        trackerReady = faceTracker.Init(root + "\\models", ferr);
-        if (!trackerReady) Logf("[FACE] tracker disabled: %s", ferr.c_str());
-    } else {
-        Logf("[FACE] tracker skipped (face filters inactive)");
-    }
+    std::atomic<int> trackerState{0};  // 0=idle 1=loading 2=ready 3=failed
+    std::thread trackerInitThread;
+    auto joinTrackerInit = [&]() {
+        if (trackerInitThread.joinable()) trackerInitThread.join();
+    };
+    struct TrackerCleanupGuard {
+        std::function<void()> fn;
+        ~TrackerCleanupGuard() {
+            if (fn) fn();
+        }
+    } trackerGuard{[&]() {
+        joinTrackerInit();
+        faceTracker.Shutdown();
+    }};
+    Logf("[FACE] tracker lazy-load ready (starts on first makeup/reshape slider)");
 
     auto captureOwned = CreateCaptureSource();
     ICaptureSource& capture = *captureOwned;
@@ -2424,16 +2444,43 @@ int main(int argc, char** argv) {
 
         if (gotFrame) {
             lastLagMs = NowMs() - (double)work.captureTickMs;
-            // Only run the tracker while a face effect is actually on.
+            // Only load & run FaceTracker while a face-driven slider is active.
             const BeautyParams& bp0 = ui.params;
             const bool needFace = bp0.slimFace > 0.01f || bp0.bigEye > 0.01f ||
                                   bp0.chin > 0.01f || bp0.noseSlim > 0.01f ||
                                   bp0.lipstick > 0.01f || bp0.blusher > 0.01f ||
-                                  bp0.brightEye > 0.01f;
-            if (trackerReady) {
-                if (needFace) faceTracker.Submit(work.data.data(), work.width, work.height,
-                                                 work.stride, ++faceSeq);
-                engine.SetLandmarks(faceTracker.Latest());
+                                  bp0.brightEye > 0.01f || bp0.whitenTeeth > 0.01f;
+            if (needFace) {
+                int expected = 0;
+                if (trackerState.compare_exchange_strong(expected, 1)) {
+                    const std::string modelDir = root + "\\models";
+                    trackerInitThread = std::thread([&faceTracker, &trackerState, modelDir]() {
+                        std::string ferr;
+                        if (faceTracker.Init(modelDir, ferr)) {
+                            Logf("[FACE] async lazy-load complete");
+                            trackerState.store(2);
+                        } else {
+                            Logf("[FACE] async lazy-load failed: %s", ferr.c_str());
+                            trackerState.store(3);
+                        }
+                    });
+                }
+            }
+            const int ts = trackerState.load();
+            if (ts == 2 && needFace) {
+                faceTracker.Submit(work.data.data(), work.width, work.height, work.stride,
+                                   ++faceSeq);
+                const FaceLandmarks lm = faceTracker.Latest();
+                engine.SetLandmarks(lm);
+                ui.faceTrackState = (lm.valid && lm.weight > 0.05f) ? 2 : 3;
+            } else {
+                engine.SetLandmarks(FaceLandmarks{});
+                if (!needFace)
+                    ui.faceTrackState = 0;
+                else if (ts == 1)
+                    ui.faceTrackState = 1;
+                else if (ts == 3)
+                    ui.faceTrackState = 4;
             }
             const auto tProc0 = std::chrono::steady_clock::now();
             const bool procOk = engine.Process(work, ui.params);

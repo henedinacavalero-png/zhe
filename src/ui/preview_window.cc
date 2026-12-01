@@ -797,11 +797,18 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             dl->AddText(fontSmall_, 11.5f * S, ImVec2(rMin.x + 8.0f * S, rMin.y + 4.0f * S),
                         colInkDim, rstLbl);
             if (rhit.second) {
-                if (ui.drawer == 1) {
+                if (ui.drawer == 1 && ui.beautySubTab == 0) {
                     ui.params.smooth = 0.0f;
                     ui.params.white = 0.0f;
                     ui.params.sharpen = 0.0f;
                     ui.params.ruddy = 0.0f;
+                } else if (ui.drawer == 1 && ui.beautySubTab == 1) {
+                    ui.params.lipstick = 0.0f;
+                    ui.params.lipstickColor = 0;
+                    ui.params.blusher = 0.0f;
+                    ui.params.blusherStyle = 0;
+                    ui.params.brightEye = 0.0f;
+                    ui.params.whitenTeeth = 0.0f;
                 } else if (ui.drawer == 2 && ui.colorSubTab == 0) {
                     ui.params.toneStyle = 0;
                     ui.params.toneStrength = 0.0f;
@@ -841,14 +848,17 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         dl->AddLine(ImVec2(dx, dy), ImVec2(dx + dw, dy), colLine, 1.0f);
         dy += 12.0f * S;
 
-        // Sub-tabs pinned in header for 滤镜 (drawer 2) & 画面 (drawer 4).
+        // Sub-tabs pinned in header for 美颜 (1), 滤镜 (2) & 画面 (4).
         static int prevDrawer = -1;
         static int prevSubTab = -1;
         int curSubTab = 0;
-        if (ui.drawer == 2 || ui.drawer == 4) {
-            const char* subLabels[2] = {ui.drawer == 2 ? "风格滤镜" : "画面构图",
-                                        ui.drawer == 2 ? "专业调色" : "贴图与遮罩"};
-            int* tabPtr = (ui.drawer == 2) ? &ui.colorSubTab : &ui.frameSubTab;
+        if (ui.drawer == 1 || ui.drawer == 2 || ui.drawer == 4) {
+            const char* subLabels[2] = {
+                ui.drawer == 1 ? "美肤" : (ui.drawer == 2 ? "风格滤镜" : "画面构图"),
+                ui.drawer == 1 ? "淡妆" : (ui.drawer == 2 ? "专业调色" : "贴图与遮罩")};
+            int* tabPtr = (ui.drawer == 1)
+                              ? &ui.beautySubTab
+                              : ((ui.drawer == 2) ? &ui.colorSubTab : &ui.frameSubTab);
             const float tabGap = 6.0f * S;
             const float tabW = (dw - tabGap) * 0.5f;
             const float tabH = 30.0f * S;
@@ -947,12 +957,110 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             cy += 20.0f * S;
         };
 
-        if (ui.drawer == 1) {
+        if (ui.drawer == 1 && ui.beautySubTab == 0) {
             sectionHdr("美肤（双击滑块可归零）");
             slider("##s_smooth", "磨皮", &ui.params.smooth, 0.0f, 10.0f, "%.1f", false);
             slider("##s_white", "美白", &ui.params.white, 0.0f, 10.0f, "%.1f", false);
             slider("##s_sharp", "锐化补偿", &ui.params.sharpen, 0.0f, 10.0f, "%.1f", false);
             slider("##s_ruddy", "红润", &ui.params.ruddy, 0.0f, 10.0f, "%.1f", false);
+        } else if (ui.drawer == 1 && ui.beautySubTab == 1) {
+            // ---- Natural Makeup sub-tab (lips / blush / bright eye / teeth) ----
+            const char* fStatus = "拖动下方任意滑块时自动启用人脸追踪";
+            ImU32 fDot = JellyU32(theme_.inkDim);
+            if (ui.faceTrackState == 1) {
+                fStatus = "正在后台加载人脸模型（不卡画面）…";
+                fDot = JellyU32(theme_.amber);
+            } else if (ui.faceTrackState == 2) {
+                fStatus = "人脸追踪已锁定 · 防抖保护生效中";
+                fDot = JellyU32(theme_.mintB);
+            } else if (ui.faceTrackState == 3) {
+                fStatus = "已启用追踪 · 请正对镜头（遮挡自动淡出）";
+                fDot = JellyU32(theme_.amber);
+            } else if (ui.faceTrackState == 4) {
+                fStatus = "人脸模型加载失败，请检查 models\\ 目录";
+                fDot = IM_COL32(220, 68, 68, 255);
+            }
+            {
+                const ImVec2 pMin(cdx, cy);
+                const ImVec2 pMax(cdx + cdw, cy + 26.0f * S);
+                cdl->AddRectFilled(pMin, pMax, JellyU32(theme_.pillBg), 6.0f * S);
+                cdl->AddCircleFilled(ImVec2(pMin.x + 11.0f * S, (pMin.y + pMax.y) * 0.5f),
+                                     3.5f * S, fDot);
+                cdl->AddText(fontSmall_, 11.5f * S, ImVec2(pMin.x + 20.0f * S, pMin.y + 6.0f * S),
+                             colInkDim, fStatus);
+                cy += 34.0f * S;
+            }
+
+            sectionHdr("口红（精准唇形贴合 · 6 款色号）");
+            slider("##s_lip", "口红浓度", &ui.params.lipstick, 0.0f, 10.0f, "%.1f", false);
+            {
+                const float gGap = 8.0f * S;
+                const float cW = (cdw - gGap) * 0.5f;
+                const float cH = 32.0f * S;
+                for (int i = 0; i < kLipShadeCount; ++i) {
+                    const int col = i % 2, row = i / 2;
+                    const ImVec2 mn(cdx + col * (cW + gGap), cy + row * (cH + gGap));
+                    const ImVec2 mx(mn.x + cW, mn.y + cH);
+                    char id[24];
+                    std::snprintf(id, sizeof(id), "##lipc%d", i);
+                    auto hit = cprobe(id, mn, mx);
+                    const bool sel = (ui.params.lipstickColor == i);
+                    cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 7.0f * S);
+                    cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
+                                 7.0f * S, 0, sel ? 1.5f : 1.0f);
+                    const LipShade& sh = GetLipShade(i);
+                    const ImU32 sw = IM_COL32((int)(sh.r * 255), (int)(sh.g * 255),
+                                              (int)(sh.b * 255), 255);
+                    cdl->AddCircleFilled(ImVec2(mn.x + 14.0f * S, (mn.y + mx.y) * 0.5f), 5.5f * S,
+                                         sw);
+                    cdl->AddText(fontBody_, 12.5f * S, ImVec2(mn.x + 26.0f * S, mn.y + 8.0f * S),
+                                 sel ? colInk : colInkDim, sh.nameZh);
+                    if (hit.second) {
+                        ui.params.lipstickColor = i;
+                        if (ui.params.lipstick < 0.5f) ui.params.lipstick = 4.0f;
+                    }
+                }
+                cy += ((kLipShadeCount + 1) / 2) * (cH + gGap) + 8.0f * S;
+            }
+
+            cdl->AddLine(ImVec2(cdx, cy), ImVec2(cdx + cdw, cy), colLine, 1.0f);
+            cy += 12.0f * S;
+
+            sectionHdr("腮红（肤色门控 · 不染眼镜框）");
+            slider("##s_blush", "腮红浓度", &ui.params.blusher, 0.0f, 10.0f, "%.1f", false);
+            {
+                const float bGap = 6.0f * S;
+                const float bW = (cdw - bGap * 2.0f) / 3.0f;
+                const float bH = 30.0f * S;
+                for (int i = 0; i < kBlushStyleCount; ++i) {
+                    const ImVec2 mn(cdx + i * (bW + bGap), cy);
+                    const ImVec2 mx(mn.x + bW, mn.y + bH);
+                    char id[24];
+                    std::snprintf(id, sizeof(id), "##blst%d", i);
+                    auto hit = cprobe(id, mn, mx);
+                    const bool sel = (ui.params.blusherStyle == i);
+                    cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
+                    cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
+                                 6.0f * S, 0, sel ? 1.5f : 1.0f);
+                    const char* nm = BlushStyleNameZh(i);
+                    const float tw = textW(nm);
+                    cdl->AddText(fontSmall_, 11.5f * S,
+                                 ImVec2(mn.x + (bW - tw) * 0.5f, mn.y + 8.0f * S),
+                                 sel ? colInk : colInkDim, nm);
+                    if (hit.second) {
+                        ui.params.blusherStyle = i;
+                        if (ui.params.blusher < 0.5f) ui.params.blusher = 4.0f;
+                    }
+                }
+                cy += bH + 14.0f * S;
+            }
+
+            cdl->AddLine(ImVec2(cdx, cy), ImVec2(cdx + cdw, cy), colLine, 1.0f);
+            cy += 12.0f * S;
+
+            sectionHdr("眼神与笑容提亮");
+            slider("##s_beye", "亮眼提神", &ui.params.brightEye, 0.0f, 10.0f, "%.1f", false);
+            slider("##s_teeth", "牙齿美白", &ui.params.whitenTeeth, 0.0f, 10.0f, "%.1f", false);
         } else if (ui.drawer == 2 && ui.colorSubTab == 0) {
             // ---- Sub-tab 0: 10 built-in styles + .cube 3D LUT library ----
             slider("##s_tonestr", "风格强度", &ui.params.toneStrength, 0.0f, 10.0f, "%.1f",
