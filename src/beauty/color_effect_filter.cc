@@ -71,73 +71,102 @@ const char* kColorEffectFragmentShader = R"(
         return mix(s0, s1, bf);
     }
 
-    vec3 applyTone(vec3 c) {
+    // Photoshop-style Soft Light blend: adds real atmospheric "colour wash /
+    // filter mask" depth rather than flat linear channel scaling.
+    vec3 blendSoftLight(vec3 base, vec3 blend) {
+        vec3 d = mix(sqrt(max(base, vec3(0.0001))),
+                     ((16.0 * base - 12.0) * base + 4.0) * base,
+                     step(base, vec3(0.25)));
+        return mix(base - (1.0 - 2.0 * blend) * base * (1.0 - base),
+                   base + (2.0 * blend - 1.0) * (d - base),
+                   step(vec3(0.5), blend));
+    }
+
+    vec3 blendScreen(vec3 base, vec3 blend) {
+        return 1.0 - (1.0 - base) * (1.0 - blend);
+    }
+
+    vec3 applyTone(vec3 c, vec2 uv) {
         if (toneStyle == 0 || toneStrength <= 0.001) return c;
 
-        vec3 graded = c;
-        float sat = 1.05;
+        float l = dot(c, vec3(0.299, 0.587, 0.114));
+        float sh = (1.0 - l) * (1.0 - l);
+        float hi = l * l;
+        float mid = 4.0 * l * (1.0 - l);
+        vec2 dv = (uv - vec2(0.5, 0.5)) * vec2(1.0, 0.85);
+        float edge = clamp(dot(dv, dv) * 2.2, 0.0, 1.0);
+
+        vec3 g = c;
         if (toneStyle == 1) {
-            // 清透冷白: clean cool white, de-yellow skin
-            graded = vec3(c.r * 0.99, c.g * 1.005, c.b * 1.035);
-            graded = softCurve(graded, 0.6);
-            sat = 1.06;
+            // 1 清透冷白: bright airy cool-white skin, strong de-yellow, ice-blue soft-light wash
+            g = pow(max(c, vec3(0.0001)), vec3(0.92, 0.90, 0.85));
+            g = blendSoftLight(g, vec3(0.46, 0.54, 0.68));
+            g = g + vec3(-0.01, 0.02, 0.06) * sh + vec3(0.03);
+            float gl = dot(g, vec3(0.299, 0.587, 0.114));
+            g = mix(vec3(gl), g, 1.08);
         } else if (toneStyle == 2) {
-            // 暖光粉嫩: soft rosy warm midtones
-            graded = vec3(c.r * 1.045, c.g * 0.995, c.b * 0.985);
-            graded = softCurve(graded, 0.5);
-            sat = 1.06;
+            // 2 暖光粉嫩: rosy pink-peach studio wash + bright luminous screen glow
+            g = pow(max(c, vec3(0.0001)), vec3(0.88, 0.94, 0.95));
+            g = blendSoftLight(g, vec3(0.68, 0.50, 0.56));
+            g = blendScreen(g, vec3(0.08, 0.03, 0.05) * (0.4 + 0.6 * mid));
+            float gl = dot(g, vec3(0.299, 0.587, 0.114));
+            g = mix(vec3(gl), g, 1.12);
         } else if (toneStyle == 3) {
-            // 高级质感: gentle filmic contrast, slightly restrained saturation
-            graded = softCurve(c, 1.0);
-            float l = dot(graded, vec3(0.299, 0.587, 0.114));
-            graded = mix(vec3(l), graded, 0.92);
-            sat = 0.97;
+            // 3 高级质感: editorial cinema contrast, cool slate shadows, restrained luxury tone + vignette
+            g = softCurve(c, 1.8);
+            float gl = dot(g, vec3(0.299, 0.587, 0.114));
+            g = mix(vec3(gl), g, 0.72);
+            g = blendSoftLight(g, vec3(0.44, 0.48, 0.56));
+            g += vec3(-0.02, 0.00, 0.04) * sh + vec3(0.03, 0.02, 0.00) * hi;
+            g *= (1.0 - edge * 0.22);
         } else if (toneStyle == 4) {
-            // 奶油柔肌: lifted ivory shadows, creamy skin highlights
-            graded = c * 0.94 + vec3(0.055, 0.048, 0.042);
-            graded = vec3(graded.r * 1.02, graded.g * 1.005, graded.b * 0.985);
-            graded = softCurve(graded, 0.35);
-            sat = 0.96;
+            // 4 奶油柔肌: milky pastel lift, soft warm-ivory haze wash (matte fade)
+            g = c * 0.84 + vec3(0.14, 0.125, 0.11);
+            g = blendSoftLight(g, vec3(0.62, 0.57, 0.50));
+            g = blendScreen(g, vec3(0.07, 0.06, 0.05));
+            float gl = dot(g, vec3(0.299, 0.587, 0.114));
+            g = mix(vec3(gl), g, 0.86);
         } else if (toneStyle == 5) {
-            // 日系通透: airy lifted mids, cool cyan-blue shadow wash
-            float l = dot(c, vec3(0.299, 0.587, 0.114));
-            float sh = (1.0 - l) * (1.0 - l);
-            graded = c + vec3(0.015, 0.032, 0.050) * sh + vec3(0.025);
-            graded = softCurve(graded, 0.45);
-            sat = 1.02;
+            // 5 日系通透: unmistakable airy Tokyo cyan-blue film wash + bright clean highlights
+            g = pow(max(c, vec3(0.0001)), vec3(0.95, 0.90, 0.84));
+            g = blendSoftLight(g, vec3(0.40, 0.58, 0.72));
+            g = g * 0.92 + vec3(0.02, 0.08, 0.14) * sh + vec3(0.05, 0.06, 0.07);
+            float gl = dot(g, vec3(0.299, 0.587, 0.114));
+            g = mix(vec3(gl), g, 0.95);
         } else if (toneStyle == 6) {
-            // 元气蜜桃: fresh coral-peach midtone glow
-            float l = dot(c, vec3(0.299, 0.587, 0.114));
-            float mid = 4.0 * l * (1.0 - l);
-            graded = c + vec3(0.055, 0.018, 0.005) * mid;
-            graded = softCurve(graded, 0.55);
-            sat = 1.10;
+            // 6 元气蜜桃: vibrant coral-peach sunlight atmosphere + warm golden-pink mids
+            g = pow(max(c, vec3(0.0001)), vec3(0.86, 0.92, 0.98));
+            g = blendSoftLight(g, vec3(0.76, 0.54, 0.44));
+            g = blendScreen(g, vec3(0.10, 0.04, 0.02) * mid);
+            float gl = dot(g, vec3(0.299, 0.587, 0.114));
+            g = mix(vec3(gl), g, 1.18);
         } else if (toneStyle == 7) {
-            // 法式冷调: matte cool shadows, neutral clean skin
-            float l = dot(c, vec3(0.299, 0.587, 0.114));
-            float sh = clamp(1.0 - l * 1.4, 0.0, 1.0);
-            graded = c * 0.96 + vec3(0.020, 0.025, 0.045) * sh + vec3(0.015);
-            graded = softCurve(graded, 0.75);
-            sat = 0.90;
+            // 7 法式冷调: cool moody blue-lavender matte wash, fashion magazine feel
+            g = c * 0.88 + vec3(0.05, 0.06, 0.12) * sh + vec3(0.04, 0.04, 0.05);
+            g = blendSoftLight(g, vec3(0.42, 0.46, 0.66));
+            g = softCurve(g, 1.4);
+            float gl = dot(g, vec3(0.299, 0.587, 0.114));
+            g = mix(vec3(gl), g, 0.76);
+            g *= (1.0 - edge * 0.18);
         } else if (toneStyle == 8) {
-            // 复古胶片: teal-tinted lifted blacks + warm golden highlights
-            float l = dot(c, vec3(0.299, 0.587, 0.114));
-            vec3 tintShadow = vec3(0.015, 0.035, 0.040) * (1.0 - l);
-            vec3 tintHigh = vec3(0.045, 0.022, -0.015) * (l * l);
-            graded = c * 0.95 + tintShadow + tintHigh + vec3(0.015);
-            graded = softCurve(graded, 0.85);
-            sat = 0.93;
+            // 8 复古胶片: bold Kodak/Fuji teal-and-amber film split-tone + matte blacks + vignette
+            g = c * 0.88 + vec3(0.02, 0.09, 0.10) * sh + vec3(0.14, 0.07, -0.05) * hi + vec3(0.03, 0.025, 0.015);
+            g = blendSoftLight(g, vec3(0.58, 0.52, 0.40));
+            g = softCurve(g, 1.5);
+            float gl = dot(g, vec3(0.299, 0.587, 0.114));
+            g = mix(vec3(gl), g, 0.88);
+            g *= (1.0 - edge * 0.28);
         } else {
-            // 清晰课堂 (9): crisp anti-haze clarity, controlled highlights, clean skin
-            graded = (c - vec3(0.5)) * 1.08 + vec3(0.5);
-            graded = vec3(graded.r * 1.005, graded.g * 1.005, graded.b * 1.015);
-            graded = graded - 0.04 * graded * graded * graded;
-            sat = 1.04;
+            // 9 清晰课堂: crisp high-clarity studio dehaze + bright neutral skin + anti-glare highlights
+            g = (c - vec3(0.46)) * 1.24 + vec3(0.50);
+            g = clamp(g, 0.0, 1.0);
+            g = blendSoftLight(g, vec3(0.52, 0.54, 0.58));
+            g -= vec3(0.10) * hi * hi;
+            float gl = dot(g, vec3(0.299, 0.587, 0.114));
+            g = mix(vec3(gl), g, 1.12);
         }
 
-        float lum = dot(graded, vec3(0.299, 0.587, 0.114));
-        graded = mix(vec3(lum), graded, mix(1.0, sat, toneStrength));
-        return mix(c, clamp(graded, 0.0, 1.0), toneStrength);
+        return mix(c, clamp(g, 0.0, 1.0), toneStrength);
     }
 
     void main() {
@@ -151,8 +180,8 @@ const char* kColorEffectFragmentShader = R"(
             base.b = clamp(base.b - base.b * w * 0.1066667, 0.0, 1.0);
         }
 
-        // ---- 1. built-in portrait style grade ----
-        vec3 c = applyTone(base);
+        // ---- 1. built-in portrait style grade (split-tone + soft-light wash) ----
+        vec3 c = applyTone(base, textureCoordinate);
 
         // ---- 1b. custom .cube 3D LUT ----
         if (lutStrength > 0.001 && lutSize >= 2.0) {

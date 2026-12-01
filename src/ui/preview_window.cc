@@ -954,7 +954,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                              sel ? colInk : colInkDim, ToneStyleNameZh(i));
                 if (hit.second) {
                     ui.params.toneStyle = i;
-                    if (i != 0 && ui.params.toneStrength < 1.0f) ui.params.toneStrength = 4.0f;
+                    if (i != 0 && ui.params.toneStrength < 1.0f) ui.params.toneStrength = 6.0f;
                     if (i == 0) ui.params.toneStrength = 0.0f;
                 }
             }
