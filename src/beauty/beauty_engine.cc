@@ -101,15 +101,19 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
     // Portrait light / colour pass. Created through the factory inside the
     // GPUPixel context; it never touches geometry, so the no-warp guarantee
     // still holds.
+    const bool transformOk = transform_.Init();
+    if (!transformOk) Logf("[ENGINE] transform filter unavailable, mirror falls back to CPU");
     const bool colorOk = color_.Init();
     if (!colorOk) Logf("[ENGINE] color effect unavailable, chain stays classical");
+    const bool overlayOk = overlay_.Init();
+    if (!overlayOk) Logf("[ENGINE] overlay filter unavailable");
 
     // Face-shape / makeup filters are BUILT but kept OFF the default chain.
     // Reason: FaceReshapeFilter's outer contour (3,7,10,...,29) still maps to
     // the hairline instead of the left ear -> chin -> right ear jaw line, so any
     // non-zero slim/eye warps the whole picture. Until that mapping is rewritten
-    // the shipped chain stays Source -> BeautyFace -> Brightness -> Sink, which
-    // cannot distort anything. Re-enable for experiments with
+    // the shipped chain stays Source -> Transform -> BeautyFace -> ColorEffect -> Overlay -> Sink,
+    // which cannot distort anything. Re-enable for experiments with
     // BEAUTY_FACE_FILTERS=1 (chain: reshape -> beauty -> lipstick -> blusher).
     const bool faceFiltersOn = std::getenv("BEAUTY_FACE_FILTERS") != nullptr;
     if (faceFiltersOn) {
@@ -117,33 +121,45 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
         lipstick_ = gpupixel::LipstickFilter::Create();
         blusher_ = gpupixel::BlusherFilter::Create();
     }
-    // Tail of the skin chain, then the colour pass, then the brightness trim.
+    // Head of the skin chain (after optional TransformFilter).
+    std::shared_ptr<gpupixel::Filter> head = beauty_;
     std::shared_ptr<gpupixel::Filter> tail = beauty_;
     if (reshape_ && lipstick_ && blusher_) {
         reshape_->AddSink(beauty_);
         beauty_->AddSink(lipstick_);
         lipstick_->AddSink(blusher_);
+        head = reshape_;
         tail = blusher_;
     } else {
         reshape_.reset();
         lipstick_.reset();
         blusher_.reset();
     }
+    if (transformOk && transform_.Shared()) {
+        transform_.Shared()->AddSink(head);
+    }
 
-    // Colour pass sits between the skin smoothing and the final readback, so
-    // shadow lift / highlight roll / LUT happen after blur (no halos).
+    // Colour pass sits between the skin smoothing and the final overlay/readback.
+    std::shared_ptr<gpupixel::Filter> afterColor;
     if (colorOk && color_.Shared()) {
         // Explicit slot 0: slot 1 is owned by ColorEffectFilter's 3D LUT texture.
         tail->AddSink(color_.Shared(), 0);
-        color_.Shared()->AddSink(sink_);
+        afterColor = color_.Shared();
         brightnessActive_ = false;
     } else {
         tail->AddSink(brightness_);
+        afterColor = brightness_;
         brightnessActive_ = true;
     }
-    // The sink must always be terminated by the last filter, otherwise
-    // SinkRawData::RenderToOutput activates a null framebuffer and faults.
-    if (brightnessActive_) brightness_->AddSink(sink_);
+
+    // Overlay pass sits LAST so logos, borders and light-leak masks are never
+    // blurred by skin smoothing or shifted by colour grades / LUTs.
+    if (overlayOk && overlay_.Shared()) {
+        afterColor->AddSink(overlay_.Shared(), 0);
+        overlay_.Shared()->AddSink(sink_);
+    } else {
+        afterColor->AddSink(sink_);
+    }
 
     inited_ = true;
     return true;
@@ -154,7 +170,9 @@ void BeautyEngine::Shutdown() {
     reshape_.reset();
     lipstick_.reset();
     blusher_.reset();
+    transform_.Shutdown();
     color_.Shutdown();
+    overlay_.Shutdown();
     beauty_.reset();
     brightness_.reset();
     sink_.reset();
@@ -222,15 +240,15 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     const int outStride = in.width * 4;
     const float ruddyMapped = MapRuddy(ruddy);
     const int ruddyFixed = color_.Ready() ? 0 : (int)(ruddyMapped * 256.0f);
-    // Fast path: 32-bit word swizzle (both normal and horizontally mirrored).
-    // At 1080p the byte-wise loop + CPU ruddy division cost ~10 ms on the main
-    // thread whenever any beauty preset or mirror was enabled.
+    // When TransformFilter is active it handles mirror on the GPU, so CPU
+    // conversion always stays on the fastest linear forward 32-bit swizzle.
+    const bool cpuMirror = params.mirror && !transform_.Ready();
     auto swizzle32 = [](uint32_t p) -> uint32_t {
         return ((p & 0x00FF0000u) >> 16) | (p & 0x0000FF00u) | ((p & 0x000000FFu) << 16) |
                (p & 0xFF000000u);
     };
     if (ruddyFixed == 0) {
-        if (!params.mirror) {
+        if (!cpuMirror) {
             for (int y = 0; y < in.height; ++y) {
                 const uint8_t* s = in.data.data() + (size_t)y * in.stride;
                 uint8_t* d = rgbaScratch_.data() + (size_t)y * outStride;
@@ -297,7 +315,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         for (int y = 0; y < in.height; ++y) {
             const uint8_t* srcRow = in.data.data() + (size_t)y * in.stride;
             uint8_t* dst = rgbaScratch_.data() + (size_t)y * outStride;
-            if (params.mirror) {
+            if (cpuMirror) {
                 for (int x = 0; x < in.width; ++x) {
                     const uint8_t* s = srcRow + (size_t)(in.width - 1 - x) * 4;
                     uint8_t* d = dst + (size_t)x * 4;
@@ -319,6 +337,22 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
                 }
             }
         }
+    }
+
+    // Front framing pass (zoom / pan / mirror / flip / rotation / 4:3).
+    // Kept active during `bypass` so "hold to compare" compares beauty ON vs OFF
+    // at the exact same framing without violently jumping zoom/mirror.
+    TransformParams tp;
+    tp.zoom = params.zoom < 1.0f ? 1.0f : (params.zoom > 2.0f ? 2.0f : params.zoom);
+    tp.panX = params.panX < -1.0f ? -1.0f : (params.panX > 1.0f ? 1.0f : params.panX);
+    tp.panY = params.panY < -1.0f ? -1.0f : (params.panY > 1.0f ? 1.0f : params.panY);
+    tp.mirror = params.mirror;
+    tp.flipV = params.flipV;
+    tp.rotation = params.rotation & 3;
+    tp.crop43 = params.crop43;
+    if (transform_.Ready()) {
+        transform_.SetImageSize(in.width, in.height);
+        transform_.SetParams(tp);
     }
 
     beauty_->SetBlurAlpha(MapSmooth(smooth));
@@ -350,6 +384,22 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         gp.toneStrength = Clamp01(toneStrengthV / 10.0f);
         gp.lutStrength = (lutOk && color_.HasLoadedLut()) ? Clamp01(lutStrengthV / 10.0f) : 0.0f;
         color_.SetGrade(gp);
+    }
+
+    // Tail overlay pass (PNG borders, glow masks, logos). Zeroed during bypass
+    // so "hold to compare" always shows the true clean camera picture.
+    if (overlay_.Ready()) {
+        overlay_.SetImageSize(in.width, in.height);
+        const bool ovOk = overlay_.SetOverlayFile(params.overlayPath);
+        OverlayParams op;
+        op.mode = (params.overlayMode >= 0 && params.overlayMode < kOverlayModeCount)
+                      ? params.overlayMode
+                      : 0;
+        op.blendMode = params.overlayBlend == 1 ? 1 : 0;
+        op.opacity = (params.bypass || !ovOk) ? 0.0f : Clamp01(params.overlayOpacity / 10.0f);
+        op.scale = params.overlayScale;
+        op.margin = params.overlayMargin;
+        overlay_.SetParams(op);
     }
 
     // ---- 468 landmarks -> GPUPixel's 111-point mesh ----
@@ -457,13 +507,16 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         lastError_ = "SourceImage::CreateFromBuffer failed";
         return false;
     }
-    if (reshape_)
+    if (transform_.Ready())
+        src->AddSink(transform_.Shared());
+    else if (reshape_)
         src->AddSink(reshape_);
     else
         src->AddSink(beauty_);
-    // Feed slot 1 of ColorEffectFilter (the cached 3D LUT texture) before
-    // firing slot 0 so GPUPixel's multi-input sink marks ready on this frame.
+    // Feed secondary texture slots (LUT + Overlay) before firing slot 0 so
+    // GPUPixel's multi-input sinks mark ready on this frame.
     if (color_.Ready()) color_.RenderLutInput();
+    if (overlay_.Ready()) overlay_.RenderOverlayInput();
     src->Render();
 
     const uint8_t* out = sink_->GetRgbaBuffer();

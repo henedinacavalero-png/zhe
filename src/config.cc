@@ -338,6 +338,22 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     GetString(json, "lut_path", cfg.beauty.lutPath);
     GetFloat(json, "lut_strength", cfg.beauty.lutStrength);
 
+    // Framing / transform pass
+    GetFloat(json, "zoom", cfg.beauty.zoom);
+    GetFloat(json, "pan_x", cfg.beauty.panX);
+    GetFloat(json, "pan_y", cfg.beauty.panY);
+    GetBool(json, "flip_v", cfg.beauty.flipV);
+    GetInt(json, "rotation", cfg.beauty.rotation);
+    GetBool(json, "crop_43", cfg.beauty.crop43);
+
+    // Overlay / PNG border & mask pass
+    GetString(json, "overlay_path", cfg.beauty.overlayPath);
+    GetInt(json, "overlay_mode", cfg.beauty.overlayMode);
+    GetInt(json, "overlay_blend", cfg.beauty.overlayBlend);
+    GetFloat(json, "overlay_opacity", cfg.beauty.overlayOpacity);
+    GetFloat(json, "overlay_scale", cfg.beauty.overlayScale);
+    GetFloat(json, "overlay_margin", cfg.beauty.overlayMargin);
+
     GetBool(json, "mirror", cfg.beauty.mirror);
     GetString(json, "preset", cfg.preset);
     GetBool(json, "push", cfg.push);
@@ -391,6 +407,21 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     clampSigned(cfg.beauty.tint);
     if (cfg.beauty.toneStyle < 0) cfg.beauty.toneStyle = 0;
     if (cfg.beauty.toneStyle >= kToneStyleCount) cfg.beauty.toneStyle = 0;
+    if (cfg.beauty.zoom < 1.0f) cfg.beauty.zoom = 1.0f;
+    if (cfg.beauty.zoom > 2.0f) cfg.beauty.zoom = 2.0f;
+    if (cfg.beauty.panX < -1.0f) cfg.beauty.panX = -1.0f;
+    if (cfg.beauty.panX > 1.0f) cfg.beauty.panX = 1.0f;
+    if (cfg.beauty.panY < -1.0f) cfg.beauty.panY = -1.0f;
+    if (cfg.beauty.panY > 1.0f) cfg.beauty.panY = 1.0f;
+    cfg.beauty.rotation = cfg.beauty.rotation & 3;
+    if (cfg.beauty.overlayMode < 0 || cfg.beauty.overlayMode >= kOverlayModeCount)
+        cfg.beauty.overlayMode = 0;
+    cfg.beauty.overlayBlend = (cfg.beauty.overlayBlend == 1) ? 1 : 0;
+    clamp01(cfg.beauty.overlayOpacity);
+    if (cfg.beauty.overlayScale < 0.05f) cfg.beauty.overlayScale = 0.05f;
+    if (cfg.beauty.overlayScale > 0.60f) cfg.beauty.overlayScale = 0.60f;
+    if (cfg.beauty.overlayMargin < 0.0f) cfg.beauty.overlayMargin = 0.0f;
+    if (cfg.beauty.overlayMargin > 0.12f) cfg.beauty.overlayMargin = 0.12f;
     return true;
 }
 
@@ -457,6 +488,31 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     sprintf_s(buf, sizeof(buf), "  \"lut_path\": \"%s\",\n", EscapeJson(cfg.beauty.lutPath).c_str());
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"lut_strength\": %.2f,\n", cfg.beauty.lutStrength);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"zoom\": %.2f,\n", cfg.beauty.zoom);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"pan_x\": %.2f,\n", cfg.beauty.panX);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"pan_y\": %.2f,\n", cfg.beauty.panY);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"flip_v\": %s,\n", cfg.beauty.flipV ? "true" : "false");
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"rotation\": %d,\n", cfg.beauty.rotation & 3);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"crop_43\": %s,\n", cfg.beauty.crop43 ? "true" : "false");
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"overlay_path\": \"%s\",\n",
+              EscapeJson(cfg.beauty.overlayPath).c_str());
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"overlay_mode\": %d,\n", cfg.beauty.overlayMode);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"overlay_blend\": %d,\n", cfg.beauty.overlayBlend);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"overlay_opacity\": %.2f,\n", cfg.beauty.overlayOpacity);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"overlay_scale\": %.3f,\n", cfg.beauty.overlayScale);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"overlay_margin\": %.3f,\n", cfg.beauty.overlayMargin);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"mirror\": %s,\n", cfg.beauty.mirror ? "true" : "false");
     out += buf;

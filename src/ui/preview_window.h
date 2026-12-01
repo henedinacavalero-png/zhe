@@ -20,6 +20,7 @@
 
 #include "beauty/beauty_engine.h"
 #include "beauty/cube_lut.h"
+#include "beauty/overlay_filter.h"
 #include "capture/camera_props.h"
 #include "ui/ui_theme.h"
 
@@ -37,11 +38,16 @@ struct UiState {
     CameraProps* props = nullptr;   // hardware controls of the live camera (may be null)
 
     // --- minimal layout state ---
-    int drawer = 0;          // 0 = collapsed, 1 美颜, 2 滤镜, 3 基础
+    int drawer = 0;          // 0 = collapsed, 1 美颜, 2 滤镜, 3 基础, 4 画面
     int colorSubTab = 0;     // 0 = 风格滤镜, 1 = 专业调色
+    int frameSubTab = 0;     // 0 = 构图, 1 = 贴图与遮罩
+    bool showGrid = false;   // preview-only rule-of-thirds overlay (never sent to Softcam)
     std::vector<LutEntry> luts;
     bool lutRefreshRequested = false;
     bool lutImportRequested = false;
+    std::vector<OverlayEntry> overlays;
+    bool overlayRefreshRequested = false;
+    bool overlayImportRequested = false;
     int outW = 0;            // engine output size, shown in the status pill
     int outH = 0;
     float fps = 0.0f;

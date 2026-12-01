@@ -43,6 +43,8 @@ add_executable(beauty_vcam
   src/beauty/beauty_engine.cc
   src/beauty/color_effect_filter.cc
   src/beauty/cube_lut.cc
+  src/beauty/transform_filter.cc
+  src/beauty/overlay_filter.cc
   src/beauty/face_warp_filter.cc
   src/beauty/makeup_filter.cc
   src/sender/softcam_sink.cc
@@ -83,7 +85,7 @@ target_link_libraries(beauty_vcam PRIVATE
   "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/lib/onnxruntime.lib"
   d3d11 dxgi d3dcompiler quartz strmiids
   mfplat mfreadwrite mfuuid mf psapi strmiids
-  ole32 oleaut32 shlwapi user32 gdi32 comdlg32 delayimp dbghelp)
+  ole32 oleaut32 shlwapi user32 gdi32 comdlg32 windowscodecs delayimp dbghelp)
 
 # runtime assets: gpupixel.dll, softcam.dll and the res/ lookup textures
 add_custom_command(TARGET beauty_vcam POST_BUILD
@@ -103,7 +105,9 @@ add_custom_command(TARGET beauty_vcam POST_BUILD
           "${CMAKE_SOURCE_DIR}/models" "$<TARGET_FILE_DIR:beauty_vcam>/models"
   COMMAND ${CMAKE_COMMAND} -E copy_directory
           "${CMAKE_SOURCE_DIR}/luts" "$<TARGET_FILE_DIR:beauty_vcam>/luts"
-  COMMENT "Copying gpupixel.dll, softcam.dll, res/, onnxruntime.dll, models/ and luts/ next to beauty_vcam.exe")
+  COMMAND ${CMAKE_COMMAND} -E copy_directory
+          "${CMAKE_SOURCE_DIR}/overlays" "$<TARGET_FILE_DIR:beauty_vcam>/overlays"
+  COMMENT "Copying gpupixel.dll, softcam.dll, res/, onnxruntime.dll, models/, luts/ and overlays/ next to beauty_vcam.exe")
 
 # Standalone camera driver property-sheet helper. Linked with static CRT (/MT)
 # and GUI subsystem so it lives in dist\tools\ with zero VC redist dependency

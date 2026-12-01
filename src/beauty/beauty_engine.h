@@ -17,6 +17,8 @@
 #include <vector>
 
 #include "beauty/color_effect_filter.h"
+#include "beauty/overlay_filter.h"
+#include "beauty/transform_filter.h"
 #include "frame.h"
 #include "face/face_tracker.h"
 
@@ -71,6 +73,22 @@ struct BeautyParams {
     std::string lutPath;         // 可选自定义 .cube 3D LUT 路径
     float lutStrength = 0.0f;    // .cube LUT 强度 0..10
 
+    // Framing / geometry transform pass (TransformFilter).
+    float zoom = 1.0f;           // 数字变焦 1.0..2.0
+    float panX = 0.0f;           // 水平移位 -1..1
+    float panY = 0.0f;           // 垂直移位 -1..1
+    bool flipV = false;          // 垂直翻转
+    int rotation = 0;            // 0=0° / 1=90° / 2=180° / 3=270°
+    bool crop43 = false;         // 4:3 直播画幅
+
+    // PNG frame / glow mask / logo overlay pass (OverlayFilter).
+    std::string overlayPath;     // 可选透明 PNG / JPG 贴图路径
+    int overlayMode = 0;         // 0 全屏遮罩 / 1 左上 / 2 右上 / 3 左下 / 4 右下
+    int overlayBlend = 0;        // 0 正常透明 / 1 滤色光效
+    float overlayOpacity = 0.0f; // 不透明度 0..10
+    float overlayScale = 0.18f;  // 角标宽度占比 0.05..0.60
+    float overlayMargin = 0.03f; // 角标边距 0..0.12
+
     // "Hold to compare": zero the look parameters for this frame but keep
     // running through the same pipeline, so there is no re-link / stall.
     bool bypass = false;
@@ -112,7 +130,9 @@ private:
     std::shared_ptr<gpupixel::SinkRawData> sink_;
     std::shared_ptr<gpupixel::BeautyFaceFilter> beauty_;
     std::shared_ptr<gpupixel::BrightnessFilter> brightness_;
-    ColorEffectFilter color_;   // portrait light / colour pass
+    TransformFilter transform_;  // front framing pass (zoom/pan/mirror/flip/rot/4:3)
+    ColorEffectFilter color_;    // portrait light / colour / 3D LUT pass
+    OverlayFilter overlay_;      // tail PNG frame / glow mask / logo pass
     bool brightnessActive_ = true;  // false when the colour pass owns the trim
     std::shared_ptr<gpupixel::FaceReshapeFilter> reshape_;
     std::shared_ptr<gpupixel::LipstickFilter> lipstick_;
