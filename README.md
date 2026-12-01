@@ -1,0 +1,79 @@
+# 清颜相机 · beauty_vcam
+
+Windows 上的**美颜虚拟摄像头**：采集本机 USB 摄像头 → GPU 美颜（磨皮 / 美白 / 红润 / 阴影补光 / 柔光 / 色温 / 风格调色）→ 以 **DirectShow 虚拟摄像头** 形式输出，供自研授课软件等第三方程序直接选择使用。
+
+> **仓库里只有源码，没有可执行文件。** 只想用的话，请走下面的「方式一」。
+
+---
+
+## 方式一：只想用（不需要装任何环境）
+
+1. 到 [Releases](../../releases) 下载 **`beauty_vcam_runtime_win64.zip`**
+2. 解压到任意**纯英文路径**（例如 `D:\beauty_vcam`）
+3. 右键 `install.bat` → **以管理员身份运行**（注册虚拟摄像头，只需一次，可随时用 `uninstall.bat` 卸载）
+4. 双击 `beauty_vcam.exe`，在授课软件的摄像头列表里选 **`DirectShow Softcam`**
+
+### 运行环境要求
+
+| 需要 | 说明 |
+|---|---|
+| Windows 10 1809+ / Windows 11 | UCRT 是系统组件 |
+| 显卡驱动正常 | 美颜走 OpenGL，全新装机只有「Microsoft 基本显示适配器」时可能起不来 |
+| 管理员权限（仅首次） | 虚拟摄像头是 COM 组件，注册必须提权 |
+
+**不需要**：.NET、VC++ 可再发行包、Python、Node、任何联网下载。
+MSVC 运行库（`msvcp140*.dll`、`vcruntime140*.dll`）和两个 ONNX 模型（4.6 MB）都已在包内。
+
+---
+
+## 方式二：要改代码
+
+需要 **VS 2022 C++ 工具链 + CMake**，详细步骤见 **[docs/BUILD_FROM_SOURCE.md](docs/BUILD_FROM_SOURCE.md)**。
+
+```powershell
+# 概览（完整说明见文档）
+git clone https://github.com/henedinacavalero-png/zhe.git beauty_vcam
+cd beauty_vcam
+powershell -ExecutionPolicy Bypass -File scripts\fetch_models.ps1   # 下载 ONNX Runtime + 模型
+# 按 PINS.txt 克隆 gpupixel / softcam 到 third_party\
+scripts\build_softcam.bat    # x64 + x86 虚拟摄像头
+scripts\build_app.bat        # 主程序
+scripts\make_dist.bat        # 打绿色包
+```
+
+---
+
+## 仓库结构
+
+| 目录 | 内容 |
+|---|---|
+| `src/` | 全部源码：采集（MF）、人脸（ONNX 468 点）、美颜（GPUPixel + 自研滤镜）、推流（Softcam）、UI（ImGui/D3D11） |
+| `models/` | YuNet 人脸检测 + MediaPipe 468 点关键点（ONNX，随仓库提供） |
+| `scripts/` | 构建、依赖获取、注册、打包、验收脚本 |
+| `docs/` | 交接文档、踩坑记录、本项目的已知限制 |
+| `third_party/` | 第三方依赖的 commit 记录（源码不入库，见 `PINS.txt`） |
+
+---
+
+## 当前能力
+
+- 1080p @ 30fps，端到端延迟约 36 ms
+- 美肤：磨皮 / 美白 / 锐化补偿 / 红润 / 亮度
+- 光影：阴影补光 / 柔光美肤 / 色温 / 4 套风格调色（清透冷白、暖光粉嫩、高级质感）
+- 淡妆：口红（GPUPixel 原生贴图唇形）/ 腮红
+- 4 套一键预设、按摄像头名记住硬件参数
+
+## 已知限制
+
+- **瘦脸 / 大眼当前默认关闭**（外轮廓映射标定未完成，开着会把脸拉变形）
+- 虚拟摄像头只有输出分辨率一种格式，个别只接受 640×480 的程序可能连不上
+- 同一时间只能运行一个实例（虚拟摄像头单例）
+- 分辨率 / 帧率改动需重启程序（同进程重开摄像头会黑屏，这是设备特性）
+
+细节见 [docs/AI_BRIEF.md](docs/AI_BRIEF.md) 与 [docs/HANDOVER.md](docs/HANDOVER.md)。
+
+---
+
+## 许可
+
+本项目代码见仓库 `NOTICE.md`。第三方组件：GPUPixel（MIT）、ONNX Runtime（MIT）、YuNet（MIT）、MediaPipe Face Mesh 权重（Apache-2.0）、ImGui（MIT）。

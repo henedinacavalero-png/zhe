@@ -52,6 +52,11 @@ foreach ($f in $required) {
     Add-Check "file: $f" $ok "$size bytes"
 }
 
+# The package must not carry leftover debugging artefacts: a *.bak of the broken
+# HF face-mesh weight (4.9 MB) once slipped in and would ship silently.
+$junk = @(Get-ChildItem -LiteralPath $Dist -Recurse -File -Filter *.bak -ErrorAction SilentlyContinue)
+Add-Check 'no *.bak leftovers' ($junk.Count -eq 0) "$($junk.Count) found"
+
 $m64 = Get-PEMachine (Join-Path $Dist 'softcam\x64\softcam.dll')
 $m86 = Get-PEMachine (Join-Path $Dist 'softcam\x86\softcam.dll')
 Add-Check 'softcam x64 dll architecture' ($m64 -eq 'x64') $m64

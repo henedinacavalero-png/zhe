@@ -1,2 +1,3 @@
 ﻿third_party PINS
-gpupixel ef552bf8ce2d0d41fa9b979bfb5c7cf79374ca88
+gpupixel ef552bf8ce2d0d41fa9b979bfb5c7cf79374ca88   https://github.com/pixpark/gpupixel.git
+softcam  fa38d892bd931b761588f9b7641ba49f006953f0   https://github.com/tshino/softcam.git
