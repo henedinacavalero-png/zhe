@@ -57,12 +57,19 @@ struct BeautyParams {
     float blusher = 0.0f;     // 腮红
     float brightEye = 0.0f;   // 亮眼
 
-    // Colour / light pass (ColorEffectFilter). Geometry-free on purpose.
-    float shadowLift = 0.0f;   // 阴影补光 0..10
-    float softGlow = 0.0f;     // 柔光美肤 0..10
-    float warmth = 0.0f;       // 色温 -5..5 (负数去黄)
-    int toneStyle = 0;         // 0 原色 / 1 清透冷白 / 2 暖光粉嫩 / 3 高级质感
-    float toneStrength = 0.0f;  // 风格强度 0..10
+    // Colour / light / LUT pass (ColorEffectFilter). Geometry-free on purpose.
+    float shadowLift = 0.0f;     // 阴影补光 0..10
+    float highlightRoll = 0.0f;  // 高光抑制 0..10 (压制白板/顶灯反光)
+    float faceLight = 0.0f;      // 虚拟补光灯 0..10 (中心椭圆人像补光)
+    float softGlow = 0.0f;       // 柔光美肤 0..10
+    float contrast = 0.0f;       // 对比度 -5..5
+    float vibrance = 0.0f;       // 自然饱和度 -5..5
+    float warmth = 0.0f;         // 色温 -5..5 (负数去黄)
+    float tint = 0.0f;           // 色调 -5..5 (正数去绿偏粉)
+    int toneStyle = 0;           // 0..9 内置人像风格 (见 ToneStyleNameZh)
+    float toneStrength = 0.0f;   // 内置风格强度 0..10
+    std::string lutPath;         // 可选自定义 .cube 3D LUT 路径
+    float lutStrength = 0.0f;    // .cube LUT 强度 0..10
 
     // "Hold to compare": zero the look parameters for this frame but keep
     // running through the same pipeline, so there is no re-link / stall.

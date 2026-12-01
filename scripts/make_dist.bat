@@ -51,6 +51,10 @@ rem broken HF weight (4.9 MB) used to get swept in and shipped.
 copy /y "%APP%\models\face_detection_yunet_2023mar.onnx" "%DIST%\models\" >nul || goto :failcopy
 copy /y "%APP%\models\face_landmark_468.onnx"           "%DIST%\models\" >nul || goto :failcopy
 xcopy /y /q "%APP%\res\*" "%DIST%\res\" >nul || goto :failcopy
+if exist "%ROOT%\luts" (
+    if not exist "%DIST%\luts" md "%DIST%\luts"
+    xcopy /y /q "%ROOT%\luts\*.cube" "%DIST%\luts\" >nul 2>&1
+)
 
 echo [3/4] copying both softcam architectures + registrar ...
 call :copy_bin "%SC%\bin\x64\softcam.dll"    "%DIST%\softcam\x64\softcam.dll" || goto :fail
@@ -99,10 +103,17 @@ rem deterministic and strictly valid JSON (no trailing comma).
 >> "%DIST%\config.json" echo   "sharpen": 0.00,
 >> "%DIST%\config.json" echo   "ruddy": 0.00,
 >> "%DIST%\config.json" echo   "shadow_lift": 0.00,
+>> "%DIST%\config.json" echo   "highlight_roll": 0.00,
+>> "%DIST%\config.json" echo   "face_light": 0.00,
 >> "%DIST%\config.json" echo   "soft_glow": 0.00,
+>> "%DIST%\config.json" echo   "contrast": 0.00,
+>> "%DIST%\config.json" echo   "vibrance": 0.00,
 >> "%DIST%\config.json" echo   "warmth": 0.00,
+>> "%DIST%\config.json" echo   "tint": 0.00,
 >> "%DIST%\config.json" echo   "tone_style": 0,
 >> "%DIST%\config.json" echo   "tone_strength": 0.00,
+>> "%DIST%\config.json" echo   "lut_path": "",
+>> "%DIST%\config.json" echo   "lut_strength": 0.00,
 >> "%DIST%\config.json" echo   "mirror": false,
 >> "%DIST%\config.json" echo   "preset": "original",
 >> "%DIST%\config.json" echo   "push": true,

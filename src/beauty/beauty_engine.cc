@@ -130,13 +130,11 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
         blusher_.reset();
     }
 
-    // Colour pass sits between the skin smoothing and the final brightness
-    // trim, so shadow lift happens after the blur (no halos in the shadows).
+    // Colour pass sits between the skin smoothing and the final readback, so
+    // shadow lift / highlight roll / LUT happen after blur (no halos).
     if (colorOk && color_.Shared()) {
-        // The colour shader now also applies the brightness trim, so the
-        // separate BrightnessFilter pass is skipped entirely (one full-screen
-        // trip saved at 1080p).
-        tail->AddSink(color_.Shared());
+        // Explicit slot 0: slot 1 is owned by ColorEffectFilter's 3D LUT texture.
+        tail->AddSink(color_.Shared(), 0);
         color_.Shared()->AddSink(sink_);
         brightnessActive_ = false;
     } else {
@@ -192,10 +190,16 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     float blushV = params.blusher;
     float brightV = params.brightEye;
     float shadowLiftV = params.shadowLift;
+    float highlightRollV = params.highlightRoll;
+    float faceLightV = params.faceLight;
     float softGlowV = params.softGlow;
+    float contrastV = params.contrast;
+    float vibranceV = params.vibrance;
     float warmthV = params.warmth;
+    float tintV = params.tint;
     int toneStyleV = params.toneStyle;
     float toneStrengthV = params.toneStrength;
+    float lutStrengthV = params.lutStrength;
     if (params.bypass) {
         smooth = 0.0f;
         white = 0.0f;
@@ -203,7 +207,9 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         sharpen = 0.0f;
         ruddy = 0.0f;
         slimFaceV = bigEyeV = chinV = noseV = lipV = blushV = brightV = 0.0f;
-        shadowLiftV = softGlowV = warmthV = toneStrengthV = 0.0f;
+        shadowLiftV = highlightRollV = faceLightV = softGlowV = 0.0f;
+        contrastV = vibranceV = warmthV = tintV = 0.0f;
+        toneStrengthV = lutStrengthV = 0.0f;
         toneStyleV = 0;
     }
 
@@ -320,15 +326,30 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     beauty_->SetSharpen(MapSharpen(sharpen));
     if (brightnessActive_) brightness_->setBrightness(brightness);
 
-    // Colour / light pass. Slider ranges are mapped here so the shader stays
-    // in 0..1 and the UI can keep its 0..10 / -5..5 world.
+    // Colour / light / 3D LUT pass. Slider ranges are mapped here so the shader
+    // stays in 0..1 / -1..1 and the UI keeps its friendly 0..10 / -5..5 world.
+    auto clampSigned = [](float v) -> float {
+        return v < -5.0f ? -1.0f : (v > 5.0f ? 1.0f : v / 5.0f);
+    };
     if (color_.Ready()) {
         color_.SetImageSize(in.width, in.height);
         if (!brightnessActive_) color_.SetExposure(brightness);
         color_.SetRuddy(ruddyMapped);
-        color_.SetParams(Clamp01(shadowLiftV / 10.0f), Clamp01(softGlowV / 10.0f),
-                         warmthV < -5.0f ? -1.0f : (warmthV > 5.0f ? 1.0f : warmthV / 5.0f),
-                         toneStyleV, Clamp01(toneStrengthV / 10.0f));
+        // Load/switch custom .cube LUT if path changed (cached by path).
+        const bool lutOk = color_.SetLutFile(params.lutPath);
+        ColorGradeParams gp;
+        gp.shadowLift = Clamp01(shadowLiftV / 10.0f);
+        gp.highlightRoll = Clamp01(highlightRollV / 10.0f);
+        gp.faceLight = Clamp01(faceLightV / 10.0f);
+        gp.softGlow = Clamp01(softGlowV / 10.0f);
+        gp.contrast = clampSigned(contrastV);
+        gp.vibrance = clampSigned(vibranceV);
+        gp.warmth = clampSigned(warmthV);
+        gp.tint = clampSigned(tintV);
+        gp.toneStyle = (toneStyleV >= 0 && toneStyleV < kToneStyleCount) ? toneStyleV : 0;
+        gp.toneStrength = Clamp01(toneStrengthV / 10.0f);
+        gp.lutStrength = (lutOk && color_.HasLoadedLut()) ? Clamp01(lutStrengthV / 10.0f) : 0.0f;
+        color_.SetGrade(gp);
     }
 
     // ---- 468 landmarks -> GPUPixel's 111-point mesh ----
@@ -440,6 +461,9 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         src->AddSink(reshape_);
     else
         src->AddSink(beauty_);
+    // Feed slot 1 of ColorEffectFilter (the cached 3D LUT texture) before
+    // firing slot 0 so GPUPixel's multi-input sink marks ready on this frame.
+    if (color_.Ready()) color_.RenderLutInput();
     src->Render();
 
     const uint8_t* out = sink_->GetRgbaBuffer();

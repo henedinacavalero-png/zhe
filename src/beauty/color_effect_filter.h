@@ -1,20 +1,23 @@
 // ------------------------------------------------------------------
-// color_effect_filter.h - portrait light & colour pass (pure GPU)
+// color_effect_filter.h - portrait light, pro colour grading & 3D LUT pass
 //
-// One extra fragment-shader trip in the existing chain:
-//   SourceImage -> BeautyFaceFilter -> ColorEffectFilter -> BrightnessFilter -> Sink
+// Single GPU fragment-shader pass (2-texture GPUPixel factory filter):
+//   slot 0: main video stream (from BeautyFaceFilter)
+//   slot 1: 2D-unwrapped 3D .cube LUT strip (cached SourceImage, zero per-frame upload)
 //
-// It carries four things that all matter for a backlit classroom shot and none
-// of which touch geometry (so the "no face warp" guarantee holds):
-//   shadowLift  - raise shadows, roll off highlights (whiteboard behind must not clip)
-//   softGlow    - tiny 8-tap scatter, the film "black mist" look, skin only
-//   warmth      - +/- red/blue balance for cool-white or warm-mellow skin
-//   toneStyle   - 4 built-in portrait grades (neutral / cool-clear / warm-pink / filmic)
-//
-// Created through gpupixel::Filter::CreateWithFragmentShaderString inside
-// GPUPixelContext::SyncRunWithContext (the factory does not enter the context
-// itself). Uniforms are only re-uploaded when a value actually changed, and the
-// upload itself runs inside the same context.
+// Carries all geometry-free portrait lighting & grading controls:
+//   ruddy         - skin-only warming (offloaded from CPU copy loop)
+//   toneStyle     - 10 built-in portrait grades (0..9) + toneStrength (0..1)
+//   custom .cube  - arbitrary 17^3/33^3/64^3 3D LUT + lutStrength (0..1)
+//   shadowLift    - open backlit shadows while protecting deep blacks
+//   highlightRoll - roll off harsh whiteboard / ceiling-light highlights
+//   faceLight     - soft elliptical virtual ring-light fill over portrait centre
+//   softGlow      - 4-tap black-mist highlight scatter
+//   contrast      - smooth mid-pivot contrast (-1..1)
+//   vibrance      - skin-safe natural saturation (-1..1)
+//   warmth        - cool/warm white balance (-1..1)
+//   tint          - green/magenta fluorescent LED cast trim (-1..1)
+//   exposure      - additive brightness trim (-1..1)
 // ------------------------------------------------------------------
 #pragma once
 
@@ -23,7 +26,26 @@
 
 namespace gpupixel {
 class Filter;
-}
+class SourceImage;
+}  // namespace gpupixel
+
+// 10 built-in portrait tone styles (index 0..9).
+constexpr int kToneStyleCount = 10;
+const char* ToneStyleNameZh(int index);
+
+struct ColorGradeParams {
+    float shadowLift = 0.0f;     // 0..1
+    float highlightRoll = 0.0f;  // 0..1
+    float faceLight = 0.0f;      // 0..1
+    float softGlow = 0.0f;       // 0..1
+    float contrast = 0.0f;       // -1..1
+    float vibrance = 0.0f;       // -1..1
+    float warmth = 0.0f;         // -1..1
+    float tint = 0.0f;           // -1..1
+    int toneStyle = 0;           // 0..9
+    float toneStrength = 0.0f;   // 0..1
+    float lutStrength = 0.0f;    // 0..1
+};
 
 class ColorEffectFilter {
 public:
@@ -31,34 +53,41 @@ public:
     bool Init(const std::string& name = "color_effect");
     void Shutdown();
 
-    // All values already mapped to their shader ranges:
-    //   shadowLift 0..1, softGlow 0..1, warmth -1..1,
-    //   toneStyle 0..3, toneStrength 0..1.
-    void SetParams(float shadowLift, float softGlow, float warmth, int toneStyle,
-                   float toneStrength);
+    void SetGrade(const ColorGradeParams& p);
     void SetExposure(float exposure);
-    // Skin-only warming (0..1, mapped via BeautyEngine::MapRuddy). Folded into
-    // this GPU pass so the CPU frame-copy loop stays on the 32-bit fast path.
     void SetRuddy(float ruddy);
-
-    // Frame size, so the glow pass knows one texel.
     void SetImageSize(int width, int height);
+
+    // Loads a .cube file into slot 1 (cached by path; empty path binds identity).
+    bool SetLutFile(const std::string& path);
+    bool HasLoadedLut() const { return lutLoaded_; }
+    const std::string& LoadedLutPath() const { return loadedLutPath_; }
+    const std::string& LastLutError() const { return lastLutError_; }
+
+    // Must be called once per frame right before SourceImage::Render() so slot 1
+    // marks ready inside GPUPixel's multi-input sink without re-uploading pixels.
+    void RenderLutInput();
 
     gpupixel::Filter* Raw() const { return filter_.get(); }
     std::shared_ptr<gpupixel::Filter> Shared() const { return filter_; }
     bool Ready() const { return filter_ != nullptr; }
 
 private:
+    void BindLutSource(const std::shared_ptr<gpupixel::SourceImage>& src, float lutSize);
+
     std::shared_ptr<gpupixel::Filter> filter_;
-    // Cached uniforms: GPUPixel re-renders every frame, but the look parameters
-    // only change when the user drags something.
-    float shadowLift_ = -1.0f;
-    float softGlow_ = -1.0f;
-    float warmth_ = -2.0f;
-    int toneStyle_ = -1;
-    float toneStrength_ = -1.0f;
+    std::shared_ptr<gpupixel::SourceImage> identityLut_;
+    std::shared_ptr<gpupixel::SourceImage> activeLut_;
+
+    ColorGradeParams grade_{};
+    bool gradeUploaded_ = false;
     float exposure_ = -99.0f;
     float ruddy_ = -1.0f;
+    float lutSize_ = 2.0f;
     int width_ = 0;
     int height_ = 0;
+
+    bool lutLoaded_ = false;
+    std::string loadedLutPath_;
+    std::string lastLutError_;
 };

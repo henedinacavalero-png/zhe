@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "beauty/beauty_engine.h"
+#include "beauty/cube_lut.h"
 #include "capture/camera_props.h"
 #include "ui/ui_theme.h"
 
@@ -36,7 +37,11 @@ struct UiState {
     CameraProps* props = nullptr;   // hardware controls of the live camera (may be null)
 
     // --- minimal layout state ---
-    int drawer = 0;          // 0 = collapsed, 1 美颜, 2 色彩, 3 基础
+    int drawer = 0;          // 0 = collapsed, 1 美颜, 2 滤镜, 3 基础
+    int colorSubTab = 0;     // 0 = 风格滤镜, 1 = 专业调色
+    std::vector<LutEntry> luts;
+    bool lutRefreshRequested = false;
+    bool lutImportRequested = false;
     int outW = 0;            // engine output size, shown in the status pill
     int outH = 0;
     float fps = 0.0f;

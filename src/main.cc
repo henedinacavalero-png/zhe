@@ -9,6 +9,7 @@
 #include <psapi.h>
 
 #pragma comment(lib, "winmm.lib")
+#include <commdlg.h>
 #include <shellapi.h>
 #include <shlwapi.h>
 
@@ -27,6 +28,7 @@
 #include <vector>
 
 #include "beauty/beauty_engine.h"
+#include "beauty/cube_lut.h"
 #include "capture/dshow_capture.h"
 #include "capture/mf_capture.h"
 #include "capture/native_props.h"
@@ -1570,7 +1572,32 @@ int RunBeautyProbe(const std::string& root) {
         // Colour pass
         float shadow = 0.0f, glow = 0.0f, warmth = 0.0f, toneStrength = 0.0f;
         int toneStyle = 0;
+        float highlightRoll = 0.0f, faceLight = 0.0f, contrast = 0.0f, vibrance = 0.0f, tint = 0.0f;
+        const char* lutFile = nullptr;
+        float lutStrength = 0.0f;
     };
+    // Write a deterministic 2^3 R<->B swap .cube LUT to logs/ so --beauty-probe
+    // verifies the real .cube parser + GPU 3D trilinear lookup end-to-end.
+    const std::string probeCubePath = root + "\\logs\\probe_rb_swap.cube";
+    {
+        CreateDirectoryA((root + "\\logs").c_str(), nullptr);
+        FILE* lf = nullptr;
+        if (fopen_s(&lf, probeCubePath.c_str(), "wb") == 0 && lf) {
+            fprintf(lf,
+                    "TITLE \"Probe RB Swap\"\n"
+                    "LUT_3D_SIZE 2\n"
+                    "0.0 0.0 0.0\n"
+                    "0.0 0.0 1.0\n"
+                    "0.0 1.0 0.0\n"
+                    "0.0 1.0 1.0\n"
+                    "1.0 0.0 0.0\n"
+                    "1.0 0.0 1.0\n"
+                    "1.0 1.0 0.0\n"
+                    "1.0 1.0 1.0\n");
+            fclose(lf);
+        }
+    }
+
     const Case cases[] = {
         {"original", 0.0f, 0.0f, 0.0f, 0.0f, false},
         {"smooth4", 4.0f, 0.0f, 0.0f, 0.0f, false},
@@ -1580,18 +1607,26 @@ int RunBeautyProbe(const std::string& root) {
         {"smooth4+sha2+white3", 4.0f, 3.0f, 2.0f, 0.0f, false},
         {"ruddy6", 0.0f, 0.0f, 0.0f, 0.0f, false, 6.0f},
         {"shadow8", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 8.0f},
+        {"hiroll8", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 8.0f},
+        {"facelight8", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f, 8.0f},
+        {"contrast+4", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f, 0.0f, 4.0f},
+        {"vibrance+5", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f, 0.0f, 0.0f, 5.0f},
+        {"tint+5", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 5.0f},
         {"glow8", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 8.0f},
         {"warm-5", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, -5.0f},
         {"warm+5", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 5.0f},
         {"tone1/8", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 8.0f, 1},
-        {"tone3/8", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 8.0f, 3},
-        {"bypass(smooth4+sha2)", 4.0f, 0.0f, 2.0f, 0.0f, true},
+        {"tone5_jp/8", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 8.0f, 5},
+        {"tone8_film/8", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 8.0f, 8},
+        {"cube_rb_swap", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, probeCubePath.c_str(), 10.0f},
+        {"bypass(all)", 4.0f, 3.0f, 2.0f, 0.2f, true, 5.0f, 5.0f, 5.0f, 3.0f, 6.0f, 5, 5.0f, 5.0f, 3.0f, 3.0f, 3.0f, probeCubePath.c_str(), 10.0f},
     };
 
     printf("\n=========== beauty probe (synthetic chart %dx%d) ===========\n", W, H);
     printf("%-22s %6s %6s %8s %8s %7s %7s %7s\n", "case", "alpha", "sharp", "detail", "luma", "R",
            "G", "B");
     double detailOrig = -1.0, detailSmooth = -1.0, detailSharp = -1.0, detailBypass = -1.0;
+    double lutPatchR = 0.0, lutPatchB = 0.0;
     for (const Case& c : cases) {
         BeautyParams p;
         p.smooth = c.smooth;
@@ -1601,10 +1636,17 @@ int RunBeautyProbe(const std::string& root) {
         p.bypass = c.bypass;
         p.ruddy = c.ruddy;
         p.shadowLift = c.shadow;
+        p.highlightRoll = c.highlightRoll;
+        p.faceLight = c.faceLight;
         p.softGlow = c.glow;
+        p.contrast = c.contrast;
+        p.vibrance = c.vibrance;
         p.warmth = c.warmth;
+        p.tint = c.tint;
         p.toneStyle = c.toneStyle;
         p.toneStrength = c.toneStrength;
+        if (c.lutFile) p.lutPath = c.lutFile;
+        p.lutStrength = c.lutStrength;
         if (!engine.Process(in, p)) {
             printf("%-22s FAILED: %s\n", c.name, engine.LastError().c_str());
             return 2;
@@ -1642,6 +1684,10 @@ int RunBeautyProbe(const std::string& root) {
         if (strcmp(c.name, "original") == 0) detailOrig = detail;
         if (strcmp(c.name, "smooth4") == 0) detailSmooth = detail;
         if (strcmp(c.name, "smooth4+sha2") == 0) detailSharp = detail;
+        if (strcmp(c.name, "cube_rb_swap") == 0) {
+            lutPatchR = pr / pn;
+            lutPatchB = pb / pn;
+        }
         if (c.bypass) detailBypass = detail;
     }
 
@@ -1652,6 +1698,10 @@ int RunBeautyProbe(const std::string& root) {
         printf("sharpen recovery : %.3f -> %.3f (%+.1f%% vs smooth4)\n", detailSmooth, detailSharp,
                100.0 * (detailSharp - detailSmooth) / detailSmooth);
     }
+    const bool lutOk = (lutPatchB > 210.0 && lutPatchR < 160.0);
+    printf("3D .cube LUT     : R=%.1f B=%.1f (expect B~221 R~149) -> %s\n", lutPatchR, lutPatchB,
+           lutOk ? "OK" : "FAIL");
+    const bool bypassOk = (detailBypass > 0 && detailOrig > 0 && fabs(detailBypass - detailOrig) < 0.001);
     if (detailBypass > 0 && detailOrig > 0) {
         printf("bypass           : detail %.3f vs original %.3f (delta %.4f)\n", detailBypass,
                detailOrig, detailBypass - detailOrig);
@@ -1659,7 +1709,7 @@ int RunBeautyProbe(const std::string& root) {
     printf("===========================================================\n");
     fflush(stdout);
     engine.Shutdown();
-    return (detailSharp > detailSmooth) ? 0 : 3;
+    return (detailSharp > detailSmooth && lutOk && bypassOk) ? 0 : 3;
 }
 
 // ------------------------------------------------------------------
@@ -1679,6 +1729,15 @@ int RunConfigProbe(const std::string& root) {
     a.beauty.white = 2.0f;
     a.beauty.brightness = -0.1f;
     a.beauty.sharpen = 4.0f;
+    a.beauty.highlightRoll = 4.5f;
+    a.beauty.faceLight = 3.0f;
+    a.beauty.contrast = 1.5f;
+    a.beauty.vibrance = -1.0f;
+    a.beauty.tint = 0.8f;
+    a.beauty.toneStyle = 7;
+    a.beauty.toneStrength = 5.5f;
+    a.beauty.lutPath = "luts\\sample.cube";
+    a.beauty.lutStrength = 6.5f;
     a.beauty.mirror = true;
     a.preset = "custom";
     a.push = true;
@@ -1718,6 +1777,15 @@ int RunConfigProbe(const std::string& root) {
     check("white", fabs(b.beauty.white - a.beauty.white) < 0.01f);
     check("brightness", fabs(b.beauty.brightness - a.beauty.brightness) < 0.01f);
     check("sharpen", fabs(b.beauty.sharpen - a.beauty.sharpen) < 0.01f);
+    check("highlight_roll", fabs(b.beauty.highlightRoll - a.beauty.highlightRoll) < 0.01f);
+    check("face_light", fabs(b.beauty.faceLight - a.beauty.faceLight) < 0.01f);
+    check("contrast", fabs(b.beauty.contrast - a.beauty.contrast) < 0.01f);
+    check("vibrance", fabs(b.beauty.vibrance - a.beauty.vibrance) < 0.01f);
+    check("tint", fabs(b.beauty.tint - a.beauty.tint) < 0.01f);
+    check("tone_style/strength", b.beauty.toneStyle == a.beauty.toneStyle &&
+                                     fabs(b.beauty.toneStrength - a.beauty.toneStrength) < 0.01f);
+    check("lut_path/strength", b.beauty.lutPath == a.beauty.lutPath &&
+                                   fabs(b.beauty.lutStrength - a.beauty.lutStrength) < 0.01f);
     check("mirror", b.beauty.mirror == a.beauty.mirror);
     check("preset", b.preset == a.preset);
     check("minimized", b.minimized == a.minimized);
@@ -1737,6 +1805,25 @@ int RunConfigProbe(const std::string& root) {
            fail == 0 ? "PASS" : "FAIL", fail);
     fflush(stdout);
     return fail == 0 ? 0 : 1;
+}
+
+// Native Windows file picker for importing a .cube 3D LUT (UTF-8 return).
+std::string PickCubeLutFile(HWND owner) {
+    wchar_t fileBuf[MAX_PATH * 2] = {};
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = L"3D LUT (*.cube)\0*.cube\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = (DWORD)(sizeof(fileBuf) / sizeof(fileBuf[0]));
+    ofn.lpstrTitle = L"选择 .cube 3D LUT 滤镜文件";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, fileBuf, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string utf8((size_t)n - 1, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, fileBuf, -1, utf8.data(), n, nullptr, nullptr);
+    return utf8;
 }
 
 // Since beauty_vcam.exe links with /SUBSYSTEM:WINDOWS (no black console window
@@ -2095,6 +2182,8 @@ int main(int argc, char** argv) {
     ui.deviceIndex = deviceIndex;
     ui.pushEnabled = pushEnabled;
     ui.props = capture.Props();
+    const std::string lutDir = root + "\\luts";
+    ui.luts = ScanCubeLutDir(lutDir);
 
     Frame work;
     // Fixed present cadence: the camera delivers frames in bursts, so consuming
@@ -2188,6 +2277,20 @@ int main(int argc, char** argv) {
                 Logf("[CFG] save failed: %s", err.c_str());
             }
             fflush(stdout);
+        }
+
+        // ---- LUT scan / import ----
+        if (ui.lutRefreshRequested) {
+            ui.lutRefreshRequested = false;
+            ui.luts = ScanCubeLutDir(lutDir);
+        }
+        if (ui.lutImportRequested) {
+            ui.lutImportRequested = false;
+            const std::string picked = PickCubeLutFile(window.Handle());
+            if (!picked.empty()) {
+                ui.params.lutPath = picked;
+                if (ui.params.lutStrength < 1.0f) ui.params.lutStrength = 6.0f;
+            }
         }
 
         // ---- open the camera driver's own property sheet ----

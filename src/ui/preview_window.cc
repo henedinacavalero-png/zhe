@@ -465,7 +465,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
     const float botH = 54.0f * S;
     const float leftW = 220.0f * S;
     const float railW = 56.0f * S;
-    const float drawerW = 280.0f * S;
+    const float drawerW = 304.0f * S;
     const bool drawerOpen = (ui.drawer != 0);
     // Use ImGui's own viewport size: clientWidth_/clientHeight_ are only updated
     // on WM_SIZE, so after a programmatic restore they can lag and push the rail
@@ -693,7 +693,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             int drawer;
             bool isProps;
         };
-        const RailItem items[4] = {{"美颜", 1, false}, {"色彩", 2, false},
+        const RailItem items[4] = {{"美颜", 1, false}, {"滤镜", 2, false},
                                    {"硬件", 0, true},  {"基础", 3, false}};
         for (int i = 0; i < 4; ++i) {
             const float y = topH + 14.0f * S + i * 68.0f * S;
@@ -756,149 +756,377 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
     if (drawerOpen) {
         const float dx = canvasX1 + 20.0f * S;
         const float dw = drawerW - 40.0f * S;
-        float dy = topH + 18.0f * S;
-        const char* titles[4] = {"", "美颜", "色彩", "基础"};
+        float dy = topH + 16.0f * S;
+        const char* titles[4] = {"", "美颜", "滤镜与调色", "基础"};
         dl->AddText(fontBody_, 16.0f * S, ImVec2(dx, dy), colInk, titles[ui.drawer]);
-        dy += 34.0f * S;
-        dl->AddLine(ImVec2(dx, dy), ImVec2(dx + dw, dy), colLine, 1.0f);
-        dy += 18.0f * S;
 
-        // one minimal slider: label left, value right, 3 px track below
+        // Per-page reset pill (right side of drawer header) for 美颜 / 滤镜.
+        if (ui.drawer == 1 || ui.drawer == 2) {
+            const char* rstLbl = "重置本页";
+            const float rw = textW(rstLbl) + 16.0f * S;
+            const ImVec2 rMin(dx + dw - rw, dy - 2.0f * S);
+            const ImVec2 rMax(dx + dw, dy + 22.0f * S);
+            auto rhit = probe("##drawer_reset", rMin, rMax);
+            dl->AddRectFilled(rMin, rMax, rhit.first ? JellyU32(theme_.tagBg) : colWhite, 6.0f * S);
+            dl->AddRect(rMin, rMax, rhit.first ? colInkDim : colLine, 6.0f * S, 0, 1.0f);
+            dl->AddText(fontSmall_, 11.5f * S, ImVec2(rMin.x + 8.0f * S, rMin.y + 4.0f * S),
+                        colInkDim, rstLbl);
+            if (rhit.second) {
+                if (ui.drawer == 1) {
+                    ui.params.smooth = 0.0f;
+                    ui.params.white = 0.0f;
+                    ui.params.sharpen = 0.0f;
+                    ui.params.ruddy = 0.0f;
+                } else if (ui.drawer == 2 && ui.colorSubTab == 0) {
+                    ui.params.toneStyle = 0;
+                    ui.params.toneStrength = 0.0f;
+                    ui.params.lutPath.clear();
+                    ui.params.lutStrength = 0.0f;
+                } else if (ui.drawer == 2 && ui.colorSubTab == 1) {
+                    ui.params.shadowLift = 0.0f;
+                    ui.params.highlightRoll = 0.0f;
+                    ui.params.faceLight = 0.0f;
+                    ui.params.softGlow = 0.0f;
+                    ui.params.brightness = 0.0f;
+                    ui.params.contrast = 0.0f;
+                    ui.params.vibrance = 0.0f;
+                    ui.params.warmth = 0.0f;
+                    ui.params.tint = 0.0f;
+                }
+            }
+        }
+
+        dy += 30.0f * S;
+        dl->AddLine(ImVec2(dx, dy), ImVec2(dx + dw, dy), colLine, 1.0f);
+        dy += 12.0f * S;
+
+        // Sub-tabs pinned in header for 滤镜 drawer (风格滤镜 / 专业调色).
+        static int prevDrawer = -1;
+        static int prevSubTab = -1;
+        if (ui.drawer == 2) {
+            const char* subLabels[2] = {"风格滤镜", "专业调色"};
+            const float tabGap = 6.0f * S;
+            const float tabW = (dw - tabGap) * 0.5f;
+            const float tabH = 30.0f * S;
+            for (int t = 0; t < 2; ++t) {
+                const ImVec2 mn(dx + t * (tabW + tabGap), dy);
+                const ImVec2 mx(mn.x + tabW, mn.y + tabH);
+                char tid[24];
+                std::snprintf(tid, sizeof(tid), "##csub%d", t);
+                auto thit = probe(tid, mn, mx);
+                const bool sel = (ui.colorSubTab == t);
+                dl->AddRectFilled(mn, mx, sel ? colSelBg : JellyU32(theme_.pillBg), 7.0f * S);
+                if (sel) dl->AddRect(mn, mx, colSelBorder, 7.0f * S, 0, 1.4f);
+                const float tw = textW(subLabels[t]);
+                dl->AddText(fontBody_, 13.0f * S,
+                            ImVec2(mn.x + (tabW - tw) * 0.5f, mn.y + 7.0f * S),
+                            sel ? colInk : colInkDim, subLabels[t]);
+                if (thit.second) ui.colorSubTab = t;
+            }
+            dy += tabH + 8.0f * S;
+        }
+
+        const bool resetScroll = (prevDrawer != ui.drawer || prevSubTab != ui.colorSubTab);
+        prevDrawer = ui.drawer;
+        prevSubTab = ui.colorSubTab;
+
+        // Scrollable drawer body: handles rich controls smoothly even on
+        // 1280x800 @ 150% DPI displays without clipping controls off-screen.
+        const float bodyY0 = dy;
+        const float bodyH = bwmax(1.0f, canvasY1 - bodyY0);
+        ImGui::SetCursorScreenPos(ImVec2(canvasX1, bodyY0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::BeginChild("##drawer_body", ImVec2(drawerW, bodyH), false,
+                          ImGuiWindowFlags_NoBackground);
+        if (resetScroll) ImGui::SetScrollY(0.0f);
+
+        ImDrawList* cdl = ImGui::GetWindowDrawList();
+        const float cdx = canvasX1 + 20.0f * S;
+        const float cdw = drawerW - 44.0f * S;
+        float cy = ImGui::GetCursorScreenPos().y + 6.0f * S;
+
+        auto cprobe = [&](const char* id, ImVec2 mn, ImVec2 mx) {
+            ImGui::SetCursorScreenPos(mn);
+            ImGui::InvisibleButton(id, ImVec2(bwmax(1.0f, mx.x - mn.x), bwmax(1.0f, mx.y - mn.y)));
+            return std::make_pair(ImGui::IsItemHovered(), ImGui::IsItemClicked());
+        };
+
+        // Minimal slider: label left, value right, 3 px track below.
+        // Double-clicking the slider resets it to 0.0.
         auto slider = [&](const char* id, const char* label, float* v, float lo, float hi,
                           const char* fmt, bool dimHint) {
-            const float rowH = 48.0f * S;
-            const ImVec2 mn(dx, dy);
-            const ImVec2 mx(dx + dw, dy + rowH - 10.0f * S);
+            const float rowH = 46.0f * S;
             char val[32];
             std::snprintf(val, sizeof(val), fmt, *v);
-            dl->AddText(fontBody_, 13.0f * S, ImVec2(dx, dy), dimHint ? colInkDim : colInk, label);
+            cdl->AddText(fontBody_, 13.0f * S, ImVec2(cdx, cy), dimHint ? colInkDim : colInk, label);
             const float vw = textW(val);
-            dl->AddText(fontSmall_, 12.0f * S, ImVec2(dx + dw - vw, dy + 1.0f * S), colInkDim, val);
+            cdl->AddText(fontSmall_, 12.0f * S, ImVec2(cdx + cdw - vw, cy + 1.0f * S), colInkDim,
+                         val);
 
-            const float trackY = dy + 26.0f * S;
-            const float trackX0 = dx;
-            const float trackX1 = dx + dw;
+            const float trackY = cy + 25.0f * S;
+            const float trackX0 = cdx;
+            const float trackX1 = cdx + cdw;
             ImGui::SetCursorScreenPos(ImVec2(trackX0, trackY - 8.0f * S));
             ImGui::InvisibleButton(id, ImVec2(trackX1 - trackX0, 18.0f * S));
-            if (ImGui::IsItemActive() && !dimHint) {
+            if (!dimHint && ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
+                *v = bwclamp(0.0f, lo, hi);
+            } else if (ImGui::IsItemActive() && !dimHint) {
                 const float mxp = ImGui::GetIO().MousePos.x;
                 float t = (mxp - trackX0) / bwmax(1.0f, trackX1 - trackX0);
                 t = bwclamp(t, 0.0f, 1.0f);
                 *v = lo + (hi - lo) * t;
             }
             const float t = bwclamp((*v - lo) / (hi - lo), 0.0f, 1.0f);
-            dl->AddRectFilled(ImVec2(trackX0, trackY - 1.5f * S),
-                              ImVec2(trackX1, trackY + 1.5f * S), colLine, 2.0f * S);
-            dl->AddRectFilled(ImVec2(trackX0, trackY - 1.5f * S),
-                              ImVec2(trackX0 + (trackX1 - trackX0) * t, trackY + 1.5f * S),
-                              dimHint ? colInkDim : colInk, 2.0f * S);
+            cdl->AddRectFilled(ImVec2(trackX0, trackY - 1.5f * S),
+                               ImVec2(trackX1, trackY + 1.5f * S), colLine, 2.0f * S);
+            // For signed sliders (-lo..+hi), fill from the zero mark instead of left edge.
+            if (lo < 0.0f && hi > 0.0f) {
+                const float tz = (0.0f - lo) / (hi - lo);
+                const float xA = trackX0 + (trackX1 - trackX0) * (t < tz ? t : tz);
+                const float xB = trackX0 + (trackX1 - trackX0) * (t > tz ? t : tz);
+                cdl->AddRectFilled(ImVec2(xA, trackY - 1.5f * S), ImVec2(xB, trackY + 1.5f * S),
+                                   dimHint ? colInkDim : colInk, 2.0f * S);
+            } else {
+                cdl->AddRectFilled(ImVec2(trackX0, trackY - 1.5f * S),
+                                   ImVec2(trackX0 + (trackX1 - trackX0) * t, trackY + 1.5f * S),
+                                   dimHint ? colInkDim : colInk, 2.0f * S);
+            }
             const ImVec2 hp(trackX0 + (trackX1 - trackX0) * t, trackY);
-            dl->AddCircleFilled(hp, 7.0f * S, colWhite, 20);
-            dl->AddCircle(hp, 7.0f * S, dimHint ? colInkDim : colInk, 20, 1.4f);
-            (void)mn;
-            (void)mx;
-            dy += rowH;
+            cdl->AddCircleFilled(hp, 6.5f * S, colWhite, 20);
+            cdl->AddCircle(hp, 6.5f * S, dimHint ? colInkDim : colInk, 20, 1.4f);
+            cy += rowH;
+        };
+
+        auto sectionHdr = [&](const char* title) {
+            cdl->AddText(fontSmall_, 11.5f * S, ImVec2(cdx, cy), colInkDim, title);
+            cy += 20.0f * S;
         };
 
         if (ui.drawer == 1) {
+            sectionHdr("美肤（双击滑块可归零）");
             slider("##s_smooth", "磨皮", &ui.params.smooth, 0.0f, 10.0f, "%.1f", false);
             slider("##s_white", "美白", &ui.params.white, 0.0f, 10.0f, "%.1f", false);
             slider("##s_sharp", "锐化补偿", &ui.params.sharpen, 0.0f, 10.0f, "%.1f", false);
             slider("##s_ruddy", "红润", &ui.params.ruddy, 0.0f, 10.0f, "%.1f", false);
-        } else if (ui.drawer == 2) {
-            // Four built-in portrait grades. They only re-mix colour, never
-            // geometry, so the no-warp guarantee holds.
-            static const char* kToneNames[4] = {"原色", "清透冷白", "暖光粉嫩", "高级质感"};
-            const float pillGap = 8.0f * S;
-            const float pillW = (dw - pillGap * 3.0f) * 0.25f;
-            const float pillH = 30.0f * S;
-            for (int i = 0; i < 4; ++i) {
-                const ImVec2 mn(dx + i * (pillW + pillGap), dy);
-                const ImVec2 mx(mn.x + pillW, mn.y + pillH);
+        } else if (ui.drawer == 2 && ui.colorSubTab == 0) {
+            // ---- Sub-tab 0: 10 built-in styles + .cube 3D LUT library ----
+            slider("##s_tonestr", "风格强度", &ui.params.toneStrength, 0.0f, 10.0f, "%.1f",
+                   ui.params.toneStyle == 0);
+
+            sectionHdr("内置人像滤镜（10 套）");
+            // Visual swatch colour per style so users can scan mood at a glance.
+            static const ImU32 kSwatches[kToneStyleCount] = {
+                IM_COL32(209, 213, 219, 255),  // 0 原色
+                IM_COL32(191, 219, 254, 255),  // 1 清透冷白
+                IM_COL32(251, 207, 232, 255),  // 2 暖光粉嫩
+                IM_COL32(156, 163, 175, 255),  // 3 高级质感
+                IM_COL32(254, 243, 199, 255),  // 4 奶油柔肌
+                IM_COL32(186, 230, 253, 255),  // 5 日系通透
+                IM_COL32(254, 215, 170, 255),  // 6 元气蜜桃
+                IM_COL32(199, 210, 254, 255),  // 7 法式冷调
+                IM_COL32(217, 179, 130, 255),  // 8 复古胶片
+                IM_COL32(167, 243, 208, 255),  // 9 清晰课堂
+            };
+            const float gGap = 8.0f * S;
+            const float cW = (cdw - gGap) * 0.5f;
+            const float cH = 34.0f * S;
+            for (int i = 0; i < kToneStyleCount; ++i) {
+                const int col = i % 2;
+                const int row = i / 2;
+                const ImVec2 mn(cdx + col * (cW + gGap), cy + row * (cH + gGap));
+                const ImVec2 mx(mn.x + cW, mn.y + cH);
                 char id[32];
                 std::snprintf(id, sizeof(id), "##tone%d", i);
-                auto hit = probe(id, mn, mx);
+                auto hit = cprobe(id, mn, mx);
                 const bool sel = (ui.params.toneStyle == i);
                 if (sel) {
-                    dl->AddRectFilled(mn, mx, colSelBg, 6.0f * S);
-                    dl->AddRect(mn, mx, colSelBorder, 6.0f * S, 0, 1.5f);
+                    cdl->AddRectFilled(mn, mx, colSelBg, 7.0f * S);
+                    cdl->AddRect(mn, mx, colSelBorder, 7.0f * S, 0, 1.5f);
                 } else {
-                    dl->AddRectFilled(mn, mx, colWhite, 6.0f * S);
-                    dl->AddRect(mn, mx, hit.first ? colInkDim : colLine, 6.0f * S, 0, 1.0f);
+                    cdl->AddRectFilled(mn, mx, colWhite, 7.0f * S);
+                    cdl->AddRect(mn, mx, hit.first ? colInkDim : colLine, 7.0f * S, 0, 1.0f);
                 }
-                const float tw = textW(kToneNames[i]);
-                dl->AddText(fontSmall_, 12.0f * S,
-                            ImVec2(mn.x + (pillW - tw) * 0.5f, mn.y + 8.0f * S),
-                            sel ? colInk : colInkDim, kToneNames[i]);
+                cdl->AddCircleFilled(ImVec2(mn.x + 14.0f * S, (mn.y + mx.y) * 0.5f), 5.5f * S,
+                                     kSwatches[i]);
+                cdl->AddCircle(ImVec2(mn.x + 14.0f * S, (mn.y + mx.y) * 0.5f), 5.5f * S,
+                               IM_COL32(0, 0, 0, 35), 16, 1.0f);
+                cdl->AddText(fontBody_, 12.5f * S, ImVec2(mn.x + 26.0f * S, mn.y + 9.0f * S),
+                             sel ? colInk : colInkDim, ToneStyleNameZh(i));
                 if (hit.second) {
                     ui.params.toneStyle = i;
-                    // Picking a style with no strength would look like a dead
-                    // button, so give it a sensible default.
                     if (i != 0 && ui.params.toneStrength < 1.0f) ui.params.toneStrength = 4.0f;
                     if (i == 0) ui.params.toneStrength = 0.0f;
                 }
             }
-            dy += pillH + 14.0f * S;
-            slider("##s_tonestr", "滤镜强度", &ui.params.toneStrength, 0.0f, 10.0f, "%.1f",
-                   ui.params.toneStyle == 0);
+            const int toneRows = (kToneStyleCount + 1) / 2;
+            cy += toneRows * (cH + gGap) + 10.0f * S;
+
+            // ---- Custom .cube 3D LUT section ----
+            cdl->AddLine(ImVec2(cdx, cy), ImVec2(cdx + cdw, cy), colLine, 1.0f);
+            cy += 12.0f * S;
+
+            cdl->AddText(fontSmall_, 11.5f * S, ImVec2(cdx, cy + 3.0f * S), colInkDim,
+                         "自定义 .cube 滤镜");
+            {
+                const float impW = 54.0f * S;
+                const float refW = 42.0f * S;
+                const ImVec2 impMin(cdx + cdw - impW, cy);
+                const ImVec2 impMax(cdx + cdw, cy + 22.0f * S);
+                auto ihit = cprobe("##lut_imp", impMin, impMax);
+                cdl->AddRectFilled(impMin, impMax, ihit.first ? JellyU32(theme_.tagBg) : colWhite,
+                                   5.0f * S);
+                cdl->AddRect(impMin, impMax, ihit.first ? colInkDim : colLine, 5.0f * S, 0, 1.0f);
+                cdl->AddText(fontSmall_, 11.5f * S, ImVec2(impMin.x + 9.0f * S, impMin.y + 4.0f * S),
+                             colInk, "导入…");
+                if (ihit.second) ui.lutImportRequested = true;
+
+                const ImVec2 refMin(impMin.x - refW - 6.0f * S, cy);
+                const ImVec2 refMax(impMin.x - 6.0f * S, cy + 22.0f * S);
+                auto rhit = cprobe("##lut_ref", refMin, refMax);
+                cdl->AddRectFilled(refMin, refMax, rhit.first ? JellyU32(theme_.tagBg) : colWhite,
+                                   5.0f * S);
+                cdl->AddRect(refMin, refMax, rhit.first ? colInkDim : colLine, 5.0f * S, 0, 1.0f);
+                cdl->AddText(fontSmall_, 11.5f * S, ImVec2(refMin.x + 8.0f * S, refMin.y + 4.0f * S),
+                             colInkDim, "刷新");
+                if (rhit.second) ui.lutRefreshRequested = true;
+            }
+            cy += 28.0f * S;
+
+            slider("##s_lutstr", "LUT 强度", &ui.params.lutStrength, 0.0f, 10.0f, "%.1f",
+                   ui.params.lutPath.empty());
+
+            // "不使用 LUT" button
+            {
+                const ImVec2 mn(cdx, cy);
+                const ImVec2 mx(cdx + cdw, cy + 30.0f * S);
+                auto hit = cprobe("##lut_none", mn, mx);
+                const bool sel = ui.params.lutPath.empty();
+                cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
+                cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
+                             6.0f * S, 0, sel ? 1.5f : 1.0f);
+                cdl->AddText(fontBody_, 12.5f * S, ImVec2(mn.x + 12.0f * S, mn.y + 7.0f * S),
+                             sel ? colInk : colInkDim, "不使用外部 LUT");
+                if (hit.second) {
+                    ui.params.lutPath.clear();
+                    ui.params.lutStrength = 0.0f;
+                }
+                cy += 36.0f * S;
+            }
+
+            // Build display list = luts/ scan + current external path if not in list
+            bool activeListed = ui.params.lutPath.empty();
+            for (size_t i = 0; i < ui.luts.size(); ++i) {
+                const LutEntry& e = ui.luts[i];
+                const bool sel = (ui.params.lutPath == e.fullPath);
+                if (sel) activeListed = true;
+                const ImVec2 mn(cdx, cy);
+                const ImVec2 mx(cdx + cdw, cy + 30.0f * S);
+                char lid[32];
+                std::snprintf(lid, sizeof(lid), "##lut_%zu", i);
+                auto hit = cprobe(lid, mn, mx);
+                cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
+                cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
+                             6.0f * S, 0, sel ? 1.5f : 1.0f);
+                cdl->AddText(fontBody_, 12.5f * S, ImVec2(mn.x + 12.0f * S, mn.y + 7.0f * S),
+                             sel ? colInk : colInkDim, e.name.c_str());
+                if (hit.second) {
+                    ui.params.lutPath = e.fullPath;
+                    if (ui.params.lutStrength < 1.0f) ui.params.lutStrength = 6.0f;
+                }
+                cy += 36.0f * S;
+            }
+            if (!activeListed && !ui.params.lutPath.empty()) {
+                std::string label = ui.params.lutPath;
+                const size_t slash = label.find_last_of("\\/");
+                if (slash != std::string::npos) label = label.substr(slash + 1);
+                const ImVec2 mn(cdx, cy);
+                const ImVec2 mx(cdx + cdw, cy + 30.0f * S);
+                cdl->AddRectFilled(mn, mx, colSelBg, 6.0f * S);
+                cdl->AddRect(mn, mx, colSelBorder, 6.0f * S, 0, 1.5f);
+                cdl->AddText(fontBody_, 12.5f * S, ImVec2(mn.x + 12.0f * S, mn.y + 7.0f * S),
+                             colInk, label.c_str());
+                cy += 36.0f * S;
+            }
+            cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx, cy + 2.0f * S), colInkDim,
+                         "提示：将任意 .cube 文件放入 luts\\ 文件夹即可自动识别。");
+            cy += 22.0f * S;
+        } else if (ui.drawer == 2 && ui.colorSubTab == 1) {
+            // ---- Sub-tab 1: Pro Light & Colour Grading ----
+            sectionHdr("光影与补光（双击滑块归零）");
             slider("##s_shadow", "阴影补光", &ui.params.shadowLift, 0.0f, 10.0f, "%.1f", false);
+            slider("##s_hiroll", "高光抑制（压白板）", &ui.params.highlightRoll, 0.0f, 10.0f,
+                   "%.1f", false);
+            slider("##s_facelt", "虚拟补光灯", &ui.params.faceLight, 0.0f, 10.0f, "%.1f", false);
             slider("##s_glow", "柔光美肤", &ui.params.softGlow, 0.0f, 10.0f, "%.1f", false);
-            slider("##s_warm", "色温", &ui.params.warmth, -5.0f, 5.0f, "%.1f", false);
+
+            cy += 4.0f * S;
+            cdl->AddLine(ImVec2(cdx, cy), ImVec2(cdx + cdw, cy), colLine, 1.0f);
+            cy += 12.0f * S;
+
+            sectionHdr("色彩微调");
             slider("##s_bright", "亮度", &ui.params.brightness, -1.0f, 1.0f, "%.2f", false);
+            slider("##s_contrast", "对比度", &ui.params.contrast, -5.0f, 5.0f, "%.1f", false);
+            slider("##s_vibrance", "自然饱和度", &ui.params.vibrance, -5.0f, 5.0f, "%.1f", false);
+            slider("##s_warm", "色温（冷↔暖）", &ui.params.warmth, -5.0f, 5.0f, "%.1f", false);
+            slider("##s_tint", "色调（绿↔粉）", &ui.params.tint, -5.0f, 5.0f, "%.1f", false);
         } else if (ui.drawer == 3) {
             char res[96];
             std::snprintf(res, sizeof(res), "当前采集 %dx%d · %d fps", imgWidth, imgHeight,
                           (int)(ui.fps + 0.5f));
-            dl->AddText(fontSmall_, 12.0f * S, ImVec2(dx, dy), colInkDim, res);
-            dy += 26.0f * S;
+            cdl->AddText(fontSmall_, 12.0f * S, ImVec2(cdx, cy), colInkDim, res);
+            cy += 26.0f * S;
 
-            // The camera only exposes 720p and 1080p (a 4:3 request silently
-            // comes back as 1080p 16:9), so the drawer offers exactly those two.
             struct ResOpt {
                 const char* label;
                 int w, h;
             };
             const ResOpt opts[2] = {{"1080p  1920x1080", 1920, 1080}, {"720p  1280x720", 1280, 720}};
             for (int i = 0; i < 2; ++i) {
-                const ImVec2 bMin(dx, dy);
-                const ImVec2 bMax(dx + dw, dy + 34.0f * S);
+                const ImVec2 bMin(cdx, cy);
+                const ImVec2 bMax(cdx + cdw, cy + 34.0f * S);
                 char id[32];
                 std::snprintf(id, sizeof(id), "##res%d", i);
-                auto hit = probe(id, bMin, bMax);
+                auto hit = cprobe(id, bMin, bMax);
                 const bool sel = (ui.capW == opts[i].w && ui.capH == opts[i].h);
                 if (sel) {
-                    dl->AddRectFilled(bMin, bMax, colSelBg, 8.0f * S);
-                    dl->AddRect(bMin, bMax, colSelBorder, 8.0f * S, 0, 1.5f);
+                    cdl->AddRectFilled(bMin, bMax, colSelBg, 8.0f * S);
+                    cdl->AddRect(bMin, bMax, colSelBorder, 8.0f * S, 0, 1.5f);
                 } else {
-                    dl->AddRectFilled(bMin, bMax, colWhite, 8.0f * S);
-                    dl->AddRect(bMin, bMax, hit.first ? colInkDim : colLine, 8.0f * S, 0, 1.0f);
+                    cdl->AddRectFilled(bMin, bMax, colWhite, 8.0f * S);
+                    cdl->AddRect(bMin, bMax, hit.first ? colInkDim : colLine, 8.0f * S, 0, 1.0f);
                 }
-                dl->AddText(fontBody_, 13.0f * S, ImVec2(bMin.x + 12.0f * S, bMin.y + 8.0f * S),
-                            colInk, opts[i].label);
+                cdl->AddText(fontBody_, 13.0f * S, ImVec2(bMin.x + 12.0f * S, bMin.y + 8.0f * S),
+                             colInk, opts[i].label);
                 if (hit.second && !sel) {
                     ui.capW = opts[i].w;
                     ui.capH = opts[i].h;
                     ui.restartNeeded = true;
-                    // The hint below promises the value is written, so write it
-                    // right away instead of waiting for another click on 保存.
                     ui.saveRequested = true;
                 }
-                dy += 40.0f * S;
+                cy += 40.0f * S;
             }
             if (ui.saveFailed) {
-                dl->AddText(fontSmall_, 11.0f * S, ImVec2(dx, dy), IM_COL32(220, 68, 68, 255),
-                            "无法写入 config.json，请检查目录权限。");
+                cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx, cy), IM_COL32(220, 68, 68, 255),
+                             "无法写入 config.json，请检查目录权限。");
+                cy += 18.0f * S;
             } else if (ui.restartNeeded) {
-                dl->AddText(fontSmall_, 11.0f * S, ImVec2(dx, dy), JellyU32(theme_.mintB),
-                            "已保存到 config.json，重启程序生效。");
-                dy += 16.0f * S;
-                dl->AddText(fontSmall_, 11.0f * S, ImVec2(dx, dy), colInkDim,
-                            "同一进程无法重开摄像头，必须重启。");
+                cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx, cy), JellyU32(theme_.mintB),
+                             "已保存到 config.json，重启程序生效。");
+                cy += 16.0f * S;
+                cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx, cy), colInkDim,
+                             "同一进程无法重开摄像头，必须重启。");
+                cy += 18.0f * S;
             } else {
-                dl->AddText(fontSmall_, 11.0f * S, ImVec2(dx, dy), colInkDim,
-                            "修改会写入 config.json，重启后生效。");
+                cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx, cy), colInkDim,
+                             "修改会写入 config.json，重启后生效。");
+                cy += 18.0f * S;
             }
         }
+
+        ImGui::SetCursorScreenPos(ImVec2(cdx, cy + 12.0f * S));
+        ImGui::Dummy(ImVec2(1.0f, 1.0f));
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
     }
 
     // ---- bottom bar ----------------------------------------------------
