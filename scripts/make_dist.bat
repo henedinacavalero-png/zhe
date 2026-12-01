@@ -38,6 +38,12 @@ echo [2/4] copying program + dependencies ...
 copy /y "%APP%\beauty_vcam.exe" "%DIST%\beauty_vcam.exe" >nul || goto :failcopy
 copy /y "%APP%\gpupixel.dll"    "%DIST%\gpupixel.dll"    >nul || goto :failcopy
 copy /y "%APP%\softcam.dll"     "%DIST%\softcam.dll"     >nul || goto :failcopy
+rem ONNX Runtime DLL + the two face models are REQUIRED (delay-loaded, so a
+rem missing file only shows up as "no face tracking" at run time, never as a
+rem load error - easy to ship broken).
+copy /y "%APP%\onnxruntime.dll" "%DIST%\onnxruntime.dll" >nul || goto :failcopy
+if not exist "%DIST%\models" md "%DIST%\models"
+xcopy /y /q "%APP%\models\*" "%DIST%\models\" >nul || goto :failcopy
 xcopy /y /q "%APP%\res\*" "%DIST%\res\" >nul || goto :failcopy
 
 echo [3/4] copying both softcam architectures + registrar ...
@@ -49,15 +55,20 @@ rem helper that opens the camera driver's own property sheet (used by the UI)
 if exist "%ROOT%\tools\bin\show_cam_props.exe" copy /y "%ROOT%\tools\bin\show_cam_props.exe" "%DIST%\tools\show_cam_props.exe" >nul
 
 echo [4/4] copying MSVC runtime ...
+rem onnxruntime.dll imports MSVCP140_1.dll - verified with dumpbin. Shipping it
+rem app-local keeps the package working on machines that never installed the
+rem VC++ redistributable (and overrides an older System32 copy).
 if exist "%CRT%" (
     copy /y "%CRT%\vcruntime140.dll"   "%DIST%\" >nul
     copy /y "%CRT%\vcruntime140_1.dll" "%DIST%\" >nul
     copy /y "%CRT%\msvcp140.dll"       "%DIST%\" >nul
+    copy /y "%CRT%\msvcp140_1.dll"     "%DIST%\" >nul
 ) else (
     echo [WARN] VC redist not found, copying from System32 as fallback
     copy /y "%SystemRoot%\System32\vcruntime140.dll"   "%DIST%\" >nul
     copy /y "%SystemRoot%\System32\vcruntime140_1.dll" "%DIST%\" >nul
     copy /y "%SystemRoot%\System32\msvcp140.dll"       "%DIST%\" >nul
+    copy /y "%SystemRoot%\System32\msvcp140_1.dll"     "%DIST%\" >nul
 )
 
 rem Default config: first camera, 4:3, mild beauty + sharpen, push on, window
@@ -65,8 +76,8 @@ rem visible. Written on every run so the package is deterministic (a stale
 rem config from an older build would otherwise ship without "sharpen"/"preset").
 > "%DIST%\config.json" echo {
 >> "%DIST%\config.json" echo   "device": "",
->> "%DIST%\config.json" echo   "width": 960,
->> "%DIST%\config.json" echo   "height": 720,
+>> "%DIST%\config.json" echo   "width": 1920,
+>> "%DIST%\config.json" echo   "height": 1080,
 >> "%DIST%\config.json" echo   "fps": 30,
 >> "%DIST%\config.json" echo   "smooth": 0.00,
 >> "%DIST%\config.json" echo   "white": 0.00,
