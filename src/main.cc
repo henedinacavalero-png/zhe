@@ -52,6 +52,21 @@ std::string ExeDir() {
     return std::string(buf);
 }
 
+// Pure UTF-8 executable directory (never mixes GBK with UTF-8 suffixes like
+// "场景1.json" when installed under a Chinese folder such as Desktop\清颜相机).
+std::string ExeDirUtf8() {
+    wchar_t wbuf[MAX_PATH * 2] = {};
+    const DWORD len = GetModuleFileNameW(nullptr, wbuf, (DWORD)(sizeof(wbuf) / sizeof(wbuf[0])));
+    if (len == 0) return ExeDir();
+    wchar_t* slash = wcsrchr(wbuf, L'\\');
+    if (slash) *slash = L'\0';
+    const int n = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return ExeDir();
+    std::string out((size_t)n - 1, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, out.data(), n, nullptr, nullptr);
+    return out;
+}
+
 double NowMs() {
     using namespace std::chrono;
     return (double)duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count() / 1000.0;
@@ -1666,6 +1681,7 @@ int RunBeautyProbe(const std::string& root) {
 
     const Case cases[] = {
         {"original", 0.0f, 0.0f, 0.0f, 0.0f, false},
+        {"sharpen5_alone", 0.0f, 0.0f, 5.0f, 0.0f, false},
         {"smooth4", 4.0f, 0.0f, 0.0f, 0.0f, false},
         {"smooth4+sha2", 4.0f, 0.0f, 2.0f, 0.0f, false},
         {"smooth4+sha6", 4.0f, 0.0f, 6.0f, 0.0f, false},
@@ -1694,7 +1710,8 @@ int RunBeautyProbe(const std::string& root) {
     printf("\n=========== beauty probe (synthetic chart %dx%d) ===========\n", W, H);
     printf("%-22s %6s %6s %8s %8s %7s %7s %7s\n", "case", "alpha", "sharp", "detail", "luma", "R",
            "G", "B");
-    double detailOrig = -1.0, detailSmooth = -1.0, detailSharp = -1.0, detailBypass = -1.0;
+    double detailOrig = -1.0, detailSharpAlone = -1.0, detailSmooth = -1.0, detailSharp = -1.0,
+           detailBypass = -1.0;
     double lutPatchR = 0.0, lutPatchB = 0.0;
     for (const Case& c : cases) {
         BeautyParams p;
@@ -1755,6 +1772,7 @@ int RunBeautyProbe(const std::string& root) {
                BeautyEngine::MapSmooth(c.smooth), BeautyEngine::MapSharpen(c.sharpen), detail,
                sl / n, sr / n, sg / n, sb / n);
         if (strcmp(c.name, "original") == 0) detailOrig = detail;
+        if (strcmp(c.name, "sharpen5_alone") == 0) detailSharpAlone = detail;
         if (strcmp(c.name, "smooth4") == 0) detailSmooth = detail;
         if (strcmp(c.name, "smooth4+sha2") == 0) detailSharp = detail;
         if (strcmp(c.name, "cube_rb_swap") == 0) {
@@ -1771,6 +1789,11 @@ int RunBeautyProbe(const std::string& root) {
         printf("sharpen recovery : %.3f -> %.3f (%+.1f%% vs smooth4)\n", detailSmooth, detailSharp,
                100.0 * (detailSharp - detailSmooth) / detailSmooth);
     }
+    if (detailOrig > 0 && detailSharpAlone > 0) {
+        printf("sharpen(smooth=0): %.3f -> %.3f (%+.1f%% vs original)\n", detailOrig,
+               detailSharpAlone, 100.0 * (detailSharpAlone - detailOrig) / detailOrig);
+    }
+    const bool sharpAloneOk = (detailSharpAlone > detailOrig * 1.10);
     const bool lutOk = (lutPatchB > 210.0 && lutPatchR < 160.0);
     printf("3D .cube LUT     : R=%.1f B=%.1f (expect B~221 R~149) -> %s\n", lutPatchR, lutPatchB,
            lutOk ? "OK" : "FAIL");
@@ -1818,7 +1841,7 @@ int RunBeautyProbe(const std::string& root) {
     printf("===========================================================\n");
     fflush(stdout);
     engine.Shutdown();
-    return (detailSharp > detailSmooth && lutOk && chromaOk && bypassOk) ? 0 : 3;
+    return (detailSharp > detailSmooth && sharpAloneOk && lutOk && chromaOk && bypassOk) ? 0 : 3;
 }
 
 // ------------------------------------------------------------------
@@ -1842,6 +1865,11 @@ int RunConfigProbe(const std::string& root) {
     a.beauty.bigEye = 3.0f;
     a.beauty.noseSlim = 2.5f;
     a.beauty.chin = -2.0f;
+    a.beauty.smile = 3.5f;
+    a.beauty.forehead = -1.5f;
+    a.beauty.darkCircle = 4.0f;
+    a.beauty.nasolabial = 3.0f;
+    a.beauty.eyebrow = 4.5f;
     a.beauty.lipstick = 5.0f;
     a.beauty.lipstickColor = 4;
     a.beauty.blusher = 3.5f;
@@ -1921,8 +1949,13 @@ int RunConfigProbe(const std::string& root) {
     check("reshape", fabs(b.beauty.slimFace - a.beauty.slimFace) < 0.01f &&
                          fabs(b.beauty.bigEye - a.beauty.bigEye) < 0.01f &&
                          fabs(b.beauty.noseSlim - a.beauty.noseSlim) < 0.01f &&
-                         fabs(b.beauty.chin - a.beauty.chin) < 0.01f);
-    check("makeup", fabs(b.beauty.lipstick - a.beauty.lipstick) < 0.01f &&
+                         fabs(b.beauty.chin - a.beauty.chin) < 0.01f &&
+                         fabs(b.beauty.smile - a.beauty.smile) < 0.01f &&
+                         fabs(b.beauty.forehead - a.beauty.forehead) < 0.01f);
+    check("makeup", fabs(b.beauty.darkCircle - a.beauty.darkCircle) < 0.01f &&
+                        fabs(b.beauty.nasolabial - a.beauty.nasolabial) < 0.01f &&
+                        fabs(b.beauty.eyebrow - a.beauty.eyebrow) < 0.01f &&
+                        fabs(b.beauty.lipstick - a.beauty.lipstick) < 0.01f &&
                         b.beauty.lipstickColor == a.beauty.lipstickColor &&
                         fabs(b.beauty.blusher - a.beauty.blusher) < 0.01f &&
                         b.beauty.blusherStyle == a.beauty.blusherStyle &&
@@ -1973,6 +2006,23 @@ int RunConfigProbe(const std::string& root) {
         check(label, ok);
     }
     const Preset matched = MatchPreset(b.beauty);
+    // Also verify UTF-8 Chinese user preset save -> scan -> load -> delete round-trip.
+    {
+        const std::string pDir = root + "\\logs\\preset_probe";
+        std::string savedPath, perr;
+        const bool sv = SaveUserPreset(pDir, "场景1", a.beauty, savedPath, perr);
+        const auto listed = ScanUserPresets(pDir);
+        bool foundName = false;
+        for (const auto& up : listed) {
+            if (up.name == "场景1") foundName = true;
+        }
+        BeautyParams loadedP;
+        const bool ld = sv && LoadUserPresetFile(savedPath, loadedP) &&
+                        fabs(loadedP.eyebrow - a.beauty.eyebrow) < 0.01f &&
+                        fabs(loadedP.forehead - a.beauty.forehead) < 0.01f;
+        if (sv) DeleteUserPresetFile(savedPath);
+        check("utf8 user preset '场景1'", sv && foundName && ld);
+    }
     printf("[cfgprobe] preset lookup of saved values     : %s\n", PresetKey(matched));
     printf("[cfgprobe] file                              : %s\n", path.c_str());
     printf("[cfgprobe] RESULT                            : %s (%d mismatch)\n",
@@ -2365,7 +2415,8 @@ int main(int argc, char** argv) {
     }
 
     const std::string root = ExeDir();
-    const std::string configPath = root + "\\config.json";
+    const std::string rootUtf8 = ExeDirUtf8();
+    const std::string configPath = rootUtf8 + "\\config.json";
 
     AppConfig cfg;
     std::string cfgError;
@@ -2441,7 +2492,7 @@ int main(int argc, char** argv) {
         fflush(stdout);
         return ok ? 0 : 4;
     }
-    if (configProbe) return RunConfigProbe(root);
+    if (configProbe) return RunConfigProbe(rootUtf8);
     if (dumpProps) return RunDumpProps(cfg, deviceIndex, verifyEffects);
     if (testProps) return RunTestProps(cfg, deviceIndex);
 
@@ -2584,13 +2635,13 @@ int main(int argc, char** argv) {
     ui.deviceIndex = deviceIndex;
     ui.pushEnabled = pushEnabled;
     ui.props = capture.Props();
-    const std::string lutDir = root + "\\luts";
+    const std::string lutDir = rootUtf8 + "\\luts";
     ui.luts = ScanCubeLutDir(lutDir);
-    const std::string overlayDir = root + "\\overlays";
+    const std::string overlayDir = rootUtf8 + "\\overlays";
     ui.overlays = ScanOverlayDir(overlayDir);
-    const std::string bgDir = root + "\\backgrounds";
+    const std::string bgDir = rootUtf8 + "\\backgrounds";
     ui.backgrounds = ScanBackgroundDir(bgDir);
-    const std::string presetsDir = root + "\\presets";
+    const std::string presetsDir = rootUtf8 + "\\presets";
     ui.userPresets = ScanUserPresets(presetsDir);
     ui.softcamRegistered = IsSoftcamRegistered();
 
@@ -2912,12 +2963,15 @@ int main(int argc, char** argv) {
             const BeautyParams& bp0 = ui.params;
             const bool needFace = bp0.slimFace > 0.01f || bp0.bigEye > 0.01f ||
                                   std::fabs(bp0.chin) > 0.01f || bp0.noseSlim > 0.01f ||
-                                  bp0.lipstick > 0.01f || bp0.blusher > 0.01f ||
-                                  bp0.brightEye > 0.01f || bp0.whitenTeeth > 0.01f;
+                                  bp0.smile > 0.01f || std::fabs(bp0.forehead) > 0.01f ||
+                                  bp0.darkCircle > 0.01f || bp0.nasolabial > 0.01f ||
+                                  bp0.eyebrow > 0.01f || bp0.lipstick > 0.01f ||
+                                  bp0.blusher > 0.01f || bp0.brightEye > 0.01f ||
+                                  bp0.whitenTeeth > 0.01f;
             if (needFace) {
                 int expected = 0;
                 if (trackerState.compare_exchange_strong(expected, 1)) {
-                    const std::string modelDir = root + "\\models";
+                    const std::string modelDir = rootUtf8 + "\\models";
                     trackerInitThread = std::thread([&faceTracker, &trackerState, modelDir]() {
                         std::string ferr;
                         if (faceTracker.Init(modelDir, ferr)) {

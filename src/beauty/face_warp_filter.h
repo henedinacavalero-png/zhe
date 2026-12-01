@@ -30,6 +30,8 @@ struct FaceWarpParams {
     float bigEye = 0.0f;    // 0..1 mapped strength
     float noseSlim = 0.0f;  // 0..1 mapped strength
     float chin = 0.0f;      // -1..+1 signed (- = shorten, + = lengthen)
+    float smile = 0.0f;     // 0..1 subtle mouth-corner lift
+    float forehead = 0.0f;  // -1..+1 signed (- = lower hairline, + = raise hairline)
 };
 
 class FaceWarpFilter {

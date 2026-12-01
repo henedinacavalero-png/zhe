@@ -38,6 +38,9 @@ struct NaturalMakeupParams {
     int blushStyle = 0;        // 0..2
     float brightEye = 0.0f;    // 0..1
     float whitenTeeth = 0.0f;  // 0..1
+    float darkCircle = 0.0f;   // 0..1 under-eye concealer
+    float nasolabial = 0.0f;   // 0..1 nasolabial fold softening
+    float eyebrow = 0.0f;      // 0..1 natural eyebrow definition
 };
 
 class NaturalMakeupFilter {

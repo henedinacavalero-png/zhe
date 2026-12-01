@@ -34,6 +34,7 @@ constexpr int kToneStyleCount = 10;
 const char* ToneStyleNameZh(int index);
 
 struct ColorGradeParams {
+    float sharpen = 0.0f;        // 0..1 independent edge-aware USM sharpen
     float shadowLift = 0.0f;     // 0..1
     float highlightRoll = 0.0f;  // 0..1
     float faceLight = 0.0f;      // 0..1

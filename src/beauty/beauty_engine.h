@@ -51,13 +51,19 @@ struct BeautyParams {
     float sharpen = 0.0f;     // 锐化补偿 0..10, only takes effect while smooth > 0
     float ruddy = 0.0f;       // 红润 0..10: warms skin only, neutrals untouched
 
-    // Face-driven parameters. Makeup (lipstick / blusher / brightEye / whitenTeeth)
-    // is wired to NaturalMakeupFilter; restrained reshape (slimFace / bigEye /
-    // chin / noseSlim) is wired to FaceWarpFilter (default 0, glasses/whiteboard safe).
+    // Face-driven parameters. Makeup / skin-detail (darkCircle / nasolabial /
+    // lipstick / blusher / eyebrow / brightEye / whitenTeeth) is wired to
+    // NaturalMakeupFilter; restrained reshape (slimFace / bigEye / chin /
+    // noseSlim / smile / forehead) is wired to FaceWarpFilter (default 0).
     float slimFace = 0.0f;    // 瘦脸 0..10
     float bigEye = 0.0f;      // 大眼 0..10
     float chin = 0.0f;        // 下巴 -5..+5 (- 短 / + 长)
     float noseSlim = 0.0f;    // 瘦鼻 0..10
+    float smile = 0.0f;       // 微笑嘴角 0..10
+    float forehead = 0.0f;    // 额头 / 发际线 -5..+5 (- 低 / + 高)
+    float darkCircle = 0.0f;  // 祛黑眼圈 0..10
+    float nasolabial = 0.0f;  // 淡化法令纹 0..10
+    float eyebrow = 0.0f;     // 自然画眉 0..10
     float lipstick = 0.0f;    // 口红 0..10
     int lipstickColor = 0;    // 色号 0..5 (见 GetLipShade)
     float blusher = 0.0f;     // 腮红 0..10

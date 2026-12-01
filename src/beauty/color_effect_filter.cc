@@ -36,6 +36,7 @@ const char* kColorEffectFragmentShader = R"(
     uniform sampler2D inputImageTexture1;  // 2D-unwrapped 3D .cube LUT strip (N*N x N)
 
     uniform vec2 texelSize;
+    uniform float sharpen;
     uniform float shadowLift;
     uniform float highlightRoll;
     uniform float faceLight;
@@ -171,6 +172,20 @@ const char* kColorEffectFragmentShader = R"(
 
     void main() {
         vec3 base = texture2D(inputImageTexture, textureCoordinate).rgb;
+
+        // ---- 0a. independent edge-aware USM clarity sharpen (works even at smooth=0) ----
+        if (sharpen > 0.001) {
+            vec3 n = texture2D(inputImageTexture, textureCoordinate + vec2(0.0, -texelSize.y)).rgb;
+            vec3 s = texture2D(inputImageTexture, textureCoordinate + vec2(0.0,  texelSize.y)).rgb;
+            vec3 e = texture2D(inputImageTexture, textureCoordinate + vec2( texelSize.x, 0.0)).rgb;
+            vec3 w = texture2D(inputImageTexture, textureCoordinate + vec2(-texelSize.x, 0.0)).rgb;
+            vec3 avg = 0.25 * (n + s + e + w);
+            vec3 hp = base - avg;
+            float hpMag = abs(dot(hp, vec3(0.299, 0.587, 0.114)));
+            float coring = smoothstep(0.008, 0.032, hpMag);
+            vec3 boost = clamp(hp, vec3(-0.20), vec3(0.20)) * (sharpen * 1.85 * coring);
+            base = clamp(base + boost, 0.0, 1.0);
+        }
 
         // ---- 0. skin-weighted ruddy (matches legacy CPU ApplyRuddy math) ----
         if (ruddy > 0.001) {
@@ -420,7 +435,8 @@ void ColorEffectFilter::SetRuddy(float ruddy) {
 
 void ColorEffectFilter::SetGrade(const ColorGradeParams& g) {
     if (!filter_) return;
-    const bool changed = !gradeUploaded_ || Diff(g.shadowLift, grade_.shadowLift) ||
+    const bool changed = !gradeUploaded_ || Diff(g.sharpen, grade_.sharpen) ||
+                         Diff(g.shadowLift, grade_.shadowLift) ||
                          Diff(g.highlightRoll, grade_.highlightRoll) ||
                          Diff(g.faceLight, grade_.faceLight) ||
                          Diff(g.softGlow, grade_.softGlow) || Diff(g.contrast, grade_.contrast) ||
@@ -436,6 +452,7 @@ void ColorEffectFilter::SetGrade(const ColorGradeParams& g) {
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
         gpupixel::GPUPixelGLProgram* p = filter_->GetGlProgram();
         if (!p) return;
+        p->SetUniformValue("sharpen", grade_.sharpen);
         p->SetUniformValue("shadowLift", grade_.shadowLift);
         p->SetUniformValue("highlightRoll", grade_.highlightRoll);
         p->SetUniformValue("faceLight", grade_.faceLight);

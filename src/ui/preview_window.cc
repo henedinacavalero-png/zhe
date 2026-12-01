@@ -901,12 +901,14 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 std::snprintf(cid, sizeof(cid), "##up_exp_%zu", i);
                 ImGui::SetCursorScreenPos(eMin);
                 ImGui::InvisibleButton(cid, ImVec2(actW, rH - 4.0f * S));
+                const bool ehov = ImGui::IsItemHovered();
                 pdl->AddRectFilled(eMin, eMax,
-                                   ImGui::IsItemHovered() ? JellyU32(theme_.tagBg) : colWhite,
+                                   ehov ? JellyU32(theme_.tagBg) : colWhite,
                                    5.0f * S);
                 pdl->AddRect(eMin, eMax, colLine, 5.0f * S, 0, 1.0f);
                 pdl->AddText(fontSmall_, 10.5f * S, ImVec2(eMin.x + 5.0f * S, eMin.y + 6.5f * S),
                              colInkDim, "导");
+                if (ehov) ImGui::SetTooltip("导出为 .json 方案文件");
                 if (ImGui::IsItemClicked()) ui.presetExportPath = up.fullPath;
 
                 // Delete button
@@ -915,12 +917,14 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 std::snprintf(cid, sizeof(cid), "##up_del_%zu", i);
                 ImGui::SetCursorScreenPos(dMin);
                 ImGui::InvisibleButton(cid, ImVec2(bwmax(1.0f, dMax.x - dMin.x), rH - 4.0f * S));
+                const bool dhov = ImGui::IsItemHovered();
                 pdl->AddRectFilled(dMin, dMax,
-                                   ImGui::IsItemHovered() ? IM_COL32(254, 226, 226, 255) : colWhite,
+                                   dhov ? IM_COL32(254, 226, 226, 255) : colWhite,
                                    5.0f * S);
                 pdl->AddRect(dMin, dMax, colLine, 5.0f * S, 0, 1.0f);
                 pdl->AddText(fontSmall_, 11.0f * S, ImVec2(dMin.x + 6.0f * S, dMin.y + 6.0f * S),
                              colInkDim, "x");
+                if (dhov) ImGui::SetTooltip("删除此场景方案");
                 if (ImGui::IsItemClicked()) ui.presetDeletePath = up.fullPath;
 
                 pcy += rH + 5.0f * S;
@@ -1066,11 +1070,14 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     ui.params.white = 0.0f;
                     ui.params.sharpen = 0.0f;
                     ui.params.ruddy = 0.0f;
+                    ui.params.darkCircle = 0.0f;
+                    ui.params.nasolabial = 0.0f;
                 } else if (ui.drawer == 1 && ui.beautySubTab == 1) {
                     ui.params.lipstick = 0.0f;
                     ui.params.lipstickColor = 0;
                     ui.params.blusher = 0.0f;
                     ui.params.blusherStyle = 0;
+                    ui.params.eyebrow = 0.0f;
                     ui.params.brightEye = 0.0f;
                     ui.params.whitenTeeth = 0.0f;
                 } else if (ui.drawer == 1 && ui.beautySubTab == 2) {
@@ -1078,6 +1085,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     ui.params.bigEye = 0.0f;
                     ui.params.noseSlim = 0.0f;
                     ui.params.chin = 0.0f;
+                    ui.params.smile = 0.0f;
+                    ui.params.forehead = 0.0f;
                 } else if (ui.drawer == 2 && ui.colorSubTab == 0) {
                     ui.params.toneStyle = 0;
                     ui.params.toneStrength = 0.0f;
@@ -1242,11 +1251,19 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         };
 
         if (ui.drawer == 1 && ui.beautySubTab == 0) {
-            sectionHdr("美肤（双击滑块可归零）");
+            sectionHdr("基础美肤（双击滑块可归零）");
             slider("##s_smooth", "磨皮", &ui.params.smooth, 0.0f, 10.0f, "%.1f", false);
             slider("##s_white", "美白", &ui.params.white, 0.0f, 10.0f, "%.1f", false);
-            slider("##s_sharp", "锐化补偿", &ui.params.sharpen, 0.0f, 10.0f, "%.1f", false);
+            slider("##s_sharp", "清晰锐化", &ui.params.sharpen, 0.0f, 10.0f, "%.1f", false);
             slider("##s_ruddy", "红润", &ui.params.ruddy, 0.0f, 10.0f, "%.1f", false);
+
+            cy += 4.0f * S;
+            cdl->AddLine(ImVec2(cdx, cy), ImVec2(cdx + cdw, cy), colLine, 1.0f);
+            cy += 12.0f * S;
+
+            sectionHdr("精细修护（改善顶灯阴影与疲态）");
+            slider("##s_darkc", "祛黑眼圈", &ui.params.darkCircle, 0.0f, 10.0f, "%.1f", false);
+            slider("##s_naso", "淡化法令纹", &ui.params.nasolabial, 0.0f, 10.0f, "%.1f", false);
         } else if (ui.drawer == 1 && ui.beautySubTab == 1) {
             // ---- Natural Makeup sub-tab (lips / blush / bright eye / teeth) ----
             const char* fStatus = "拖动下方任意滑块时自动启用人脸追踪";
@@ -1342,7 +1359,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             cdl->AddLine(ImVec2(cdx, cy), ImVec2(cdx + cdw, cy), colLine, 1.0f);
             cy += 12.0f * S;
 
-            sectionHdr("眼神与笑容提亮");
+            sectionHdr("眉眼与笑容提亮");
+            slider("##s_brow", "自然画眉", &ui.params.eyebrow, 0.0f, 10.0f, "%.1f", false);
             slider("##s_beye", "亮眼提神", &ui.params.brightEye, 0.0f, 10.0f, "%.1f", false);
             slider("##s_teeth", "牙齿美白", &ui.params.whitenTeeth, 0.0f, 10.0f, "%.1f", false);
         } else if (ui.drawer == 1 && ui.beautySubTab == 2) {
@@ -1378,6 +1396,9 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             slider("##s_bigeye", "自然大眼", &ui.params.bigEye, 0.0f, 10.0f, "%.1f", false);
             slider("##s_nose", "精致瘦鼻", &ui.params.noseSlim, 0.0f, 10.0f, "%.1f", false);
             slider("##s_chin", "下巴微调（短 / 长）", &ui.params.chin, -5.0f, 5.0f, "%+.1f", false);
+            slider("##s_smile", "微笑嘴角", &ui.params.smile, 0.0f, 10.0f, "%.1f", false);
+            slider("##s_forehead", "额头 / 发际线（低 / 高）", &ui.params.forehead, -5.0f, 5.0f,
+                   "%+.1f", false);
 
             cy += 6.0f * S;
             cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx, cy), colInkDim,

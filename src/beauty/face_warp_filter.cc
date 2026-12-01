@@ -47,6 +47,19 @@ const char* kFaceWarpFragmentShader = R"(
     uniform vec4 chinVec;  // (cx, cy, dx, dy)
     uniform float chinRad;
 
+    // Subtle mouth-corner smile lift (ultra-local)
+    uniform float smileOn;
+    uniform vec4 smileL;   // (cx, cy, dx, dy)
+    uniform vec4 smileR;
+    uniform float smileRad;
+
+    // Hairline / forehead adjust (strictly above eyebrows & glasses)
+    uniform float foreheadOn;
+    uniform vec4 fhC;      // (cx, cy, dx, dy) centre hairline (pt 10)
+    uniform vec4 fhL;      // left hairline (pt 109)
+    uniform vec4 fhR;      // right hairline (pt 338)
+    uniform float fhRad;
+
     vec2 smoothPull(vec2 p, vec2 c, vec2 delta, float rad) {
         vec2 d = p - c;
         float r2 = dot(d, d) / max(rad * rad, 1e-6);
@@ -83,6 +96,17 @@ const char* kFaceWarpFragmentShader = R"(
 
         if (chinOn > 0.5) {
             p = smoothPull(p, chinVec.xy, chinVec.zw, chinRad);
+        }
+
+        if (foreheadOn > 0.5) {
+            p = smoothPull(p, fhC.xy, fhC.zw, fhRad);
+            p = smoothPull(p, fhL.xy, fhL.zw, fhRad * 0.85);
+            p = smoothPull(p, fhR.xy, fhR.zw, fhRad * 0.85);
+        }
+
+        if (smileOn > 0.5) {
+            p = smoothPull(p, smileL.xy, smileL.zw, smileRad);
+            p = smoothPull(p, smileR.xy, smileR.zw, smileRad);
         }
 
         if (noseOn > 0.5) {
@@ -136,7 +160,9 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
     const bool wantEye = p.bigEye > 0.001f;
     const bool wantNose = p.noseSlim > 0.001f;
     const bool wantChin = std::fabs(p.chin) > 0.001f;
-    const bool want = wantSlim || wantEye || wantNose || wantChin;
+    const bool wantSmile = p.smile > 0.001f;
+    const bool wantForehead = std::fabs(p.forehead) > 0.001f;
+    const bool want = wantSlim || wantEye || wantNose || wantChin || wantSmile || wantForehead;
     const bool on = want && lm.valid && lm.weight > 0.015f;
 
     if (!on) {
@@ -236,6 +262,29 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
     const float chinVec[4] = {chinX - ux * (0.05f * faceH), chinY - uy * (0.05f * faceH),
                               ux * chinShift, uy * chinShift};
 
+    // ---- 5. Subtle Smile Lift (mouth corners 61 & 291 along -axis = upward) ----
+    float mLx, mLy, mRx, mRy;
+    ptAp(61, mLx, mLy);
+    ptAp(291, mRx, mRy);
+    const float lipW = std::max(0.02f, std::hypot(mRx - mLx, mRy - mLy));
+    const float smileShift = 0.075f * lipW * std::min(1.0f, p.smile) * lm.weight;
+    const float smileRad = std::max(0.009f, lipW * 0.34f);
+    const float smileL[4] = {mLx, mLy, -ux * smileShift, -uy * smileShift};
+    const float smileR[4] = {mRx, mRy, -ux * smileShift, -uy * smileShift};
+
+    // ---- 6. Forehead / Hairline (pt 10 / 109 / 338, strictly above brows & glasses) ----
+    // forehead < 0 lowers hairline (+axis downward); forehead > 0 raises hairline (-axis upward).
+    float fCx, fCy, fLx, fLy, fRx, fRy;
+    ptAp(10, fCx, fCy);
+    ptAp(109, fLx, fLy);
+    ptAp(338, fRx, fRy);
+    const float fhSigned = std::max(-1.0f, std::min(1.0f, p.forehead));
+    const float fhShift = -0.055f * faceH * fhSigned * lm.weight;
+    const float fhRad = std::max(0.016f, faceH * 0.25f);
+    const float fhC[4] = {fCx, fCy, ux * fhShift, uy * fhShift};
+    const float fhL[4] = {fLx, fLy, ux * fhShift * 0.78f, uy * fhShift * 0.78f};
+    const float fhR[4] = {fRx, fRy, ux * fhShift * 0.78f, uy * fhShift * 0.78f};
+
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
         gpupixel::GPUPixelGLProgram* prog = filter_->GetGlProgram();
         if (!prog) return;
@@ -256,5 +305,14 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
         prog->SetUniformValue("chinOn", wantChin ? 1.0f : 0.0f);
         prog->SetUniformValue("chinVec", chinVec[0], chinVec[1], chinVec[2], chinVec[3]);
         prog->SetUniformValue("chinRad", chinRad);
+        prog->SetUniformValue("smileOn", wantSmile ? 1.0f : 0.0f);
+        prog->SetUniformValue("smileL", smileL[0], smileL[1], smileL[2], smileL[3]);
+        prog->SetUniformValue("smileR", smileR[0], smileR[1], smileR[2], smileR[3]);
+        prog->SetUniformValue("smileRad", smileRad);
+        prog->SetUniformValue("foreheadOn", wantForehead ? 1.0f : 0.0f);
+        prog->SetUniformValue("fhC", fhC[0], fhC[1], fhC[2], fhC[3]);
+        prog->SetUniformValue("fhL", fhL[0], fhL[1], fhL[2], fhL[3]);
+        prog->SetUniformValue("fhR", fhR[0], fhR[1], fhR[2], fhR[3]);
+        prog->SetUniformValue("fhRad", fhRad);
     });
 }

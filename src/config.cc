@@ -173,6 +173,11 @@ void ApplyPreset(Preset p, BeautyParams& params) {
         params.bigEye = 0.0f;
         params.chin = 0.0f;
         params.noseSlim = 0.0f;
+        params.smile = 0.0f;
+        params.forehead = 0.0f;
+        params.darkCircle = 0.0f;
+        params.nasolabial = 0.0f;
+        params.eyebrow = 0.0f;
         params.lipstick = 0.0f;
         params.lipstickColor = 0;
         params.blusher = 0.0f;
@@ -291,6 +296,11 @@ Preset MatchPreset(const BeautyParams& params) {
             fabsf(probe.bigEye - params.bigEye) < 0.01f &&
             fabsf(probe.chin - params.chin) < 0.01f &&
             fabsf(probe.noseSlim - params.noseSlim) < 0.01f &&
+            fabsf(probe.smile - params.smile) < 0.01f &&
+            fabsf(probe.forehead - params.forehead) < 0.01f &&
+            fabsf(probe.darkCircle - params.darkCircle) < 0.01f &&
+            fabsf(probe.nasolabial - params.nasolabial) < 0.01f &&
+            fabsf(probe.eyebrow - params.eyebrow) < 0.01f &&
             fabsf(probe.lipstick - params.lipstick) < 0.01f &&
             probe.lipstickColor == params.lipstickColor &&
             fabsf(probe.blusher - params.blusher) < 0.01f &&
@@ -330,6 +340,11 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     GetFloat(json, "big_eye", cfg.beauty.bigEye);
     GetFloat(json, "chin", cfg.beauty.chin);
     GetFloat(json, "nose_slim", cfg.beauty.noseSlim);
+    GetFloat(json, "smile", cfg.beauty.smile);
+    GetFloat(json, "forehead", cfg.beauty.forehead);
+    GetFloat(json, "dark_circle", cfg.beauty.darkCircle);
+    GetFloat(json, "nasolabial", cfg.beauty.nasolabial);
+    GetFloat(json, "eyebrow", cfg.beauty.eyebrow);
     GetFloat(json, "lipstick", cfg.beauty.lipstick);
     GetFloat(json, "blusher", cfg.beauty.blusher);
     GetInt(json, "blusher_style", cfg.beauty.blusherStyle);
@@ -421,6 +436,10 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     clamp01(cfg.beauty.slimFace);
     clamp01(cfg.beauty.bigEye);
     clamp01(cfg.beauty.noseSlim);
+    clamp01(cfg.beauty.smile);
+    clamp01(cfg.beauty.darkCircle);
+    clamp01(cfg.beauty.nasolabial);
+    clamp01(cfg.beauty.eyebrow);
     clamp01(cfg.beauty.lipstick);
     clamp01(cfg.beauty.blusher);
     clamp01(cfg.beauty.brightEye);
@@ -437,6 +456,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     clamp01(cfg.beauty.lutStrength);
     auto clampSigned = [](float& v) { if (v < -5.0f) v = -5.0f; if (v > 5.0f) v = 5.0f; };
     clampSigned(cfg.beauty.chin);
+    clampSigned(cfg.beauty.forehead);
     clampSigned(cfg.beauty.contrast);
     clampSigned(cfg.beauty.vibrance);
     clampSigned(cfg.beauty.warmth);
@@ -502,6 +522,16 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     sprintf_s(buf, sizeof(buf), "  \"chin\": %.2f,\n", cfg.beauty.chin);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"nose_slim\": %.2f,\n", cfg.beauty.noseSlim);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"smile\": %.2f,\n", cfg.beauty.smile);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"forehead\": %.2f,\n", cfg.beauty.forehead);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"dark_circle\": %.2f,\n", cfg.beauty.darkCircle);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"nasolabial\": %.2f,\n", cfg.beauty.nasolabial);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"eyebrow\": %.2f,\n", cfg.beauty.eyebrow);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"lipstick\": %.2f,\n", cfg.beauty.lipstick);
     out += buf;

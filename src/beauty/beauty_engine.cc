@@ -225,6 +225,11 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     float bigEyeV = params.bigEye;
     float chinV = params.chin;
     float noseV = params.noseSlim;
+    float smileV = params.smile;
+    float foreheadV = params.forehead;
+    float darkCircleV = params.darkCircle;
+    float nasolabialV = params.nasolabial;
+    float eyebrowV = params.eyebrow;
     float lipV = params.lipstick;
     float blushV = params.blusher;
     float brightV = params.brightEye;
@@ -246,7 +251,8 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         brightness = 0.0f;
         sharpen = 0.0f;
         ruddy = 0.0f;
-        slimFaceV = bigEyeV = chinV = noseV = lipV = blushV = brightV = teethV = 0.0f;
+        slimFaceV = bigEyeV = chinV = noseV = smileV = foreheadV = 0.0f;
+        darkCircleV = nasolabialV = eyebrowV = lipV = blushV = brightV = teethV = 0.0f;
         shadowLiftV = highlightRollV = faceLightV = softGlowV = 0.0f;
         contrastV = vibranceV = warmthV = tintV = 0.0f;
         toneStrengthV = lutStrengthV = 0.0f;
@@ -398,7 +404,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         chroma_.SetParams(cp);
     }
 
-    // Restrained local face reshape (slim / big eye / slim nose / chin).
+    // Restrained local face reshape (slim / big eye / slim nose / chin / smile / forehead).
     // Uses transformed landmarks and compact C2 kernels to protect glasses & whiteboards.
     if (warp_.Ready()) {
         warp_.SetImageSize(in.width, in.height);
@@ -407,15 +413,19 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         wp.bigEye = MapFace(bigEyeV);
         wp.noseSlim = MapFace(noseV);
         wp.chin = chinV < -5.0f ? -1.0f : (chinV > 5.0f ? 1.0f : chinV / 5.0f);
+        wp.smile = MapFace(smileV);
+        wp.forehead = foreheadV < -5.0f ? -1.0f : (foreheadV > 5.0f ? 1.0f : foreheadV / 5.0f);
         warp_.Update(landmarks_, tp, wp);
     }
 
     beauty_->SetBlurAlpha(MapSmooth(smooth));
     beauty_->SetWhite(MapWhite(white));
-    beauty_->SetSharpen(MapSharpen(sharpen));
+    // Independent USM sharpen lives in ColorEffectFilter so sharpen works even
+    // when smooth == 0; fall back to GPUPixel's sharpen only if ColorEffectFilter failed.
+    beauty_->SetSharpen(color_.Ready() ? 0.0f : MapSharpen(sharpen));
     if (brightnessActive_) brightness_->setBrightness(brightness);
 
-    // Single-pass exact-polygon natural makeup (lips / blush / brightEye / teeth).
+    // Single-pass exact-polygon natural makeup & skin-detail retouch.
     // Uses transformed landmarks so zoom / pan / mirror / rotation stay aligned.
     if (makeup_.Ready()) {
         makeup_.SetImageSize(in.width, in.height);
@@ -426,6 +436,9 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         mp.blushStyle = params.blusherStyle;
         mp.brightEye = MapFace(brightV);
         mp.whitenTeeth = MapFace(teethV);
+        mp.darkCircle = MapFace(darkCircleV);
+        mp.nasolabial = MapFace(nasolabialV);
+        mp.eyebrow = MapFace(eyebrowV);
         makeup_.Update(landmarks_, tp, mp);
     }
 
@@ -441,6 +454,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         // Load/switch custom .cube LUT if path changed (cached by path).
         const bool lutOk = color_.SetLutFile(params.lutPath);
         ColorGradeParams gp;
+        gp.sharpen = Clamp01(sharpen / 10.0f);
         gp.shadowLift = Clamp01(shadowLiftV / 10.0f);
         gp.highlightRoll = Clamp01(highlightRollV / 10.0f);
         gp.faceLight = Clamp01(faceLightV / 10.0f);
