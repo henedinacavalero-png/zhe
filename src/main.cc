@@ -2470,7 +2470,10 @@ int main(int argc, char** argv) {
             if (ts == 2 && needFace) {
                 faceTracker.Submit(work.data.data(), work.width, work.height, work.stride,
                                    ++faceSeq);
-                const FaceLandmarks lm = faceTracker.Latest();
+                // Bounded sync wait (up to 14 ms): fast ~6 ms ROI tracking finishes
+                // in time for the exact current frame (zero trailing lag on head
+                // motion), while occasional YuNet refresh frames stay within budget.
+                const FaceLandmarks lm = faceTracker.WaitLatest(faceSeq, 14);
                 engine.SetLandmarks(lm);
                 ui.faceTrackState = (lm.valid && lm.weight > 0.05f) ? 2 : 3;
             } else {

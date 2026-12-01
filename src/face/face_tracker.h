@@ -44,6 +44,11 @@ public:
     // Latest smoothed snapshot (lock-free-ish: small mutex).
     FaceLandmarks Latest() const;
 
+    // Waits up to maxWaitMs for landmarks from at least targetSeq, then returns
+    // the latest snapshot. Eliminates async 1-frame makeup lag on fast ROI runs
+    // while keeping a strict latency bound so 30 fps is never jeopardised.
+    FaceLandmarks WaitLatest(uint64_t targetSeq, int maxWaitMs) const;
+
     // Blocks until the worker finished everything submitted so far (tests).
     void WaitIdle();
 

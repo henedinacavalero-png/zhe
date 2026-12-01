@@ -13,12 +13,12 @@
 
 const LipShade& GetLipShade(int index) {
     static const LipShade kShades[kLipShadeCount] = {
-        {"自然豆沙", 0.76f, 0.34f, 0.40f},
-        {"活力珊瑚", 0.92f, 0.40f, 0.34f},
-        {"元气橘粉", 0.94f, 0.49f, 0.36f},
-        {"丝绒正红", 0.76f, 0.14f, 0.20f},
-        {"温柔奶茶", 0.78f, 0.47f, 0.40f},
-        {"显白莓果", 0.70f, 0.18f, 0.38f},
+        {"自然豆沙", 0.74f, 0.36f, 0.42f},
+        {"活力珊瑚", 0.86f, 0.42f, 0.38f},
+        {"元气橘粉", 0.88f, 0.48f, 0.40f},
+        {"丝绒正红", 0.72f, 0.16f, 0.22f},
+        {"温柔奶茶", 0.76f, 0.48f, 0.42f},
+        {"显白莓果", 0.66f, 0.20f, 0.38f},
     };
     if (index < 0 || index >= kLipShadeCount) return kShades[0];
     return kShades[index];
@@ -162,13 +162,14 @@ const char* kNaturalMakeupFragmentShader = R"(
 
                 if (lipstick > 0.001 && lipMask > 0.001) {
                     vec3 shade = vec3(lipR, lipG, lipB);
-                    // Preserve natural lip luminance & specular highlight sheen.
+                    // Natural translucent lip tint: soft-feathered edge + luminance/crease
+                    // preservation + glossy highlight keep so it never looks like flat paint.
                     float l = dot(rgb, vec3(0.299, 0.587, 0.114));
-                    vec3 mulBlend = rgb * mix(vec3(1.0), shade * 1.45, 0.72);
-                    vec3 tinted = mix(mulBlend, softLight(rgb, shade), 0.45);
-                    // Keep bright specular lip highlights glossy rather than flat paint.
-                    float specKeep = smoothstep(0.62, 0.92, l) * 0.35;
-                    float alpha = lipMask * lipstick * weight * 0.68 * (1.0 - specKeep);
+                    vec3 mulBlend = rgb * mix(vec3(1.0), shade * 1.32, 0.62);
+                    vec3 tinted = mix(mulBlend, softLight(rgb, shade), 0.55);
+                    float softMask = lipMask * lipMask * (3.0 - 2.0 * lipMask);
+                    float specKeep = smoothstep(0.55, 0.88, l) * 0.45;
+                    float alpha = softMask * lipstick * weight * 0.50 * (1.0 - specKeep);
                     rgb = mix(rgb, clamp(tinted, 0.0, 1.0), alpha);
                 }
 
@@ -197,16 +198,17 @@ const char* kNaturalMakeupFragmentShader = R"(
             float dR = tiltedEllipse(ap, cheekR, cheekAngleR);
             float mL = smoothstep(1.0, 0.0, dL);
             float mR = smoothstep(1.0, 0.0, dR);
-            float m = max(mL * mL, mR * mR);
+            // Airy cubic falloff eliminates any visible outer circle edge.
+            float m = max(mL * mL * mL, mR * mR * mR);
             if (m > 0.001) {
                 float l = dot(rgb, vec3(0.299, 0.587, 0.114));
                 // Skin warmth + brightness gate prevents tinting dark hair/glasses/whiteboard.
                 float skinGate = smoothstep(-0.02, 0.08, rgb.r - rgb.b) *
-                                 smoothstep(0.12, 0.32, l) *
-                                 (1.0 - smoothstep(0.86, 0.98, l));
+                                 smoothstep(0.14, 0.34, l) *
+                                 (1.0 - smoothstep(0.84, 0.96, l));
                 vec3 bCol = vec3(blushR, blushG, blushB);
-                vec3 bl = mix(rgb * mix(vec3(1.0), bCol * 1.18, 0.72), softLight(rgb, bCol), 0.48);
-                float alpha = m * skinGate * blusher * weight * 0.68;
+                vec3 bl = mix(rgb * mix(vec3(1.0), bCol * 1.18, 0.65), softLight(rgb, bCol), 0.56);
+                float alpha = m * skinGate * blusher * weight * 0.62;
                 rgb = mix(rgb, clamp(bl, 0.0, 1.0), alpha);
             }
         }
@@ -315,7 +317,7 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
     const float lipW = std::hypot((l291x - l61x) * aspect, l291y - l61y);
     const float mouthGap = std::hypot((l14x - l13x) * aspect, l14y - l13y);
     const float mouthOpen = (lipW > 0.005f) ? (mouthGap / lipW) : 0.0f;
-    const float lipFeather = std::max(0.0025f, lipW * 0.035f);
+    const float lipFeather = std::max(0.004f, lipW * 0.068f);
     const float padX = lipFeather * 2.5f / aspect;
     const float padY = lipFeather * 2.5f;
 
@@ -364,29 +366,29 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
     const float faceAng = std::atan2(eyeRArr[1] - eyeLArr[1], eyeRArr[0] - eyeLArr[0]);
     if (p.blushStyle == 1) {
         // 微醺日系: higher & horizontally wider flush right under eyes
-        blushR = 0.94f; blushG = 0.42f; blushB = 0.54f;
+        blushR = 0.94f; blushG = 0.44f; blushB = 0.54f;
         avgPt({117, 118, 119, 50}, cLArr[0], cLArr[1]);
         avgPt({346, 347, 348, 280}, cRArr[0], cRArr[1]);
-        cLArr[2] = cRArr[2] = iod * 0.34f;
-        cLArr[3] = cRArr[3] = iod * 0.18f;
+        cLArr[2] = cRArr[2] = iod * 0.42f;
+        cLArr[3] = cRArr[3] = iod * 0.24f;
         cAngL = cAngR = faceAng;
     } else if (p.blushStyle == 2) {
         // 氛围修容: outer cheekbone warm terracotta sculpt
-        blushR = 0.84f; blushG = 0.48f; blushB = 0.38f;
+        blushR = 0.84f; blushG = 0.48f; blushB = 0.40f;
         avgPt({123, 50, 205, 187}, cLArr[0], cLArr[1]);
         avgPt({352, 280, 425, 411}, cRArr[0], cRArr[1]);
-        cLArr[2] = cRArr[2] = iod * 0.32f;
-        cLArr[3] = cRArr[3] = iod * 0.20f;
+        cLArr[2] = cRArr[2] = iod * 0.40f;
+        cLArr[3] = cRArr[3] = iod * 0.26f;
         const float mirrorSign = (eyeRArr[0] >= eyeLArr[0]) ? 1.0f : -1.0f;
         cAngL = faceAng - 0.35f * mirrorSign;
         cAngR = faceAng + 0.35f * mirrorSign;
     } else {
         // 元气苹果肌: soft natural apple cheeks
-        blushR = 0.95f; blushG = 0.48f; blushB = 0.52f;
+        blushR = 0.94f; blushG = 0.48f; blushB = 0.52f;
         avgPt({118, 50, 205, 101}, cLArr[0], cLArr[1]);
         avgPt({347, 280, 425, 330}, cRArr[0], cRArr[1]);
-        cLArr[2] = cRArr[2] = iod * 0.28f;
-        cLArr[3] = cRArr[3] = iod * 0.24f;
+        cLArr[2] = cRArr[2] = iod * 0.36f;
+        cLArr[3] = cRArr[3] = iod * 0.30f;
         cAngL = cAngR = faceAng;
     }
 

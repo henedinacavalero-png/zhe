@@ -97,12 +97,13 @@ void ResizeToPlanarRgb(const uint8_t* bgra, int w, int h, int stride, int dstW, 
     }
 }
 
-// One-Euro filter: smooth when slow, responsive when fast. Independent per
-// axis, which is all a landmark coordinate needs.
+// One-Euro filter: smooth when slow, near-zero lag when moving.
+// Coordinates are normalised 0..1, so beta must be ~20-30 for head motion
+// (velocity ~0.05..0.3 / s) to open cutoff immediately without trailing.
 struct OneEuro {
-    float minCutoff = 1.2f;
-    float beta = 0.010f;
-    float dCutoff = 1.0f;
+    float minCutoff = 4.0f;
+    float beta = 25.0f;
+    float dCutoff = 2.0f;
     float xPrev = 0.0f;
     float dxPrev = 0.0f;
     double tPrev = 0.0;
@@ -322,7 +323,7 @@ bool FaceTracker::Impl::RunOnce(const uint8_t* bgra, int w, int h, int stride, u
     FaceBox best;
 
     const bool canReuseRoi =
-        hasPrevTrack && framesSinceDetect < 5 && !getenv("YUNET_PROBE") && !getenv("DUMP_DET") &&
+        hasPrevTrack && framesSinceDetect < 10 && !getenv("YUNET_PROBE") && !getenv("DUMP_DET") &&
         !getenv("DUMP_CLS") && !getenv("YUNET_RAW") && prevBoxW > 0.04f && prevBoxH > 0.04f;
 
     if (canReuseRoi) {
@@ -816,11 +817,8 @@ void FaceTracker::Shutdown() {
 void FaceTracker::Submit(const uint8_t* bgra, int width, int height, int stride, uint64_t seq) {
     if (!impl_ || !impl_->worker.joinable() || !bgra || width <= 0 || height <= 0) return;
     const size_t bytes = (size_t)stride * height;
-    // The detector is ~20 ms at 640x640 on CPU, so run inference every other
-    // submitted frame. The worker is async, so the render thread keeps 30 fps and
-    // landmarks simply refresh at ~15 Hz, which is plenty for beauty warps.
-    static std::atomic<uint64_t> submitted{0};
-    if ((submitted.fetch_add(1) % 2) != 0) return;
+    // ROI tracking runs FaceMesh alone in ~5-8 ms on CPU, so submit every frame
+    // (full 30 Hz) to eliminate makeup/reshape trailing lag on head motion.
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         if (impl_->pending) return;  // worker is behind; drop this one
@@ -855,6 +853,17 @@ void FaceTracker::Submit(const uint8_t* bgra, int width, int height, int stride,
 
 FaceLandmarks FaceTracker::Latest() const {
     std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->published;
+}
+
+FaceLandmarks FaceTracker::WaitLatest(uint64_t targetSeq, int maxWaitMs) const {
+    std::unique_lock<std::mutex> lk(impl_->mu);
+    if (maxWaitMs > 0) {
+        impl_->cv.wait_for(lk, std::chrono::milliseconds(maxWaitMs), [this, targetSeq] {
+            return impl_->quit ||
+                   (!impl_->busy && !impl_->pending && impl_->lastPublishedSeq >= targetSeq);
+        });
+    }
     return impl_->published;
 }
 
