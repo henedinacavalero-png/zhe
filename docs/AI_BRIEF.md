@@ -1,7 +1,7 @@
 # AI 交接说明（清颜相机 / beauty_vcam）
 
 > 给接手这个仓库的 AI 或工程师看的第一份文件。读完这份再动代码。
-> 最后更新：2026-12-01（色彩页光影滤镜、推流开关真启停、滤镜静态 CRT）
+> 最后更新：2026-12-01（全 6 阶段完成：专业调色/3D LUT、GPU 构图/PNG 遮罩、30Hz 零拖尾自然淡妆、护镜框/白板局部塑形、GPU YCbCr 绿幕抠图、场景方案与分屏对比）
 
 ---
 
@@ -48,22 +48,24 @@ OpenGL（GPUPixel 内核，跑在自己的隐藏上下文）/ DirectX11 + ImGui�
 
 ```
 SourceImage(输入 RGBA)
+  → TransformFilter     (GPU 缩放 / 平移 / 镜像 / 翻转 / 旋转 / 4:3 画幅)
+  → ChromaKeyFilter     (2-input GPU YCbCr 绿/蓝幕抠图 + 去溢色 + 背景图/纯色替换)
+  → FaceWarpFilter      (局部安全 C2 塑形：镜框下方瘦脸 / 眼眶内大眼 / 瘦鼻 / 下巴)
   → BeautyFaceFilter    (磨皮 / 美白 / 锐化)
-  → ColorEffectFilter   (阴影补光 / 柔光 / 色温 / 风格调色 / 亮度)
+  → NaturalMakeupFilter (单 Pass 精确唇形 6 色口红 / 3 风格肤色门控腮红 / 亮眼 / 美牙)
+  → ColorEffectFilter   (2-input 专业调色 / 10 套人像风格 / .cube 3D LUT / 亮度 / 红润)
+  → OverlayFilter       (2-input 透明 PNG 边框 / 滤色光晕 / 四角 Logo)
   → SinkRawData         (回读 RGBA)
 ```
 
-`ColorEffectFilter` 是自研的单趟着色器（`Filter::CreateWithFragmentShaderString`），
-**亮度也并进去了**，所以正常情况下不再有独立的 `BrightnessFilter` pass。
-如果色彩滤镜创建失败，代码会回落到 `tail → brightness_ → sink_`（`brightnessActive_`），
-保证链尾一定接得上 sink。
+全链均采用 GPUPixel 工厂函数 `Filter::CreateWithFragmentShaderString` 在 `GPUPixelContext::SyncRunWithContext` 内创建（不修改 `third_party/gpupixel`、不在 exe 中派生 `gpupixel::Filter`）。
+GLSL 1.20 铁律：**禁止写 `precision` 声明，禁止使用保留字 `active` 作为 uniform/变量名**；2-input 滤镜需通过 `InitWithFragmentShaderString(frag, 2)` 绑定 slot 1（uniform 名为 `inputImageTexture1` / `textureCoordinate1`），每帧在 `src->Render()` 前触发各副输入 `Render()`。
+所有美颜/淡妆/微调/调色/遮罩/抠图在 `bypass=true`（长按对比原画）时均归零直通，保证 `--beauty-probe` 原画误差 `0.0000`。
 
-`FaceReshapeFilter` / `LipstickFilter` / `BlusherFilter` 代码保留但**默认不创建、不接入链路**：
-reshape 的外轮廓映射还没做对（见 §5），lipstick/blusher 在没有静默版本之前也不参与。
-设环境变量 `BEAUTY_FACE_FILTERS=1` 才会挂上旧链
-（`reshape → beauty → lipstick → blusher`），仅用于实验。
-
-**这一版的实际保证：整条链里没有任何能改变人脸几何的算子，所以点任何预设都不会让脸变形。**
+**人脸追踪与防畸变保证**：
+- `FaceTracker` 默认按需后台异步加载 ONNX（全部人脸滑块为 0 时不加载），修复了官方 YuNet `sqrt(cls*obj)` 解码与正方形像素 ROI 裁剪；启用前帧 ROI 连续追踪 + 满 30Hz 提交 + 14ms 有界同步 `WaitLatest()`，实机 1080p 均值 **~5 ms**，消除移动拖尾。
+- `FaceWarpFilter` 瘦脸仅取镜框下方 8 个下颌轮廓点并内移核中心，实测拉满时戴眼镜边框与白板黑边像素变化 `0.00`。
+- `PreviewWindow` 支持仅预览区的**左右拖动分屏对比**与**九宫格参考线**，绝不污染 `SoftcamSink` 推流帧；左侧提供 `src/presets.{h,cc}` 自定义场景方案管理（支持中文路径 UTF-16 读写及 JSON 导入导出）。
 
 硬约束（踩过坑，别改）：
 

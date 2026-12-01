@@ -4,6 +4,7 @@ rem  install.bat - register the DirectShow Softcam (x64 + x86)
 rem
 rem  Usage (right-click -> Run as administrator, or double-click):
 rem     install.bat                 register camera, ask about autostart
+rem     install.bat /S              silent unattended install (no pause, classroom push)
 rem     install.bat /autostart      register + start with Windows (minimized)
 rem     install.bat /noautostart    register only (unattended)
 rem
@@ -12,6 +13,12 @@ rem  registry stores the absolute path of softcam.dll.
 rem ==================================================================
 setlocal EnableExtensions
 set "HERE=%~dp0"
+set "SILENT=0"
+if /i "%~1"=="/S" set "SILENT=1"
+if /i "%~1"=="--silent" set "SILENT=1"
+if /i "%~1"=="/noautostart" set "SILENT=1"
+if /i "%~2"=="/S" set "SILENT=1"
+if /i "%~2"=="--silent" set "SILENT=1"
 pushd "%HERE%"
 
 net session >nul 2>&1
@@ -47,7 +54,8 @@ echo [OK] camera "DirectShow Softcam" is ready for 32-bit and 64-bit apps.
 
 set "AUTOSTART=ask"
 if /i "%~1"=="/autostart" goto :doauto
-if /i "%~1"=="/noautostart" goto :noauto
+if /i "%~2"=="/autostart" goto :doauto
+if "%SILENT%"=="1" goto :noauto
 goto :askauto
 
 :askauto
@@ -74,7 +82,10 @@ echo.
 echo Next: double-click beauty_vcam.exe, then choose "DirectShow Softcam"
 echo       in your camera application.
 echo.
-if /i "%~1"=="/noautostart" exit /b 0
+if "%SILENT%"=="1" (
+    popd
+    exit /b 0
+)
 pause
 popd
 exit /b 0
@@ -89,7 +100,10 @@ echo [ERR] package files are missing - do not move individual files out of this 
 
 :end
 echo.
-if /i "%~1"=="/noautostart" exit /b 1
+if "%SILENT%"=="1" (
+    popd
+    exit /b 1
+)
 pause
 popd
 exit /b 1

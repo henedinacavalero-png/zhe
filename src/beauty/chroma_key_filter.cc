@@ -172,9 +172,17 @@ const char* kChromaKeyFragmentShader = R"(
         vec3 keyRgb = vec3(keyR, keyG, keyB);
         vec2 pixCC = rgbToCbCr(rgb);
         vec2 keyCC = rgbToCbCr(keyRgb);
-        float chromaDist = length(pixCC - keyCC);
+        // Adaptive luma weight: on real green/blue screens (high key saturation)
+        // stay 100% pure YCbCr so lighting shadows on the backdrop key cleanly;
+        // if a low-saturation backdrop (white wall / grey / black) is picked,
+        // automatically blend in luminance Y so the whole frame never vanishes.
+        float pixY = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+        float keyY = dot(keyRgb, vec3(0.2126, 0.7152, 0.0722));
+        float keySat = length(keyCC);
+        float lumaW = 0.85 * (1.0 - smoothstep(0.04, 0.16, keySat));
+        float chromaDist = length(vec3(pixCC - keyCC, (pixY - keyY) * lumaW));
 
-        // Smooth foreground alpha from YCbCr chroma distance
+        // Smooth foreground alpha from YCbCr(+adaptive Y) distance
         float edge = max(smoothness, 0.006);
         float alpha = smoothstep(similarity, similarity + edge, chromaDist);
 
@@ -357,9 +365,9 @@ void ChromaKeyFilter::SetParams(const ChromaKeyParams& p) {
 
     const SolidBgPreset& sb = GetSolidBgPreset(params_.solidIndex);
     // Map friendly 0..1 sliders to perceptual YCbCr chroma distance ranges:
-    // similarity: 0.04..0.46 (green screen typically sits around 0.16..0.28)
+    // similarity: 0.02..0.36 (default 4.0 -> 0.156, tight & accurate)
     // smoothness: 0.008..0.24
-    const float simDist = 0.04f + std::max(0.0f, std::min(1.0f, params_.similarity)) * 0.42f;
+    const float simDist = 0.02f + std::max(0.0f, std::min(1.0f, params_.similarity)) * 0.34f;
     const float smWidth = 0.008f + std::max(0.0f, std::min(1.0f, params_.smoothness)) * 0.232f;
     const float sp = std::max(0.0f, std::min(1.0f, params_.spill));
     const float fAsp = (float)width_ / (float)std::max(1, height_);

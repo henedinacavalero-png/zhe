@@ -37,6 +37,7 @@
 #include "frame_pipeline.h"
 #include "log.h"
 #include "precise_sleep.h"
+#include "presets.h"
 #include "sender/softcam_sink.h"
 #include "ui/preview_window.h"
 #include "face/face_tracker.h"
@@ -2067,6 +2068,129 @@ std::string PickOverlayFile(HWND owner) {
     return utf8;
 }
 
+// Native Windows file pickers for scene preset JSON import / export (UTF-8).
+std::string PickPresetImportFile(HWND owner) {
+    wchar_t fileBuf[MAX_PATH * 2] = {};
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = L"场景方案 (*.json)\0*.json\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = (DWORD)(sizeof(fileBuf) / sizeof(fileBuf[0]));
+    ofn.lpstrTitle = L"导入场景方案 (.json)";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, fileBuf, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string utf8((size_t)n - 1, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, fileBuf, -1, utf8.data(), n, nullptr, nullptr);
+    return utf8;
+}
+
+std::string PickPresetExportFile(HWND owner, const std::string& defaultNameUtf8) {
+    wchar_t fileBuf[MAX_PATH * 2] = {};
+    if (!defaultNameUtf8.empty()) {
+        MultiByteToWideChar(CP_UTF8, 0, defaultNameUtf8.c_str(), -1, fileBuf,
+                            (int)(sizeof(fileBuf) / sizeof(fileBuf[0]) - 8));
+        wcsncat_s(fileBuf, L".json", _TRUNCATE);
+    }
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = L"场景方案 (*.json)\0*.json\0";
+    ofn.lpstrDefExt = L"json";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = (DWORD)(sizeof(fileBuf) / sizeof(fileBuf[0]));
+    ofn.lpstrTitle = L"导出场景方案 (.json)";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetSaveFileNameW(&ofn)) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, fileBuf, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string utf8((size_t)n - 1, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, fileBuf, -1, utf8.data(), n, nullptr, nullptr);
+    return utf8;
+}
+
+// Checks whether DirectShow Softcam COM (x64 + x86) is registered and points to
+// an existing softcam.dll on disk (detects reboot-restore registry wipes).
+bool IsSoftcamRegistered() {
+    auto checkKey = [](const wchar_t* subkey) -> bool {
+        HKEY hk = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey, 0, KEY_READ, &hk) != ERROR_SUCCESS)
+            return false;
+        wchar_t path[MAX_PATH * 2] = {};
+        DWORD sz = sizeof(path);
+        DWORD type = 0;
+        const LONG rc = RegQueryValueExW(hk, nullptr, nullptr, &type, (LPBYTE)path, &sz);
+        RegCloseKey(hk);
+        if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || path[0] == L'\0')
+            return false;
+        return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+    };
+    const bool ok64 = checkKey(
+        L"SOFTWARE\\Classes\\CLSID\\{AEF3B972-5FA5-4647-9571-358EB472BC9E}\\InprocServer32");
+    const bool ok32 = checkKey(
+        L"SOFTWARE\\Classes\\WOW6432Node\\CLSID\\{AEF3B972-5FA5-4647-9571-358EB472BC9E}\\InprocServer32");
+    return ok64 && ok32;
+}
+
+bool IsProcessElevated() {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
+    TOKEN_ELEVATION elev = {};
+    DWORD sz = sizeof(elev);
+    const bool ok = GetTokenInformation(tok, TokenElevation, &elev, sz, &sz) != 0 &&
+                    elev.TokenIsElevated != 0;
+    CloseHandle(tok);
+    return ok;
+}
+
+// Silently registers x64 + x86 Softcam when running elevated (boot-restore self-heal).
+bool TrySilentRegisterSoftcam(const std::string& root) {
+    if (!IsProcessElevated()) return false;
+    auto runHidden = [](const std::string& exe, const std::string& args) -> bool {
+        if (GetFileAttributesA(exe.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+        std::string cmd = "\"" + exe + "\" " + args;
+        STARTUPINFOA si = {};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi = {};
+        if (!CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                            nullptr, &si, &pi)) {
+            return false;
+        }
+        WaitForSingleObject(pi.hProcess, 8000);
+        DWORD code = 1;
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return code == 0;
+    };
+    const bool r64 = runHidden(root + "\\tools\\reg_softcam_x64.exe",
+                               "register \"" + root + "\\softcam\\x64\\softcam.dll\"");
+    const bool r86 = runHidden(root + "\\tools\\reg_softcam_x86.exe",
+                               "register \"" + root + "\\softcam\\x86\\softcam.dll\"");
+    return r64 && r86;
+}
+
+// Launches install.bat /S elevated via UAC when the user clicks "一键注册驱动".
+void LaunchRegisterSoftcamElevated(const std::string& root, HWND owner) {
+    const std::string bat = root + "\\install.bat";
+    if (GetFileAttributesA(bat.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    SHELLEXECUTEINFOA sei = {};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.hwnd = owner;
+    sei.lpVerb = "runas";
+    sei.lpFile = bat.c_str();
+    sei.lpParameters = "/S";
+    sei.lpDirectory = root.c_str();
+    sei.nShow = SW_HIDE;
+    if (ShellExecuteExA(&sei) && sei.hProcess) {
+        WaitForSingleObject(sei.hProcess, 15000);
+        CloseHandle(sei.hProcess);
+    }
+}
+
 // Native Windows file picker for importing a .cube 3D LUT (UTF-8 return).
 std::string PickCubeLutFile(HWND owner) {
     wchar_t fileBuf[MAX_PATH * 2] = {};
@@ -2408,6 +2532,16 @@ int main(int argc, char** argv) {
              capture.DeviceName().c_str());
     }
 
+    // Boot-restore self-heal: if COM registration was wiped on reboot and we
+    // have admin rights, silently re-register x64 + x86 Softcam before push starts.
+    if (!IsSoftcamRegistered()) {
+        if (TrySilentRegisterSoftcam(root)) {
+            Logf("[SOFTCAM] boot-restore auto-registered x64+x86 COM silently");
+        } else {
+            Logf("[SOFTCAM] COM registration missing (user can 1-click register in 基础)");
+        }
+    }
+
     SoftcamSink sink;
     bool pushEnabled = cfg.push;
     if (pushEnabled) {
@@ -2456,8 +2590,14 @@ int main(int argc, char** argv) {
     ui.overlays = ScanOverlayDir(overlayDir);
     const std::string bgDir = root + "\\backgrounds";
     ui.backgrounds = ScanBackgroundDir(bgDir);
+    const std::string presetsDir = root + "\\presets";
+    ui.userPresets = ScanUserPresets(presetsDir);
+    ui.softcamRegistered = IsSoftcamRegistered();
 
     Frame work;
+    std::vector<uint8_t> beautySplitBuf;
+    std::vector<uint8_t> rawSplitBuf;
+    int splitW = 0, splitH = 0;
     // Fixed present cadence: the camera delivers frames in bursts, so consuming
     // the burst immediately made the preview jump 15 times and then freeze ~460 ms.
     double nextPresentMs = NowMs();
@@ -2628,6 +2768,87 @@ int main(int argc, char** argv) {
             }
         }
 
+        // ---- Custom Scene Presets (save / load / delete / import / export) ----
+        if (ui.presetSaveRequested) {
+            ui.presetSaveRequested = false;
+            std::string savedPath, perr;
+            if (SaveUserPreset(presetsDir, ui.presetSaveName, ui.params, savedPath, perr)) {
+                ui.userPresets = ScanUserPresets(presetsDir);
+                ui.activeUserPreset = ui.presetSaveName;
+                Logf("[PRESET] saved '%s' -> %s", ui.presetSaveName.c_str(), savedPath.c_str());
+            } else {
+                Logf("[PRESET] save failed: %s", perr.c_str());
+            }
+        }
+        if (!ui.presetLoadPath.empty()) {
+            const std::string lp = ui.presetLoadPath;
+            ui.presetLoadPath.clear();
+            BeautyParams loaded;
+            if (LoadUserPresetFile(lp, loaded)) {
+                ui.params = loaded;
+                ui.params.bypass = false;
+                Logf("[PRESET] loaded '%s'", lp.c_str());
+            }
+        }
+        if (!ui.presetDeletePath.empty()) {
+            const std::string dp = ui.presetDeletePath;
+            ui.presetDeletePath.clear();
+            if (DeleteUserPresetFile(dp)) {
+                ui.userPresets = ScanUserPresets(presetsDir);
+                Logf("[PRESET] deleted '%s'", dp.c_str());
+            }
+        }
+        if (!ui.presetExportPath.empty()) {
+            const std::string srcPath = ui.presetExportPath;
+            ui.presetExportPath.clear();
+            BeautyParams toExport;
+            if (LoadUserPresetFile(srcPath, toExport)) {
+                std::string stem = srcPath;
+                const size_t sl = stem.find_last_of("\\/");
+                if (sl != std::string::npos) stem = stem.substr(sl + 1);
+                if (stem.size() > 5 && stem.substr(stem.size() - 5) == ".json")
+                    stem.resize(stem.size() - 5);
+                const std::string dst = PickPresetExportFile(window.Handle(), stem);
+                if (!dst.empty()) {
+                    std::string eerr;
+                    if (ExportUserPresetFile(dst, toExport, eerr)) {
+                        Logf("[PRESET] exported -> %s", dst.c_str());
+                    }
+                }
+            }
+        }
+        if (ui.presetImportRequested) {
+            ui.presetImportRequested = false;
+            const std::string picked = PickPresetImportFile(window.Handle());
+            if (!picked.empty()) {
+                BeautyParams imp;
+                if (LoadUserPresetFile(picked, imp)) {
+                    std::string stem = picked;
+                    const size_t sl = stem.find_last_of("\\/");
+                    if (sl != std::string::npos) stem = stem.substr(sl + 1);
+                    if (stem.size() > 5 && stem.substr(stem.size() - 5) == ".json")
+                        stem.resize(stem.size() - 5);
+                    std::string savedPath, perr;
+                    if (SaveUserPreset(presetsDir, stem, imp, savedPath, perr)) {
+                        ui.userPresets = ScanUserPresets(presetsDir);
+                        ui.activeUserPreset = stem;
+                    }
+                    ui.params = imp;
+                    ui.params.bypass = false;
+                    Logf("[PRESET] imported '%s'", picked.c_str());
+                }
+            }
+        }
+        if (ui.registerSoftcamRequested) {
+            ui.registerSoftcamRequested = false;
+            if (!TrySilentRegisterSoftcam(root)) {
+                LaunchRegisterSoftcamElevated(root, window.Handle());
+            }
+            ui.softcamRegistered = IsSoftcamRegistered();
+            Logf("[SOFTCAM] manual registration check -> %s",
+                 ui.softcamRegistered ? "registered" : "still missing");
+        }
+
         // ---- open the camera driver's own property sheet ----
         // Launched as a separate process: in-process OleCreatePropertyFrame
         // returns immediately while Media Foundation holds the device, whereas
@@ -2736,12 +2957,28 @@ int main(int argc, char** argv) {
             if (procOk) {
                 framesInWindow++;
                 ++processedFrames;
+                const int ow = engine.OutputWidth(), oh = engine.OutputHeight();
                 if (pushEnabled) {
                     const auto tPush0 = std::chrono::steady_clock::now();
-                    sink.Push(engine.Output(), engine.OutputWidth(), engine.OutputHeight());
+                    sink.Push(engine.Output(), ow, oh);
                     if (loopTrace)
                         accPush += std::chrono::duration<double, std::milli>(
                                       std::chrono::steady_clock::now() - tPush0).count();
+                }
+                // Preview-only split-screen compare: cache beauty frame and run
+                // a fast ~1.5 ms bypass pass (TransformFilter only) so left/right
+                // halves align pixel-for-pixel without ever touching Softcam output.
+                if (ui.splitCompare && window.IsVisibleAndRestored()) {
+                    const size_t nb = (size_t)ow * oh * 4;
+                    beautySplitBuf.assign(engine.Output(), engine.Output() + nb);
+                    splitW = ow;
+                    splitH = oh;
+                    BeautyParams rawP = ui.params;
+                    rawP.bypass = true;
+                    if (engine.Process(work, rawP) && engine.OutputWidth() == ow &&
+                        engine.OutputHeight() == oh) {
+                        rawSplitBuf.assign(engine.Output(), engine.Output() + nb);
+                    }
                 }
                 if (!snapshotPath.empty() && processedFrames == 20) {
                     if (SaveSnapshotBmp(snapshotPath.c_str(), engine.Output(), engine.OutputWidth(),
@@ -2842,7 +3079,13 @@ int main(int argc, char** argv) {
 
         if (uiVisible && NowMs() >= nextUiMs) {
             const auto tPump0 = std::chrono::steady_clock::now();
-            window.Pump(ui, engine.Output(), engine.OutputWidth(), engine.OutputHeight());
+            const bool haveSplit = ui.splitCompare && !beautySplitBuf.empty() &&
+                                   !rawSplitBuf.empty() && splitW > 0 && splitH > 0;
+            const uint8_t* pBeauty = haveSplit ? beautySplitBuf.data() : engine.Output();
+            const uint8_t* pRaw = haveSplit ? rawSplitBuf.data() : nullptr;
+            const int pw = haveSplit ? splitW : engine.OutputWidth();
+            const int ph = haveSplit ? splitH : engine.OutputHeight();
+            window.Pump(ui, pBeauty, pw, ph, pRaw);
             if (loopTrace) {
                 accPump += std::chrono::duration<double, std::milli>(
                                std::chrono::steady_clock::now() - tPump0).count();

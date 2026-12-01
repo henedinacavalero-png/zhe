@@ -14,9 +14,24 @@
 
 namespace {
 
+std::wstring PathToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(), (int)s.size(), nullptr, 0);
+    UINT cp = CP_UTF8;
+    if (n <= 0) {
+        cp = CP_ACP;
+        n = MultiByteToWideChar(CP_ACP, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    }
+    if (n <= 0) return std::wstring(s.begin(), s.end());
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(cp, 0, s.c_str(), (int)s.size(), w.data(), n);
+    return w;
+}
+
 std::string ReadAllText(const std::string& path) {
+    const std::wstring wp = PathToWide(path);
     FILE* f = nullptr;
-    if (fopen_s(&f, path.c_str(), "rb") != 0 || !f) return {};
+    if (_wfopen_s(&f, wp.c_str(), L"rb") != 0 || !f) return {};
     std::string data;
     char buf[4096];
     size_t n = 0;
@@ -587,20 +602,21 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     }
     out += "\n}\n";
 
-    const std::string tmp = path + ".tmp";
+    const std::wstring wpath = PathToWide(path);
+    const std::wstring wtmp = wpath + L".tmp";
     FILE* f = nullptr;
-    if (fopen_s(&f, tmp.c_str(), "wb") != 0 || !f) {
-        error = "cannot open " + tmp;
+    if (_wfopen_s(&f, wtmp.c_str(), L"wb") != 0 || !f) {
+        error = "cannot open " + path + ".tmp";
         return false;
     }
     const size_t len = out.size();
     const bool wrote = (fwrite(out.data(), 1, len, f) == len);
     fclose(f);
     if (!wrote) {
-        error = "write failed: " + tmp;
+        error = "write failed: " + path + ".tmp";
         return false;
     }
-    if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    if (!MoveFileExW(wtmp.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         error = "cannot replace " + path + " (error " + std::to_string(GetLastError()) + ")";
         return false;
     }

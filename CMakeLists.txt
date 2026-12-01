@@ -33,6 +33,7 @@ file(GLOB IMGUI_SOURCES
 add_executable(beauty_vcam
   src/main.cc
   src/config.cc
+  src/presets.cc
   src/log.cc
   src/crash_handler.cc
   src/capture/mf_capture.cc

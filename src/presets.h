@@ -1,0 +1,35 @@
+// ------------------------------------------------------------------
+// presets.h - User-named scene presets (create / load / delete / import / export)
+//
+// Each preset is stored as <presetsDir>/<name>.json using the same schema
+// as config.json (BeautyParams snapshot), with full UTF-16 Chinese filename
+// support so teachers can name scenes like "语文早课", "数学板书", "绿幕课件".
+// ------------------------------------------------------------------
+#pragma once
+
+#include <string>
+#include <vector>
+
+#include "beauty/beauty_engine.h"
+
+struct UserPreset {
+    std::string name;      // display name without .json (UTF-8)
+    std::string fullPath;  // absolute path (UTF-8)
+};
+
+// Lists all *.json files in presetsDir (sorted by name, UTF-8).
+std::vector<UserPreset> ScanUserPresets(const std::string& presetsDirUtf8);
+
+// Saves `params` into <presetsDir>/<sanitizedName>.json (creates directory if needed).
+bool SaveUserPreset(const std::string& presetsDirUtf8, const std::string& nameUtf8,
+                    const BeautyParams& params, std::string& outPathUtf8, std::string& err);
+
+// Loads BeautyParams from an arbitrary preset JSON file (UTF-8 path).
+bool LoadUserPresetFile(const std::string& pathUtf8, BeautyParams& outParams);
+
+// Exports `params` to an explicit target .json path (UTF-8).
+bool ExportUserPresetFile(const std::string& pathUtf8, const BeautyParams& params,
+                          std::string& err);
+
+// Deletes a user preset file (UTF-8 path).
+bool DeleteUserPresetFile(const std::string& pathUtf8);

@@ -23,6 +23,7 @@
 #include "beauty/cube_lut.h"
 #include "beauty/overlay_filter.h"
 #include "capture/camera_props.h"
+#include "presets.h"
 #include "ui/ui_theme.h"
 
 struct UiState {
@@ -45,6 +46,8 @@ struct UiState {
     int frameSubTab = 0;     // 0 = 构图, 1 = 贴图与遮罩, 2 = 绿幕抠图
     int faceTrackState = 0;  // 0=未加载 1=加载中 2=就绪(已检测到人脸) 3=就绪(未检测到) 4=失败
     bool showGrid = false;   // preview-only rule-of-thirds overlay (never sent to Softcam)
+    bool splitCompare = false;   // preview-only draggable split-screen before/after
+    float splitRatio = 0.5f;     // 0.05..0.95 split divider position
     bool chromaPicking = false;          // canvas eyedropper mode active
     bool chromaPickCommit = false;       // user clicked canvas at (chromaPickU, chromaPickV)
     float chromaPickU = 0.5f;
@@ -53,6 +56,17 @@ struct UiState {
     std::vector<BgEntry> backgrounds;
     bool bgRefreshRequested = false;
     bool bgImportRequested = false;
+    // Stage 6: custom scene presets + boot-restore Softcam check
+    std::vector<UserPreset> userPresets;
+    std::string activeUserPreset;
+    bool presetSaveRequested = false;
+    std::string presetSaveName;
+    std::string presetLoadPath;
+    std::string presetDeletePath;
+    std::string presetExportPath;
+    bool presetImportRequested = false;
+    bool softcamRegistered = true;
+    bool registerSoftcamRequested = false;
     std::vector<LutEntry> luts;
     bool lutRefreshRequested = false;
     bool lutImportRequested = false;
@@ -79,7 +93,9 @@ public:
     void Destroy();
 
     // Renders one UI frame. Returns false when the window has been closed.
-    bool Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int imgHeight);
+    // rawRgba is optional and only used when ui.splitCompare is enabled.
+    bool Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int imgHeight,
+              const uint8_t* rawRgba = nullptr);
 
     bool ShouldClose() const { return closed_; }
     void ShowFromTray();
@@ -100,6 +116,8 @@ private:
     void ReleaseRenderTarget();
     bool EnsureTexture(int width, int height);
     void UpdateTexture(const uint8_t* rgba, int width, int height);
+    bool EnsureRawTexture(int width, int height);
+    void UpdateRawTexture(const uint8_t* rgba, int width, int height);
     void LoadFonts(float scale);
     void HandleResize();
     void AddTrayIcon();
@@ -121,6 +139,10 @@ private:
     ID3D11RenderTargetView*     renderTarget_ = nullptr;
     ID3D11Texture2D*            frameTexture_ = nullptr;
     ID3D11ShaderResourceView*   frameSrv_ = nullptr;
+    ID3D11Texture2D*            rawTexture_ = nullptr;
+    ID3D11ShaderResourceView*   rawSrv_ = nullptr;
+    int                         rawTexWidth_ = 0;
+    int                         rawTexHeight_ = 0;
     uint64_t                    lastFrameStamp_ = 0;
     int                         texWidth_ = 0;
     int                         texHeight_ = 0;
