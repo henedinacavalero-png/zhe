@@ -1,7 +1,7 @@
 # AI 交接说明（清颜相机 / beauty_vcam）
 
 > 给接手这个仓库的 AI 或工程师看的第一份文件。读完这份再动代码。
-> 最后更新：2026-11-30（UI 重构 + 原生发型/大眼标定完成时）
+> 最后更新：2026-12-01（色彩页光影滤镜、推流开关真启停、滤镜静态 CRT）
 
 ---
 
@@ -28,6 +28,8 @@ OpenGL（GPUPixel 内核，跑在自己的隐藏上下文）/ DirectX11 + ImGui�
 | `src/beauty/gpu111_table.h` | `kGpu111To468[111]`：GPUPixel 美妆网格 → MediaPipe 468 的映射（**生成物，勿手改**） |
 | `src/beauty/reshape_points.h` | `ReshapePoint468()`：**瘦脸/大眼专用**的独立映射（见 §5） |
 | `src/beauty/gpu111_from_468.json` | 上面那张表的 JSON 源，配 `scripts/build_111_table.py` |
+| `src/beauty/color_effect_filter.{h,cc}` | 色彩/光影 pass：阴影补光、柔光、色温、4 套风格调色（**亮度也并在这里**，省一趟全屏） |
+| `src/precise_sleep.h` | 高精度定时器等待，替换所有 `Sleep()`（见 §9b） |
 | `src/face/face_tracker.{h,cc}` | YuNet 检测 + FaceMesh 468 点 + One-Euro 滤波 + 单槽推理线程 |
 | `src/ui/preview_window.{h,cc}` | 五区极简 UI（顶栏/左栏/画布/右栏+抽屉/底栏），全部用 ImDrawList 手绘 |
 | `src/ui/ui_theme.{h,cc}` | 颜色与尺寸 token，`s = dpi/96` |
@@ -46,15 +48,20 @@ OpenGL（GPUPixel 内核，跑在自己的隐藏上下文）/ DirectX11 + ImGui�
 
 ```
 SourceImage(输入 RGBA)
-  → BeautyFaceFilter    (磨皮 / 美白 / 锐化)      ← 默认链只有这三段
-  → BrightnessFilter
+  → BeautyFaceFilter    (磨皮 / 美白 / 锐化)
+  → ColorEffectFilter   (阴影补光 / 柔光 / 色温 / 风格调色 / 亮度)
   → SinkRawData         (回读 RGBA)
 ```
+
+`ColorEffectFilter` 是自研的单趟着色器（`Filter::CreateWithFragmentShaderString`），
+**亮度也并进去了**，所以正常情况下不再有独立的 `BrightnessFilter` pass。
+如果色彩滤镜创建失败，代码会回落到 `tail → brightness_ → sink_`（`brightnessActive_`），
+保证链尾一定接得上 sink。
 
 `FaceReshapeFilter` / `LipstickFilter` / `BlusherFilter` 代码保留但**默认不创建、不接入链路**：
 reshape 的外轮廓映射还没做对（见 §5），lipstick/blusher 在没有静默版本之前也不参与。
 设环境变量 `BEAUTY_FACE_FILTERS=1` 才会挂上旧链
-（`reshape → beauty → lipstick → blusher → brightness`），仅用于实验。
+（`reshape → beauty → lipstick → blusher`），仅用于实验。
 
 **这一版的实际保证：整条链里没有任何能改变人脸几何的算子，所以点任何预设都不会让脸变形。**
 
@@ -125,6 +132,15 @@ bigEye:   (74,72) (77,75)   radius = |P72-P74| * 5
   `hw.<设备名>.<属性>` = `"<值>,<a|m>"`，`a` 是自动。
 - Softcam 必须 **x86 + x64 双注册**；主程序只有 x64；`scSendFrame` 要
   packed / top-down / BGR24 / `3*w*h`。
+- **`softcam.dll` 必须用静态 CRT（/MT）编译**。它被授课软件 / 浏览器 / 会议软件
+  *加载进它们自己的进程*，那些进程只在自己目录和 System32/SysWOW64 找依赖，
+  看不到我们包里的 `msvcp140.dll`。用 /MD 的话，没装 VC++ 运行库的干净机器上
+  摄像头会凭空消失。`scripts/build_softcam.bat` 会自动写
+  `third_party/softcam/Directory.Build.targets` 强制 /MT 并去掉工程里硬编码的
+  `msvcrt.lib`，然后全量 Rebuild（增量构建会留下旧的 /MD 目标文件）。
+  验收：`dumpbin /dependents softcam.dll` 只剩 `kernel32 / ole32 / winmm / advapi32`。
+- 滤镜一旦注册，**任何枚举摄像头的程序都会加载它**（Chrome、Edge、会议软件…），
+  所以这个 DLL 经常处于被占用状态，替换它之前要先关掉那些程序或重启。
 - 判断流畅度**不要用驱动上报的 fps**，用 `--capture-cadence`（unique frames）。
 
 ---
@@ -164,8 +180,14 @@ beauty_vcam.exe --dump-cam-props           :: 18 项硬件属性当前值
 
 - 全部用 `ImDrawList` 手绘 + `InvisibleButton` 判定，**没有用 ImGui 标准控件**。
 - 尺寸取 `ImGui::GetIO().DisplaySize`，**不要用 `clientWidth_`**（只在 WM_SIZE 更新，会滞后）。
-- 「色彩」页只有亮度一个真实参数，其余未接入的控件**故意不放**（不放空壳滑块）。
-- 「基础」页里 1080p/720p 选择会写 config，提示重启生效。
+- 「色彩」页现在是真实功能：4 枚风格胶囊（原色 / 清透冷白 / 暖光粉嫩 / 高级质感）+
+  5 个滑块（滤镜强度 / 阴影补光 / 柔光美肤 / 色温 / 亮度），全部直达 `ColorEffectFilter`。
+- 「基础」页里 1080p/720p 选择会**立即写 config.json**，提示重启生效。
+- 底栏推流胶囊是**真启停**：调 `sink.Start()` / `sink.Stop()`，停止后设备从系统里消失，
+  不再是「定格重发最后一帧」。
+- 参数：`BeautyParams` 里的 `shadowLift / softGlow / warmth / toneStyle / toneStrength`，
+  config 键名 `shadow_lift / soft_glow / warmth / tone_style / tone_strength`。
+  `bypass`（按住对比原画）时这些必须全部归零，`--beauty-probe` 会断言逐像素一致。
 
 ---
 
@@ -180,6 +202,9 @@ beauty_vcam.exe --dump-cam-props           :: 18 项硬件属性当前值
 4. 消费端（钉钉 / 微信 / 腾讯会议）只验证过「能打开、能出画面」，没有长时间实测。
 5. 软摄像头只有一种尺寸（当前 1920×1080），强行要 640×480 的软件会打不开。
 6. `third_party\softcam` 是有本地改动的子模块，提交时注意别带进去。
+7. **色彩滤镜的着色器不能写 `precision` 声明**：GPUPixel 在 Windows 走 GLSL 1.20，
+   `precision highp float;` 是语法错误，而工厂函数**忽略编译失败**——整段 pass 被静默丢弃，
+   表现成「滑块能拖但画面没变化」，很难查。改完一定要用 `--beauty-probe` 看数值。
 
 ## 9b. 性能：三个已经踩过并修掉的坑
 
@@ -212,3 +237,6 @@ beauty_vcam.exe --dump-cam-props           :: 18 项硬件属性当前值
 - 不要在 `UpdateTexture` 里做 RGB/BGR 交换（现在是正确的）。
 - 不要用驱动 fps 判断流畅度。
 - 不要把 `onxxruntime.dll` / `models\` 从 POST_BUILD 拷贝里删掉。
+- 不要把 `softcam` 工程改回 /MD（§6，干净机器上会丢摄像头）。
+- 不要在 GPUPixel 的着色器里写 `precision` 声明（§9 第 7 条）。
+- 不要在 `config.json` 里留 `*.bak` 之类的东西：`scripts/verify_dist.ps1` 会拦。
