@@ -27,6 +27,7 @@ const SolidBgPreset& GetSolidBgPreset(int index) {
         {"纯净白板", 0.96f, 0.97f, 0.98f},
         {"演播深蓝", 0.14f, 0.22f, 0.36f},
         {"温暖米白", 0.95f, 0.92f, 0.87f},
+        {"暗灰演播", 0.18f, 0.18f, 0.19f},
     };
     if (index < 0 || index >= kSolidBgCount) return kPresets[0];
     return kPresets[index];
@@ -121,22 +122,29 @@ const char* kPassthroughFrag = R"(
     }
 )";
 
-// 2-input GLSL 1.20 YCbCr Chroma Key shader (NEVER write `precision` or `active`!).
-// Slot 0 = inputImageTexture (camera), Slot 1 = inputImageTexture1 (background).
+// 3-input GLSL 1.20 Smart Matting shader (NEVER write `precision` or `active`!).
+// Slot 0 = inputImageTexture  (live 1080p transformed camera frame)
+// Slot 1 = inputImageTexture1 (cached virtual background image)
+// Slot 2 = inputImageTexture2 (256x144 AI portrait alpha matte)
 const char* kChromaKeyFragmentShader = R"(
     varying vec2 textureCoordinate;
     varying vec2 textureCoordinate1;
+    varying vec2 textureCoordinate2;
     uniform sampler2D inputImageTexture;
     uniform sampler2D inputImageTexture1;
+    uniform sampler2D inputImageTexture2;
 
-    uniform float keyOn;
+    uniform float keyOn;        // 1.0 = matting enabled, 0.0 = exact passthrough
+    uniform float keyMode;      // 0.0 = AI portrait matting, 1.0 = green/blue chroma key
+    uniform float maskReady;    // 1.0 = valid AI matte bound on slot 2
     uniform float keyR;
     uniform float keyG;
     uniform float keyB;
-    uniform float similarity;   // chroma distance threshold (~0.02..0.48)
-    uniform float smoothness;   // edge feather width (~0.005..0.28)
-    uniform float spill;        // despill strength (0..1)
-    uniform float useBgImage;   // 1.0 = sample inputImageTexture1, 0.0 = solid colour
+    uniform float similarity;   // 0..1 slider (AI = threshold, chroma = chroma dist)
+    uniform float smoothness;   // 0..1 slider (edge feather)
+    uniform float spill;        // 0..1 slider (AI = halo removal, chroma = despill)
+    uniform float bgMode;       // 0.0 = solid, 1.0 = image, 2.0 = Bokeh background blur
+    uniform float blurRadius;   // 0..1 normalized blur radius (in UV Y units)
     uniform float solidR;
     uniform float solidG;
     uniform float solidB;
@@ -161,6 +169,44 @@ const char* kChromaKeyFragmentShader = R"(
         return clamp(o, vec2(0.0), vec2(1.0));
     }
 
+    // 16-tap dual-ring disc Bokeh blur with foreground-rejection weighting so
+    // the speaker's hair/shoulders never bleed halo-like into blurred background.
+    vec3 sampleBokehBg(vec2 uv, float radY, float asp, float useAiWeight) {
+        vec2 rScale = vec2(radY / max(asp, 0.5), radY);
+        vec3 acc = vec3(0.0);
+        float wSum = 0.0;
+
+        // Inner ring (6 taps at 0.50 * r)
+        for (int i = 0; i < 6; ++i) {
+            float ang = float(i) * 1.0471975 + 0.25;
+            vec2 off = vec2(cos(ang), sin(ang)) * rScale * 0.50;
+            vec2 suv = clamp(uv + off, vec2(0.0), vec2(1.0));
+            vec3 c = texture2D(inputImageTexture, suv).rgb;
+            float w = 1.0;
+            if (useAiWeight > 0.5) {
+                float ma = texture2D(inputImageTexture2, suv).r;
+                w = 0.12 + 0.88 * (1.0 - smoothstep(0.25, 0.70, ma));
+            }
+            acc += c * w;
+            wSum += w;
+        }
+        // Outer ring (10 taps at 1.00 * r)
+        for (int j = 0; j < 10; ++j) {
+            float ang = float(j) * 0.6283185 + 0.10;
+            vec2 off = vec2(cos(ang), sin(ang)) * rScale;
+            vec2 suv = clamp(uv + off, vec2(0.0), vec2(1.0));
+            vec3 c = texture2D(inputImageTexture, suv).rgb;
+            float w = 0.85;
+            if (useAiWeight > 0.5) {
+                float ma = texture2D(inputImageTexture2, suv).r;
+                w *= 0.12 + 0.88 * (1.0 - smoothstep(0.25, 0.70, ma));
+            }
+            acc += c * w;
+            wSum += w;
+        }
+        return acc / max(wSum, 0.001);
+    }
+
     void main() {
         vec4 fg = texture2D(inputImageTexture, textureCoordinate);
         if (keyOn < 0.5) {
@@ -168,46 +214,131 @@ const char* kChromaKeyFragmentShader = R"(
             return;
         }
 
-        vec3 rgb = fg.rgb;
-        vec3 keyRgb = vec3(keyR, keyG, keyB);
-        vec2 pixCC = rgbToCbCr(rgb);
-        vec2 keyCC = rgbToCbCr(keyRgb);
-        // Adaptive luma weight: on real green/blue screens (high key saturation)
-        // stay 100% pure YCbCr so lighting shadows on the backdrop key cleanly;
-        // if a low-saturation backdrop (white wall / grey / black) is picked,
-        // automatically blend in luminance Y so the whole frame never vanishes.
-        float pixY = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-        float keyY = dot(keyRgb, vec3(0.2126, 0.7152, 0.0722));
-        float keySat = length(keyCC);
-        float lumaW = 0.85 * (1.0 - smoothstep(0.04, 0.16, keySat));
-        float chromaDist = length(vec3(pixCC - keyCC, (pixY - keyY) * lumaW));
+        vec3 cleanFg = fg.rgb;
+        float alpha = 1.0;
 
-        // Smooth foreground alpha from YCbCr(+adaptive Y) distance
-        float edge = max(smoothness, 0.006);
-        float alpha = smoothstep(similarity, similarity + edge, chromaDist);
+        if (keyMode < 0.5) {
+            // --- Mode 0: AI Portrait Matting (No Green Screen) ---
+            if (maskReady < 0.5) {
+                gl_FragColor = fg;
+                return;
+            }
+            vec2 muv = textureCoordinate2;
+            vec2 mstep = vec2(1.0 / 256.0, 1.0 / 144.0);
+            float mC = texture2D(inputImageTexture2, muv).r;
+            float mL = texture2D(inputImageTexture2, clamp(muv + vec2(-mstep.x, 0.0), vec2(0.0), vec2(1.0))).r;
+            float mR = texture2D(inputImageTexture2, clamp(muv + vec2( mstep.x, 0.0), vec2(0.0), vec2(1.0))).r;
+            float mU = texture2D(inputImageTexture2, clamp(muv + vec2(0.0, -mstep.y), vec2(0.0), vec2(1.0))).r;
+            float mD = texture2D(inputImageTexture2, clamp(muv + vec2(0.0,  mstep.y), vec2(0.0), vec2(1.0))).r;
+            float mMin = min(mC, min(min(mL, mR), min(mU, mD)));
+            float mMax = max(mC, max(max(mL, mR), max(mU, mD)));
 
-        // Spill suppression (removes green/blue bounce light on hair, skin & white clothes)
-        vec3 cleanFg = rgb;
-        if (spill > 0.001) {
-            float spillBand = max(edge * 2.2, 0.08);
-            float spillFactor = 1.0 - smoothstep(similarity * 0.85, similarity + spillBand, chromaDist);
-            float luma = dot(cleanFg, vec3(0.2126, 0.7152, 0.0722));
-            // Neutralise chroma tint along the matte transition fringe
-            cleanFg = mix(cleanFg, vec3(luma), spillFactor * spill * 0.72);
-            // Dedicated green-screen / blue-screen excess channel clamp
-            if (keyG >= keyR && keyG >= keyB) {
-                float rbAvg = 0.5 * (cleanFg.r + cleanFg.b);
-                float excessG = max(0.0, cleanFg.g - rbAvg);
-                cleanFg.g -= excessG * spill * (0.55 + 0.45 * spillFactor);
-            } else if (keyB >= keyR && keyB >= keyG) {
-                float rgAvg = 0.5 * (cleanFg.r + cleanFg.g);
-                float excessB = max(0.0, cleanFg.b - rgAvg);
-                cleanFg.b -= excessB * spill * (0.55 + 0.45 * spillFactor);
+            float alphaRef = mC;
+            if (mMax < 0.02) {
+                alphaRef = 0.0;
+            } else if (mMin > 0.98) {
+                alphaRef = 1.0;
+            } else {
+                // Joint Bilateral Upsample guided by full 1080p RGB frame:
+                // snaps the 256x144 AI mask onto crisp 1080p hair/collar/glasses edges.
+                float wSum = 0.0;
+                float aSum = 0.0;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        vec2 off = vec2(float(dx), float(dy)) * mstep * 0.95;
+                        vec2 suv = clamp(textureCoordinate + off, vec2(0.0), vec2(1.0));
+                        vec2 smuv = clamp(muv + off, vec2(0.0), vec2(1.0));
+                        vec3 colQ = texture2D(inputImageTexture, suv).rgb;
+                        float aQ = texture2D(inputImageTexture2, smuv).r;
+                        vec3 dc = colQ - fg.rgb;
+                        float r2 = float(dx * dx + dy * dy);
+                        float w = exp(-r2 * 0.45 - dot(dc, dc) * 22.0);
+                        aSum += aQ * w;
+                        wSum += w;
+                    }
+                }
+                // 4 outer cardinal taps widen bilateral support across 144p texel boundaries
+                for (int k = 0; k < 4; ++k) {
+                    vec2 dir = (k == 0) ? vec2(1.0, 0.0) :
+                               (k == 1) ? vec2(-1.0, 0.0) :
+                               (k == 2) ? vec2(0.0, 1.0) : vec2(0.0, -1.0);
+                    vec2 off = dir * mstep * 1.75;
+                    vec2 suv = clamp(textureCoordinate + off, vec2(0.0), vec2(1.0));
+                    vec2 smuv = clamp(muv + off, vec2(0.0), vec2(1.0));
+                    vec3 colQ = texture2D(inputImageTexture, suv).rgb;
+                    float aQ = texture2D(inputImageTexture2, smuv).r;
+                    vec3 dc = colQ - fg.rgb;
+                    float w = exp(-1.55 - dot(dc, dc) * 22.0);
+                    aSum += aQ * w;
+                    wSum += w;
+                }
+                alphaRef = aSum / max(wSum, 0.0001);
+            }
+
+            float thr = clamp(0.18 + similarity * 0.56 + spill * 0.055, 0.14, 0.84);
+            float fea = max(0.04, smoothness * 0.38);
+            alpha = smoothstep(thr - fea * 0.5, thr + fea * 0.5, alphaRef);
+
+            // White-wall / bright-backdrop edge halo decontamination:
+            // pull semi-transparent hair/collar fringe colour from interior foreground
+            // along the inward alpha gradient so dark hair has zero white outline.
+            if (spill > 0.001 && alpha > 0.01 && alpha < 0.98) {
+                vec2 grad = vec2(mR - mL, mD - mU);
+                float gLen = length(grad);
+                if (gLen > 0.015) {
+                    vec2 inUv = clamp(textureCoordinate + (grad / gLen) * (mstep * 1.15),
+                                      vec2(0.0), vec2(1.0));
+                    vec3 innerCol = texture2D(inputImageTexture, inUv).rgb;
+                    float pull = smoothstep(0.98, 0.10, alpha) * spill * 0.92;
+                    cleanFg = mix(cleanFg, innerCol, pull);
+                }
+            }
+        } else {
+            // --- Mode 1: Pure GPU YCbCr Chroma Key (Green / Blue Screen) ---
+            vec3 rgb = fg.rgb;
+            vec3 keyRgb = vec3(keyR, keyG, keyB);
+            vec2 pixCC = rgbToCbCr(rgb);
+            vec2 keyCC = rgbToCbCr(keyRgb);
+            // Adaptive luma weight: pure YCbCr on green/blue screens, blends Y
+            // automatically if a low-saturation backdrop (white wall/black) is picked.
+            float pixY = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+            float keyY = dot(keyRgb, vec3(0.2126, 0.7152, 0.0722));
+            float keySat = length(keyCC);
+            float lumaW = 0.85 * (1.0 - smoothstep(0.04, 0.16, keySat));
+            float chromaDist = length(vec3(pixCC - keyCC, (pixY - keyY) * lumaW));
+
+            float simDist = 0.02 + similarity * 0.34;
+            float smWidth = 0.008 + smoothness * 0.232;
+            float edge = max(smWidth, 0.006);
+            alpha = smoothstep(simDist, simDist + edge, chromaDist);
+
+            if (spill > 0.001) {
+                float spillBand = max(edge * 2.2, 0.08);
+                float spillFactor = 1.0 - smoothstep(simDist * 0.85, simDist + spillBand, chromaDist);
+                float luma = dot(cleanFg, vec3(0.2126, 0.7152, 0.0722));
+                cleanFg = mix(cleanFg, vec3(luma), spillFactor * spill * 0.72);
+                if (keyG >= keyR && keyG >= keyB) {
+                    float rbAvg = 0.5 * (cleanFg.r + cleanFg.b);
+                    float excessG = max(0.0, cleanFg.g - rbAvg);
+                    cleanFg.g -= excessG * spill * (0.55 + 0.45 * spillFactor);
+                } else if (keyB >= keyR && keyB >= keyG) {
+                    float rgAvg = 0.5 * (cleanFg.r + cleanFg.g);
+                    float excessB = max(0.0, cleanFg.b - rgAvg);
+                    cleanFg.b -= excessB * spill * (0.55 + 0.45 * spillFactor);
+                }
             }
         }
 
+        if (alpha >= 0.998) {
+            gl_FragColor = vec4(clamp(cleanFg, 0.0, 1.0), fg.a);
+            return;
+        }
+
         vec3 bgCol = vec3(solidR, solidG, solidB);
-        if (useBgImage > 0.5) {
+        if (bgMode > 1.5) {
+            float useAiW = (keyMode < 0.5 && maskReady > 0.5) ? 1.0 : 0.0;
+            bgCol = sampleBokehBg(textureCoordinate, blurRadius, frameAspect, useAiW);
+        } else if (bgMode > 0.5) {
             vec2 buv = coverUv(textureCoordinate1, frameAspect, bgAspect);
             bgCol = texture2D(inputImageTexture1, buv).rgb;
         }
@@ -254,7 +385,7 @@ bool ChromaKeyFilter::Init(const std::string& name) {
     bool ok = false;
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
         filter_ = gpupixel::Filter::CreateWithFragmentShaderString(kPassthroughFrag);
-        if (filter_ && filter_->InitWithFragmentShaderString(kChromaKeyFragmentShader, 2)) {
+        if (filter_ && filter_->InitWithFragmentShaderString(kChromaKeyFragmentShader, 3)) {
             filter_->SetFilterClassName(name);
             ok = true;
         }
@@ -267,23 +398,35 @@ bool ChromaKeyFilter::Init(const std::string& name) {
     const uint8_t px[4] = {224, 229, 235, 255};
     dummySource_ = gpupixel::SourceImage::CreateFromBuffer(1, 1, 4, px);
     if (dummySource_) dummySource_->AddSink(filter_, 1);
+
+    const uint8_t mpx[4] = {255, 255, 255, 255};
+    dummyMaskSource_ = gpupixel::SourceImage::CreateFromBuffer(1, 1, 4, mpx);
+    if (dummyMaskSource_) dummyMaskSource_->AddSink(filter_, 2);
     return true;
 }
 
 void ChromaKeyFilter::Shutdown() {
-    if (!filter_ && !bgSource_ && !dummySource_) return;
+    if (!filter_ && !bgSource_ && !dummySource_ && !maskSource_ && !dummyMaskSource_) return;
     auto f = filter_;
     auto bg = bgSource_;
     auto dm = dummySource_;
+    auto ms = maskSource_;
+    auto dms = dummyMaskSource_;
     filter_.reset();
     bgSource_.reset();
     dummySource_.reset();
+    maskSource_.reset();
+    dummyMaskSource_.reset();
     bgLoaded_ = false;
+    maskValid_ = false;
+    lastMaskSeq_ = 0;
     loadedPath_.clear();
     uploaded_ = false;
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
         bg.reset();
         dm.reset();
+        ms.reset();
+        dms.reset();
         f.reset();
     });
 }
@@ -344,19 +487,46 @@ bool ChromaKeyFilter::SetBackgroundFile(const std::string& utf8Path) {
     return true;
 }
 
+void ChromaKeyFilter::SetPortraitMask(const PortraitMask& mask) {
+    if (!filter_) return;
+    const size_t expected = (size_t)PortraitMask::kWidth * PortraitMask::kHeight * 4;
+    if (!mask.valid || mask.rgba.size() != expected) {
+        if (maskValid_) {
+            maskValid_ = false;
+            lastMaskSeq_ = 0;
+            maskSource_.reset();
+            if (dummyMaskSource_) dummyMaskSource_->AddSink(filter_, 2);
+        }
+        return;
+    }
+    if (maskValid_ && mask.seq == lastMaskSeq_ && maskSource_) return;
+
+    auto src = gpupixel::SourceImage::CreateFromBuffer(PortraitMask::kWidth, PortraitMask::kHeight,
+                                                       4, mask.rgba.data());
+    if (!src) return;
+    src->AddSink(filter_, 2);
+    maskSource_ = src;
+    maskValid_ = true;
+    lastMaskSeq_ = mask.seq;
+}
+
 void ChromaKeyFilter::SetParams(const ChromaKeyParams& p) {
     if (!filter_) return;
-    const bool useImg = (p.bgMode == 1) && bgLoaded_;
-    const bool changed = !uploaded_ || p.enabled != params_.enabled || Diff(p.keyR, params_.keyR) ||
+    const int effBgMode = (p.bgMode == 2) ? 2 : ((p.bgMode == 1 && bgLoaded_) ? 1 : 0);
+    const bool changed = !uploaded_ || p.enabled != params_.enabled ||
+                         p.keyMode != params_.keyMode || Diff(p.keyR, params_.keyR) ||
                          Diff(p.keyG, params_.keyG) || Diff(p.keyB, params_.keyB) ||
                          Diff(p.similarity, params_.similarity) ||
                          Diff(p.smoothness, params_.smoothness) || Diff(p.spill, params_.spill) ||
-                         p.bgMode != params_.bgMode || p.solidIndex != params_.solidIndex;
+                         Diff(p.bgBlur, params_.bgBlur) || p.bgMode != params_.bgMode ||
+                         p.solidIndex != params_.solidIndex;
     if (!changed && uploaded_) {
-        // Still keep useBgImage synced if background image just loaded/cleared
         gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
             gpupixel::GPUPixelGLProgram* prog = filter_->GetGlProgram();
-            if (prog) prog->SetUniformValue("useBgImage", useImg ? 1.0f : 0.0f);
+            if (prog) {
+                prog->SetUniformValue("bgMode", (float)effBgMode);
+                prog->SetUniformValue("maskReady", maskValid_ ? 1.0f : 0.0f);
+            }
         });
         return;
     }
@@ -364,12 +534,11 @@ void ChromaKeyFilter::SetParams(const ChromaKeyParams& p) {
     uploaded_ = true;
 
     const SolidBgPreset& sb = GetSolidBgPreset(params_.solidIndex);
-    // Map friendly 0..1 sliders to perceptual YCbCr chroma distance ranges:
-    // similarity: 0.02..0.36 (default 4.0 -> 0.156, tight & accurate)
-    // smoothness: 0.008..0.24
-    const float simDist = 0.02f + std::max(0.0f, std::min(1.0f, params_.similarity)) * 0.34f;
-    const float smWidth = 0.008f + std::max(0.0f, std::min(1.0f, params_.smoothness)) * 0.232f;
+    const float sim = std::max(0.0f, std::min(1.0f, params_.similarity));
+    const float sm = std::max(0.0f, std::min(1.0f, params_.smoothness));
     const float sp = std::max(0.0f, std::min(1.0f, params_.spill));
+    // Blur radius in normalised Y coordinates: 0.004 (~4px) .. 0.024 (~26px at 1080p)
+    const float blurY = 0.004f + std::max(0.0f, std::min(1.0f, params_.bgBlur)) * 0.020f;
     const float fAsp = (float)width_ / (float)std::max(1, height_);
     const float bAsp = (float)bgWidth_ / (float)std::max(1, bgHeight_);
 
@@ -377,13 +546,16 @@ void ChromaKeyFilter::SetParams(const ChromaKeyParams& p) {
         gpupixel::GPUPixelGLProgram* prog = filter_->GetGlProgram();
         if (!prog) return;
         prog->SetUniformValue("keyOn", params_.enabled ? 1.0f : 0.0f);
+        prog->SetUniformValue("keyMode", (float)(params_.keyMode == 1 ? 1 : 0));
+        prog->SetUniformValue("maskReady", maskValid_ ? 1.0f : 0.0f);
         prog->SetUniformValue("keyR", params_.keyR);
         prog->SetUniformValue("keyG", params_.keyG);
         prog->SetUniformValue("keyB", params_.keyB);
-        prog->SetUniformValue("similarity", simDist);
-        prog->SetUniformValue("smoothness", smWidth);
+        prog->SetUniformValue("similarity", sim);
+        prog->SetUniformValue("smoothness", sm);
         prog->SetUniformValue("spill", sp);
-        prog->SetUniformValue("useBgImage", useImg ? 1.0f : 0.0f);
+        prog->SetUniformValue("bgMode", (float)effBgMode);
+        prog->SetUniformValue("blurRadius", blurY);
         prog->SetUniformValue("solidR", sb.r);
         prog->SetUniformValue("solidG", sb.g);
         prog->SetUniformValue("solidB", sb.b);
@@ -394,6 +566,8 @@ void ChromaKeyFilter::SetParams(const ChromaKeyParams& p) {
 
 void ChromaKeyFilter::RenderBackgroundInput() {
     if (!filter_) return;
-    auto& activeSrc = (bgLoaded_ && bgSource_) ? bgSource_ : dummySource_;
-    if (activeSrc) activeSrc->Render();
+    auto& bgSrc = (bgLoaded_ && bgSource_) ? bgSource_ : dummySource_;
+    if (bgSrc) bgSrc->Render();
+    auto& mSrc = (maskValid_ && maskSource_) ? maskSource_ : dummyMaskSource_;
+    if (mSrc) mSrc->Render();
 }

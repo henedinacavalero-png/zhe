@@ -48,8 +48,9 @@ copy /y "%APP%\onnxruntime.dll" "%DIST%\onnxruntime.dll" >nul || goto :failcopy
 if not exist "%DIST%\models" md "%DIST%\models"
 rem Copy the two models by name, never by wildcard: a stale *.hf.bak of the
 rem broken HF weight (4.9 MB) used to get swept in and shipped.
-copy /y "%APP%\models\face_detection_yunet_2023mar.onnx" "%DIST%\models\" >nul || goto :failcopy
-copy /y "%APP%\models\face_landmark_468.onnx"           "%DIST%\models\" >nul || goto :failcopy
+copy /y "%APP%\models\face_detection_yunet_2023mar.onnx"     "%DIST%\models\" >nul || goto :failcopy
+copy /y "%APP%\models\face_landmark_468.onnx"               "%DIST%\models\" >nul || goto :failcopy
+copy /y "%APP%\models\selfie_segmentation_landscape.onnx"   "%DIST%\models\" >nul || goto :failcopy
 xcopy /y /q "%APP%\res\*" "%DIST%\res\" >nul || goto :failcopy
 if exist "%ROOT%\luts" (
     if not exist "%DIST%\luts" md "%DIST%\luts"

@@ -43,8 +43,9 @@ struct UiState {
     int drawer = 0;          // 0 = collapsed, 1 美颜, 2 滤镜, 3 基础, 4 画面
     int beautySubTab = 0;    // 0 = 美肤, 1 = 淡妆, 2 = 微调
     int colorSubTab = 0;     // 0 = 风格滤镜, 1 = 专业调色
-    int frameSubTab = 0;     // 0 = 构图, 1 = 贴图与遮罩, 2 = 绿幕抠图
+    int frameSubTab = 0;     // 0 = 构图, 1 = 贴图与遮罩, 2 = 智能抠图
     int faceTrackState = 0;  // 0=未加载 1=加载中 2=就绪(已检测到人脸) 3=就绪(未检测到) 4=失败
+    int segState = 0;        // 0=未加载 1=加载中 2=已就绪 3=失败 (AI 前景抠图)
     bool showGrid = false;   // preview-only rule-of-thirds overlay (never sent to Softcam)
     bool splitCompare = false;   // preview-only draggable split-screen before/after
     float splitRatio = 0.5f;     // 0.05..0.95 split divider position

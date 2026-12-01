@@ -383,21 +383,33 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         transform_.SetParams(tp);
     }
 
-    // Pure GPU YCbCr Chroma Key (green/blue screen replacement).
+    // Smart Matting pass (AI Portrait Matting / Green-Blue Screen + Bokeh Blur).
     // Sits before skin smoothing & colour grading so hair edges remain sharp
     // and backdrop hue is unaffected by LUTs / warmth / tint.
     if (chroma_.Ready()) {
         chroma_.SetImageSize(in.width, in.height);
         const bool bgOk = chroma_.SetBackgroundFile(params.chromaBgPath);
+        const bool aiMode = (params.chromaKeyMode == 0);
+        if (params.chromaEnabled && !params.bypass && aiMode) {
+            chroma_.SetPortraitMask(portraitMask_);
+        }
         ChromaKeyParams cp;
         cp.enabled = params.chromaEnabled && !params.bypass;
+        cp.keyMode = aiMode ? 0 : 1;
         cp.keyR = Clamp01(params.chromaKeyR);
         cp.keyG = Clamp01(params.chromaKeyG);
         cp.keyB = Clamp01(params.chromaKeyB);
         cp.similarity = Clamp01(params.chromaSimilarity / 10.0f);
         cp.smoothness = Clamp01(params.chromaSmoothness / 10.0f);
         cp.spill = Clamp01(params.chromaSpill / 10.0f);
-        cp.bgMode = (params.chromaBgMode == 1 && bgOk) ? 1 : 0;
+        cp.bgBlur = Clamp01(params.chromaBgBlur / 10.0f);
+        if (params.chromaBgMode == 2) {
+            cp.bgMode = 2;
+        } else if (params.chromaBgMode == 1 && bgOk) {
+            cp.bgMode = 1;
+        } else {
+            cp.bgMode = 0;
+        }
         cp.solidIndex = (params.chromaSolidIndex >= 0 && params.chromaSolidIndex < kSolidBgCount)
                             ? params.chromaSolidIndex
                             : 0;

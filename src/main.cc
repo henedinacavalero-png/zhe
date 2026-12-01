@@ -41,6 +41,7 @@
 #include "sender/softcam_sink.h"
 #include "ui/preview_window.h"
 #include "face/face_tracker.h"
+#include "face/person_segmenter.h"
 #include "crash_handler.h"
 
 namespace {
@@ -1815,6 +1816,7 @@ int RunBeautyProbe(const std::string& root) {
         }
         BeautyParams cp;
         cp.chromaEnabled = true;
+        cp.chromaKeyMode = 1;
         cp.chromaKeyR = 34.0f / 255.0f;
         cp.chromaKeyG = 180.0f / 255.0f;
         cp.chromaKeyB = 76.0f / 255.0f;
@@ -1833,6 +1835,79 @@ int RunBeautyProbe(const std::string& root) {
                    bgPx[2], fgPx[0], fgPx[1], fgPx[2], chromaOk ? "OK" : "FAIL");
         }
     }
+    // AI Portrait Matting + Bokeh Background Blur probe (verifies 3-input slot 2
+    // Joint Bilateral Upsample, dark studio backdrop, and Bokeh blur).
+    bool aiMatteOk = false;
+    {
+        PortraitMask pm;
+        pm.valid = true;
+        pm.seq = 1;
+        pm.rgba.assign((size_t)PortraitMask::kWidth * PortraitMask::kHeight * 4, 255);
+        for (int y = 0; y < PortraitMask::kHeight; ++y) {
+            for (int x = 0; x < PortraitMask::kWidth; ++x) {
+                const bool inCenter = (x >= PortraitMask::kWidth / 3 &&
+                                       x < PortraitMask::kWidth * 2 / 3 &&
+                                       y >= PortraitMask::kHeight / 3 &&
+                                       y < PortraitMask::kHeight * 2 / 3);
+                const uint8_t q = inCenter ? 255 : 0;
+                uint8_t* d = pm.rgba.data() + ((size_t)y * PortraitMask::kWidth + x) * 4;
+                d[0] = d[1] = d[2] = q;
+                d[3] = 255;
+            }
+        }
+        engine.SetPortraitMask(pm);
+        BeautyParams ap;
+        ap.chromaEnabled = true;
+        ap.chromaKeyMode = 0;
+        ap.chromaSimilarity = 4.0f;
+        ap.chromaSmoothness = 2.5f;
+        ap.chromaSpill = 5.0f;
+        ap.chromaBgMode = 0;
+        ap.chromaSolidIndex = 4;  // dark studio gray (~46,46,48)
+        bool solidOk = false;
+        if (engine.Process(in, ap)) {
+            const uint8_t* ao = engine.Output();
+            const int ow = engine.OutputWidth(), oh = engine.OutputHeight();
+            const uint8_t* bgPx = ao + ((size_t)(oh / 8) * ow + (ow / 16)) * 4;
+            const uint8_t* fgPx = ao + ((size_t)(oh / 2) * ow + (ow / 2)) * 4;
+            solidOk = (bgPx[0] < 65 && bgPx[1] < 65 && bgPx[2] < 65 &&
+                       (fgPx[0] > 80 || fgPx[1] > 80 || fgPx[2] > 80));
+            printf("ai matte solid   : bg=(%u,%u,%u) fg=(%u,%u,%u) -> %s\n", bgPx[0], bgPx[1],
+                   bgPx[2], fgPx[0], fgPx[1], fgPx[2], solidOk ? "OK" : "FAIL");
+        }
+        // Bokeh background blur should lower detail energy in the outer checkerboard
+        // while keeping the center foreground sharp.
+        ap.chromaBgMode = 2;
+        ap.chromaBgBlur = 8.0f;
+        bool blurOk = false;
+        if (engine.Process(in, ap)) {
+            const uint8_t* bo = engine.Output();
+            const int ow = engine.OutputWidth(), oh = engine.OutputHeight();
+            const double detailBlur = DetailEnergy(bo, ow, oh, ow * 4);
+            blurOk = (detailBlur > 0.0 && detailBlur < detailOrig * 0.72);
+            printf("ai bokeh blur    : detail %.3f vs orig %.3f -> %s\n", detailBlur, detailOrig,
+                   blurOk ? "OK" : "FAIL");
+        }
+        // Also verify real ONNX model loads & runs cleanly if present next to exe.
+        PersonSegmenter seg;
+        std::string serr;
+        bool segModelOk = true;
+        if (seg.Init(ExeDirUtf8() + "\\models", serr)) {
+            TransformParams idXf;
+            seg.Submit(in.data.data(), in.width, in.height, in.stride, 1, idXf);
+            seg.WaitIdle();
+            const PortraitMask realPm = seg.Latest();
+            const auto st = seg.TakeStats();
+            segModelOk = realPm.valid && st.frames >= 1;
+            printf("ai seg model     : avg=%.2fms fg=%.1f%% -> %s\n", st.avgMs,
+                   st.avgFgRatio * 100.0, segModelOk ? "OK" : "FAIL");
+            seg.Shutdown();
+        } else {
+            printf("ai seg model     : skipped (%s)\n", serr.c_str());
+        }
+        engine.SetPortraitMask(PortraitMask{});
+        aiMatteOk = solidOk && blurOk && segModelOk;
+    }
     const bool bypassOk = (detailBypass > 0 && detailOrig > 0 && fabs(detailBypass - detailOrig) < 0.001);
     if (detailBypass > 0 && detailOrig > 0) {
         printf("bypass           : detail %.3f vs original %.3f (delta %.4f)\n", detailBypass,
@@ -1841,7 +1916,81 @@ int RunBeautyProbe(const std::string& root) {
     printf("===========================================================\n");
     fflush(stdout);
     engine.Shutdown();
-    return (detailSharp > detailSmooth && sharpAloneOk && lutOk && chromaOk && bypassOk) ? 0 : 3;
+    return (detailSharp > detailSmooth && sharpAloneOk && lutOk && chromaOk && aiMatteOk &&
+            bypassOk)
+               ? 0
+               : 3;
+}
+
+int RunMatteImageProbe(const std::string& root, const std::string& imagePath) {
+    std::vector<uint8_t> bgra;
+    int w = 0, h = 0, stride = 0;
+    if (!LoadBmpBgra(imagePath, bgra, w, h, stride)) {
+        printf("[matte-probe] cannot load BMP: %s\n", imagePath.c_str());
+        return 1;
+    }
+    PersonSegmenter seg;
+    std::string err;
+    if (!seg.Init(ExeDirUtf8() + "\\models", err)) {
+        printf("[matte-probe] seg init failed: %s\n", err.c_str());
+        return 2;
+    }
+    BeautyEngine engine;
+    if (!engine.Init(root)) {
+        printf("[matte-probe] engine init failed: %s\n", engine.LastError().c_str());
+        return 3;
+    }
+    Frame f;
+    f.Allocate(w, h, PixelFormat::BGRA);
+    for (int y = 0; y < h; ++y) {
+        std::memcpy(f.data.data() + (size_t)y * f.stride, bgra.data() + (size_t)y * stride,
+                    (size_t)w * 4);
+    }
+    TransformParams tp;
+    for (int i = 1; i <= 5; ++i) {
+        seg.Submit(f.data.data(), f.width, f.height, f.stride, (uint64_t)i, tp);
+        seg.WaitIdle();
+    }
+    const PortraitMask pm = seg.Latest();
+    const auto st = seg.TakeStats();
+    engine.SetPortraitMask(pm);
+
+    CreateDirectoryA((root + "\\logs").c_str(), nullptr);
+    BeautyParams p;
+    p.chromaEnabled = true;
+    p.chromaKeyMode = 0;
+    p.chromaSimilarity = 4.0f;
+    p.chromaSmoothness = 2.5f;
+    p.chromaSpill = 5.0f;
+    p.chromaBgMode = 0;
+    p.chromaSolidIndex = 4;  // 暗灰演播 (matches YY cutout look)
+
+    const auto t0 = std::chrono::steady_clock::now();
+    bool ok1 = engine.Process(f, p);
+    const double gpuSolidMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (ok1) SaveSnapshotBmp((root + "\\logs\\matte_solid.bmp").c_str(), engine.Output(), w, h);
+
+    p.chromaBgMode = 2;
+    p.chromaBgBlur = 7.0f;
+    const auto t1 = std::chrono::steady_clock::now();
+    bool ok2 = engine.Process(f, p);
+    const double gpuBlurMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+    if (ok2) SaveSnapshotBmp((root + "\\logs\\matte_blur.bmp").c_str(), engine.Output(), w, h);
+
+    p.chromaBgMode = 1;
+    p.chromaBgPath = root + "\\backgrounds\\演播室科技蓝.png";
+    bool ok3 = engine.Process(f, p);
+    if (ok3) SaveSnapshotBmp((root + "\\logs\\matte_bg.bmp").c_str(), engine.Output(), w, h);
+
+    printf("[matte-probe] %dx%d  segAvg=%.2fms  fg=%.1f%%  gpuSolid=%.2fms  gpuBlur=%.2fms  -> %s\n",
+           w, h, st.avgMs, st.avgFgRatio * 100.0, gpuSolidMs, gpuBlurMs,
+           (ok1 && ok2 && ok3) ? "PASS" : "FAIL");
+    fflush(stdout);
+    engine.Shutdown();
+    seg.Shutdown();
+    return (ok1 && ok2 && ok3) ? 0 : 4;
 }
 
 // ------------------------------------------------------------------
@@ -1850,6 +1999,7 @@ int RunBeautyProbe(const std::string& root) {
 // names with spaces, dots, brackets and parentheses.
 // ------------------------------------------------------------------
 int RunConfigProbe(const std::string& root) {
+    CreateDirectoryA((root + "\\logs").c_str(), nullptr);
     const std::string path = root + "\\logs\\config_probe.json";
 
     AppConfig a;
@@ -1898,14 +2048,16 @@ int RunConfigProbe(const std::string& root) {
     a.beauty.overlayScale = 0.25f;
     a.beauty.overlayMargin = 0.04f;
     a.beauty.chromaEnabled = true;
+    a.beauty.chromaKeyMode = 1;
     a.beauty.chromaKeyR = 0.14f;
     a.beauty.chromaKeyG = 0.72f;
     a.beauty.chromaKeyB = 0.28f;
     a.beauty.chromaSimilarity = 4.5f;
     a.beauty.chromaSmoothness = 2.5f;
     a.beauty.chromaSpill = 6.0f;
-    a.beauty.chromaBgMode = 1;
-    a.beauty.chromaSolidIndex = 2;
+    a.beauty.chromaBgBlur = 7.5f;
+    a.beauty.chromaBgMode = 2;
+    a.beauty.chromaSolidIndex = 4;
     a.beauty.chromaBgPath = "backgrounds\\studio.png";
     a.beauty.mirror = true;
     a.preset = "custom";
@@ -1984,12 +2136,14 @@ int RunConfigProbe(const std::string& root) {
               fabs(b.beauty.overlayMargin - a.beauty.overlayMargin) < 0.01f);
     check("chroma",
           b.beauty.chromaEnabled == a.beauty.chromaEnabled &&
+              b.beauty.chromaKeyMode == a.beauty.chromaKeyMode &&
               fabs(b.beauty.chromaKeyR - a.beauty.chromaKeyR) < 0.01f &&
               fabs(b.beauty.chromaKeyG - a.beauty.chromaKeyG) < 0.01f &&
               fabs(b.beauty.chromaKeyB - a.beauty.chromaKeyB) < 0.01f &&
               fabs(b.beauty.chromaSimilarity - a.beauty.chromaSimilarity) < 0.01f &&
               fabs(b.beauty.chromaSmoothness - a.beauty.chromaSmoothness) < 0.01f &&
               fabs(b.beauty.chromaSpill - a.beauty.chromaSpill) < 0.01f &&
+              fabs(b.beauty.chromaBgBlur - a.beauty.chromaBgBlur) < 0.01f &&
               b.beauty.chromaBgMode == a.beauty.chromaBgMode &&
               b.beauty.chromaSolidIndex == a.beauty.chromaSolidIndex &&
               b.beauty.chromaBgPath == a.beauty.chromaBgPath);
@@ -2311,6 +2465,7 @@ int main(int argc, char** argv) {
     bool engineColorProbe = false;
     bool modelCheck = false;
     bool faceProbe = false;
+    bool matteProbe = false;
     std::string faceImage;
     CaptureFormat argCapFormat = CaptureFormat::Auto;
     ColorSpace argColorSpace = ColorSpace::Auto;
@@ -2344,6 +2499,8 @@ int main(int argc, char** argv) {
             hwPanel = true;
         } else if (strcmp(a, "--beauty-probe") == 0) {
             beautyProbe = true;
+        } else if (strcmp(a, "--matte-probe") == 0) {
+            matteProbe = true;
         } else if (strcmp(a, "--config-probe") == 0) {
             configProbe = true;
         } else if (strcmp(a, "--list-formats") == 0) {
@@ -2482,6 +2639,7 @@ int main(int argc, char** argv) {
     if (dshowRaw) return DShowRawProbe(deviceIndex, seconds > 0 ? seconds : 4);
 
     if (beautyProbe) return RunBeautyProbe(root);
+    if (matteProbe && !faceImage.empty()) return RunMatteImageProbe(root, faceImage);
     if (engineColorProbe) return RunEngineColorProbe(root);
     if (faceProbe && !faceImage.empty()) return RunFaceImageProbe(root, faceImage);
     if (faceProbe) return RunFaceProbe(root, deviceIndex, seconds);
@@ -2551,6 +2709,20 @@ int main(int argc, char** argv) {
         faceTracker.Shutdown();
     }};
     Logf("[FACE] tracker lazy-load ready (starts on first makeup/reshape slider)");
+
+    // Truly on-demand async lazy-loading of PersonSegmenter (AI Portrait Matting):
+    // zero ONNX memory/CPU cost unless the user turns on AI Foreground Matting.
+    PersonSegmenter personSegmenter;
+    std::atomic<int> segState{0};  // 0=idle 1=loading 2=ready 3=failed
+    std::thread segInitThread;
+    auto joinSegInit = [&]() {
+        if (segInitThread.joinable()) segInitThread.join();
+    };
+    TrackerCleanupGuard segGuard{[&]() {
+        joinSegInit();
+        personSegmenter.Shutdown();
+    }};
+    Logf("[SEG] portrait segmenter lazy-load ready (starts on first AI matting enable)");
 
     auto captureOwned = CreateCaptureSource();
     ICaptureSource& capture = *captureOwned;
@@ -2660,6 +2832,7 @@ int main(int argc, char** argv) {
     double lastLagMs = 0.0;
     int processedFrames = 0;
     uint64_t faceSeq = 0;
+    uint64_t segSeq = 0;
     int framesInWindow = 0;
     double fps = 0.0;
     auto fpsStart = std::chrono::steady_clock::now();
@@ -2708,6 +2881,7 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lock(frameMutex);
                 hasNew = false;
             }
+            personSegmenter.ResetTemporal();
         }
 
         // ---- save config ----
@@ -3002,6 +3176,52 @@ int main(int argc, char** argv) {
                     ui.faceTrackState = 1;
                 else if (ts == 3)
                     ui.faceTrackState = 4;
+            }
+
+            // Lazy-load & run AI Portrait Matting (PersonSegmenter) only when
+            // smart matting is enabled in AI mode (chromaKeyMode == 0).
+            const bool needSeg = bp0.chromaEnabled && bp0.chromaKeyMode == 0 && !bp0.bypass;
+            if (needSeg) {
+                int expected = 0;
+                if (segState.compare_exchange_strong(expected, 1)) {
+                    const std::string modelDir = rootUtf8 + "\\models";
+                    segInitThread = std::thread([&personSegmenter, &segState, modelDir]() {
+                        std::string serr;
+                        if (personSegmenter.Init(modelDir, serr)) {
+                            Logf("[SEG] async lazy-load complete");
+                            segState.store(2);
+                        } else {
+                            Logf("[SEG] async lazy-load failed: %s", serr.c_str());
+                            segState.store(3);
+                        }
+                    });
+                }
+            }
+            const int ss = segState.load();
+            if (ss == 2 && needSeg) {
+                TransformParams stp;
+                stp.zoom = bp0.zoom < 1.0f ? 1.0f : (bp0.zoom > 2.0f ? 2.0f : bp0.zoom);
+                stp.panX = bp0.panX < -1.0f ? -1.0f : (bp0.panX > 1.0f ? 1.0f : bp0.panX);
+                stp.panY = bp0.panY < -1.0f ? -1.0f : (bp0.panY > 1.0f ? 1.0f : bp0.panY);
+                stp.mirror = bp0.mirror;
+                stp.flipV = bp0.flipV;
+                stp.rotation = bp0.rotation & 3;
+                stp.crop43 = bp0.crop43;
+                personSegmenter.Submit(work.data.data(), work.width, work.height, work.stride,
+                                       ++segSeq, stp);
+                // Inference is ~2.2 ms on CPU, so a 10 ms bounded wait delivers
+                // the exact same-frame alpha matte with zero trailing lag.
+                const PortraitMask pm = personSegmenter.WaitLatest(segSeq, 10);
+                engine.SetPortraitMask(pm);
+                ui.segState = 2;
+            } else {
+                engine.SetPortraitMask(PortraitMask{});
+                if (!needSeg)
+                    ui.segState = 0;
+                else if (ss == 1)
+                    ui.segState = 1;
+                else if (ss == 3)
+                    ui.segState = 3;
             }
             const auto tProc0 = std::chrono::steady_clock::now();
             const bool procOk = engine.Process(work, ui.params);

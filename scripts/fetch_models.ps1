@@ -91,6 +91,10 @@ Get-File 'https://media.githubusercontent.com/media/opencv/opencv_zoo/main/model
 Get-File 'https://huggingface.co/astaileyyoung/FaceMeshONNX/resolve/main/mesh.onnx' `
     (Join-Path $models 'face_landmark_468.onnx') 3000000 'FaceMesh 468'
 
+# --- 4. MediaPipe Selfie Segmentation Landscape (Apache-2.0) ------
+Get-File 'https://huggingface.co/onnx-community/mediapipe_selfie_segmentation_landscape/resolve/main/onnx/model.onnx' `
+    (Join-Path $models 'selfie_segmentation_landscape.onnx') 400000 'Selfie Segmentation Landscape'
+
 Write-Host ''
 Write-Host 'Done:'
 Get-ChildItem $models | ForEach-Object { Write-Host ("  models\{0}  {1:N0} bytes" -f $_.Name, $_.Length) }

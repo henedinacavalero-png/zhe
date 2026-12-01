@@ -101,16 +101,18 @@ struct BeautyParams {
     float overlayScale = 0.18f;  // 角标宽度占比 0.05..0.60
     float overlayMargin = 0.03f; // 角标边距 0..0.12
 
-    // Pure GPU YCbCr Chroma Key pass (ChromaKeyFilter).
+    // Smart Matting pass (ChromaKeyFilter): AI Portrait Matting + Green/Blue Screen.
     bool chromaEnabled = false;
+    int chromaKeyMode = 0;           // 0 = AI 前景抠图（无绿幕）, 1 = 绿/蓝幕抠图
     float chromaKeyR = 0.13f;        // 0..1 幕布背景色（默认标准绿幕）
     float chromaKeyG = 0.70f;
     float chromaKeyB = 0.30f;
-    float chromaSimilarity = 4.0f;   // 相似度 0..10
-    float chromaSmoothness = 2.0f;   // 边缘平滑 0..10
-    float chromaSpill = 5.0f;        // 去绿边 / 溢色抑制 0..10
-    int chromaBgMode = 0;            // 0 纯色背景 / 1 图片背景
-    int chromaSolidIndex = 0;        // 0..3 纯色预设
+    float chromaSimilarity = 4.0f;   // 相似度 / 前景阈值 0..10
+    float chromaSmoothness = 2.5f;   // 边缘平滑 / 羽化 0..10
+    float chromaSpill = 5.0f;        // 去绿边 / 边缘去白边 0..10
+    float chromaBgBlur = 6.0f;       // 背景虚化强度 0..10（背景虚化模式）
+    int chromaBgMode = 0;            // 0 纯色背景 / 1 图片背景 / 2 背景虚化
+    int chromaSolidIndex = 4;        // 0..4 纯色预设（默认暗灰演播，贴合无绿幕前景抠图）
     std::string chromaBgPath;        // 可选自定义背景图路径
 
     // "Hold to compare": zero the look parameters for this frame but keep
@@ -135,6 +137,9 @@ public:
 
     // Landmarks from FaceTracker; an invalid snapshot switches the face effects off.
     void SetLandmarks(const FaceLandmarks& lm) { landmarks_ = lm; }
+
+    // Portrait alpha matte from PersonSegmenter (used when chromaKeyMode == 0).
+    void SetPortraitMask(const PortraitMask& mask) { portraitMask_ = mask; }
 
     const uint8_t* Output() const { return outputBuffer_; }
     int OutputWidth() const { return outputWidth_; }
@@ -172,6 +177,7 @@ private:
     int outputHeight_ = 0;
 
     FaceLandmarks landmarks_;
+    PortraitMask portraitMask_;
     bool inited_ = false;
     std::string lastError_;
 };

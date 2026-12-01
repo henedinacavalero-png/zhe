@@ -74,6 +74,7 @@ $required = @(
     'onnxruntime.dll',
     'models\face_detection_yunet_2023mar.onnx',
     'models\face_landmark_468.onnx',
+    'models\selfie_segmentation_landscape.onnx',
     'config.json',
     'install.bat',
     'uninstall.bat',

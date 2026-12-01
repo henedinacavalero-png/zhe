@@ -55,6 +55,7 @@ add_executable(beauty_vcam
   src/ui/ui_theme.cc
   src/ui/jelly_widgets.cc
   src/face/face_tracker.cc
+  src/face/person_segmenter.cc
   src/app.manifest
   ${IMGUI_SOURCES})
 
