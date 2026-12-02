@@ -35,6 +35,37 @@ const char* AnimStyleNameZh(int index) {
     return kNames[index];
 }
 
+const char* VideoFxNameZh(int index) {
+    static const char* const kNames[kVideoFxCount] = {
+        "关闭特效",   "二次元漫画", "油画名画",   "复古 CCD",
+        "VHS 录像带", "赛博故障",   "仙女闪光",   "复古胶片漏光",
+        "四格分身",   "三分屏大片", "九宫格分身", "万花筒镜像",
+        "高级黑白电影",
+    };
+    if (index < 0 || index >= kVideoFxCount) return kNames[0];
+    return kNames[index];
+}
+
+const char* VideoFxThumbFile(int index) {
+    static const char* const kFiles[kVideoFxCount] = {
+        "",
+        "01_comic.png",
+        "02_oil.png",
+        "03_ccd.png",
+        "04_vhs.png",
+        "05_glitch.png",
+        "06_sparkle.png",
+        "07_filmleak.png",
+        "08_quad.png",
+        "09_triple.png",
+        "10_grid9.png",
+        "11_mirror.png",
+        "12_bwcinema.png",
+    };
+    if (index < 0 || index >= kVideoFxCount) return "";
+    return kFiles[index];
+}
+
 namespace {
 
 std::wstring Utf8ToWide(const std::string& s) {
@@ -132,6 +163,11 @@ const char* kAnimatedFxFragmentShader = R"(
     uniform float fxOn;
     uniform float aspect;
     uniform float timeSec;
+    uniform vec2 texelSize;
+
+    // Douyin-style creative camera effects (0..12)
+    uniform float videoFxStyle;
+    uniform float videoFxStrength;
 
     // Full-screen ambient animation
     uniform float animStyle;    // 0..6
@@ -194,6 +230,180 @@ const char* kAnimatedFxFragmentShader = R"(
         vec2 ap = vec2(uv.x * aspect, uv.y);
         float t = timeSec * animSpeed;
 
+        // ---- 0. Douyin-style Real-Time GPU Creative Camera Effects (1..12) ----
+        if (videoFxStyle > 0.5 && videoFxStrength > 0.005) {
+            int vf = int(videoFxStyle + 0.5);
+            vec3 fxRgb = rgb;
+            vec2 px = max(texelSize, vec2(1.0 / 1920.0, 1.0 / 1080.0));
+
+            if (vf == 1) {
+                // 1 二次元漫画: Sobel ink contours + cel-shaded color bands + vibrant anime pop
+                vec3 cTL = texture2D(inputImageTexture, uv + vec2(-px.x, -px.y) * 1.4).rgb;
+                vec3 cTR = texture2D(inputImageTexture, uv + vec2( px.x, -px.y) * 1.4).rgb;
+                vec3 cBL = texture2D(inputImageTexture, uv + vec2(-px.x,  px.y) * 1.4).rgb;
+                vec3 cBR = texture2D(inputImageTexture, uv + vec2( px.x,  px.y) * 1.4).rgb;
+                vec3 gx = (cTR + cBR) - (cTL + cBL);
+                vec3 gy = (cBL + cBR) - (cTL + cTR);
+                float edge = length(gx) + length(gy);
+                float ink = 1.0 - smoothstep(0.18, 0.42, edge) * 0.82;
+                vec3 sm = (rgb * 2.0 + cTL + cTR + cBL + cBR) / 6.0;
+                // Soft cel quantization (6 tonal steps)
+                vec3 cel = floor(sm * 6.0 + 0.35) / 6.0;
+                cel = mix(sm, cel, 0.65);
+                float cl = dot(cel, vec3(0.299, 0.587, 0.114));
+                cel = clamp(mix(vec3(cl), cel, 1.38) + vec3(0.03), 0.0, 1.0);
+                fxRgb = cel * ink;
+            } else if (vf == 2) {
+                // 2 油画名画: 9-tap painterly cluster + subtle linen canvas weave + warm pigment pop
+                vec3 acc = rgb;
+                vec3 best = rgb;
+                float bestDiff = 9.0;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        vec3 s = texture2D(inputImageTexture, uv + vec2(float(dx), float(dy)) * px * 3.2).rgb;
+                        acc += s;
+                        float d = abs(dot(s - rgb, vec3(0.299, 0.587, 0.114)));
+                        if (d < bestDiff && (dx != 0 || dy != 0)) {
+                            bestDiff = d;
+                            best = s;
+                        }
+                    }
+                }
+                vec3 painted = mix(acc / 10.0, best, 0.45);
+                painted = floor(painted * 10.0 + 0.5) / 10.0;
+                painted = mix(acc / 10.0, painted, 0.45);
+                float weave = (sin(uv.x * 420.0) * sin(uv.y * 240.0)) * 0.018;
+                float pl = dot(painted, vec3(0.299, 0.587, 0.114));
+                painted = mix(vec3(pl), painted, 1.24);
+                painted = clamp((painted - vec3(0.5)) * 1.14 + vec3(0.52, 0.505, 0.48) + vec3(weave), 0.0, 1.0);
+                fxRgb = painted;
+            } else if (vf == 3) {
+                // 3 复古 CCD: Y2K flash pop, cool-mint cast, subtle CA, crisp digital grain + retro vignette
+                float ca = 0.0022 * videoFxStrength;
+                float rC = texture2D(inputImageTexture, uv + vec2(ca, 0.0)).r;
+                float gC = rgb.g;
+                float bC = texture2D(inputImageTexture, uv - vec2(ca, 0.0)).b;
+                vec3 ccd = vec3(rC, gC, bC);
+                vec2 dv = (uv - vec2(0.5)) * vec2(1.1, 1.0);
+                float flash = clamp(1.12 - dot(dv, dv) * 0.62, 0.68, 1.12);
+                ccd = ccd * flash;
+                ccd = ccd * vec3(0.95, 1.03, 0.99) + vec3(0.015, 0.025, 0.018);
+                float gr = (hash11(dot(floor(uv * vec2(480.0, 270.0)), vec2(12.9898, 78.233)) + floor(timeSec * 12.0)) - 0.5) * 0.065;
+                // Classic glowing orange retro CCD date indicator glow in bottom-right corner
+                vec2 dp = uv - vec2(0.86, 0.91);
+                float dotBlink = 0.65 + 0.35 * sin(timeSec * 3.0);
+                float dateBar = smoothstep(0.075, 0.065, abs(dp.x)) * smoothstep(0.016, 0.010, abs(dp.y));
+                float seg = step(0.30, fract(dp.x * 75.0)) * step(0.25, fract(dp.y * 90.0));
+                ccd = clamp(ccd + vec3(gr), 0.0, 1.0);
+                ccd = mix(ccd, vec3(1.0, 0.58, 0.14), dateBar * seg * 0.72 * dotBlink);
+                fxRgb = ccd;
+            } else if (vf == 4) {
+                // 4 VHS 录像带: analog scanlines + RGB chroma bleed + periodic tracking wobble
+                float wobble = sin(uv.y * 18.0 + timeSec * 4.5) * 0.0018 * smoothstep(0.7, 1.0, sin(timeSec * 1.3 + uv.y * 5.0));
+                vec2 vuv = clamp(uv + vec2(wobble, 0.0), vec2(0.0), vec2(1.0));
+                float split = 0.0045 * videoFxStrength;
+                float rV = texture2D(inputImageTexture, clamp(vuv + vec2(split, 0.0), vec2(0.0), vec2(1.0))).r;
+                float gV = texture2D(inputImageTexture, vuv).g;
+                float bV = texture2D(inputImageTexture, clamp(vuv - vec2(split, 0.0), vec2(0.0), vec2(1.0))).b;
+                vec3 vhs = vec3(rV, gV, bV);
+                float scan = 0.88 + 0.12 * sin(uv.y * 720.0);
+                float gr = (hash11(dot(floor(uv * vec2(320.0, 200.0)), vec2(27.1, 91.7)) + floor(timeSec * 15.0)) - 0.5) * 0.09;
+                vhs = vhs * scan * vec3(0.98, 0.95, 1.04) + vec3(0.03, 0.02, 0.04) + vec3(gr);
+                fxRgb = clamp(vhs, 0.0, 1.0);
+            } else if (vf == 5) {
+                // 5 赛博故障 Glitch: rhythmic horizontal slice offsets + cyan/magenta RGB split
+                float beat = pow(max(0.0, sin(timeSec * 4.2)), 4.0);
+                float band = floor(uv.y * 22.0);
+                float bh = hash11(band * 13.7 + floor(timeSec * 8.0));
+                float sliceOff = (bh > 0.78) ? ((bh - 0.89) * 0.14 * (0.45 + 0.85 * beat)) : 0.0;
+                vec2 guv = clamp(uv + vec2(sliceOff, 0.0), vec2(0.0), vec2(1.0));
+                float sp = (0.006 + 0.010 * beat) * videoFxStrength;
+                float rG = texture2D(inputImageTexture, clamp(guv + vec2(sp, 0.0), vec2(0.0), vec2(1.0))).r;
+                float gG = texture2D(inputImageTexture, guv).g;
+                float bG = texture2D(inputImageTexture, clamp(guv - vec2(sp, 0.0), vec2(0.0), vec2(1.0))).b;
+                vec3 cy = vec3(rG, gG, bG);
+                cy = cy * vec3(1.04, 0.92, 1.12) + vec3(0.02, 0.0, 0.04);
+                if (bh > 0.90) cy = mix(cy, vec3(0.08, 0.95, 1.0), 0.28);
+                else if (bh > 0.84) cy = mix(cy, vec3(1.0, 0.18, 0.68), 0.24);
+                fxRgb = clamp(cy, 0.0, 1.0);
+            } else if (vf == 6) {
+                // 6 仙女闪光星芒: dreamy highlight bloom + twinkling 4-point sparkles on highlights
+                vec3 b1 = texture2D(inputImageTexture, uv + vec2( px.x,  px.y) * 4.5).rgb;
+                vec3 b2 = texture2D(inputImageTexture, uv + vec2(-px.x,  px.y) * 4.5).rgb;
+                vec3 b3 = texture2D(inputImageTexture, uv + vec2( px.x, -px.y) * 4.5).rgb;
+                vec3 b4 = texture2D(inputImageTexture, uv + vec2(-px.x, -px.y) * 4.5).rgb;
+                vec3 glow = 0.25 * (b1 + b2 + b3 + b4);
+                vec3 dream = 1.0 - (1.0 - rgb) * (1.0 - glow * 0.42);
+                dream = mix(dream, dream * vec3(1.03, 0.99, 1.04) + vec3(0.025, 0.015, 0.025), 0.55);
+                // 12 soft twinkling diamond stars on frame
+                vec3 stAdd = vec3(0.0);
+                for (int i = 0; i < 12; ++i) {
+                    float fi = float(i) + 1.0;
+                    float sx = (0.08 + 0.84 * hash11(fi * 19.3)) * aspect;
+                    float sy = 0.08 + 0.84 * hash11(fi * 37.1);
+                    float pulse = pow(max(0.0, 0.5 + 0.5 * sin(timeSec * (2.2 + hash11(fi * 6.3)) + fi * 2.1)), 3.0);
+                    float sm = star4(ap - vec2(sx, sy), 0.022 + 0.016 * hash11(fi * 8.9)) * pulse;
+                    stAdd += vec3(1.0, 0.96, 0.86) * sm * 0.88;
+                }
+                fxRgb = clamp(dream + stAdd, 0.0, 1.0);
+            } else if (vf == 7) {
+                // 7 复古胶片漏光: warm Kodak amber/rose animated edge light-leak + film grain + vignette
+                float l1 = exp(-pow(uv.x - (0.06 + 0.05 * sin(timeSec * 0.7)), 2.0) * 14.0) *
+                           exp(-pow(uv.y - (0.42 + 0.14 * cos(timeSec * 0.5)), 2.0) * 2.4);
+                float l2 = exp(-pow(uv.x - (0.94 + 0.04 * cos(timeSec * 0.6)), 2.0) * 18.0) *
+                           exp(-pow(uv.y - (0.28 + 0.16 * sin(timeSec * 0.45)), 2.0) * 3.0);
+                vec3 film = rgb * vec3(1.05, 0.99, 0.88) + vec3(0.025, 0.015, 0.005);
+                film = 1.0 - (1.0 - film) * (1.0 - vec3(1.0, 0.46, 0.16) * l1 * 0.62);
+                film = 1.0 - (1.0 - film) * (1.0 - vec3(1.0, 0.28, 0.42) * l2 * 0.46);
+                vec2 dv = (uv - vec2(0.5)) * vec2(1.05, 0.95);
+                film *= clamp(1.04 - dot(dv, dv) * 0.45, 0.65, 1.02);
+                float gr = (hash11(dot(floor(uv * vec2(520.0, 300.0)), vec2(17.1, 63.7)) + floor(timeSec * 12.0)) - 0.5) * 0.045;
+                fxRgb = clamp(film + vec3(gr), 0.0, 1.0);
+            } else if (vf == 8) {
+                // 8 四格分身 (2x2 live quad clone with crisp white borders)
+                vec2 q = fract(uv * 2.0);
+                vec2 cell = floor(uv * 2.0);
+                if (mod(cell.x + cell.y, 2.0) > 0.5) q.x = 1.0 - q.x;
+                fxRgb = texture2D(inputImageTexture, q).rgb;
+                float bdr = step(abs(uv.x - 0.5), px.x * 2.0) + step(abs(uv.y - 0.5), px.y * 2.0);
+                if (bdr > 0.5) fxRgb = vec3(1.0);
+            } else if (vf == 9) {
+                // 9 三分屏大片 (3 horizontal cinema bands)
+                float row = floor(uv.y * 3.0);
+                float ty = 0.22 + fract(uv.y * 3.0) * 0.56;
+                fxRgb = texture2D(inputImageTexture, vec2(uv.x, ty)).rgb;
+                if (row < 0.5) fxRgb *= vec3(0.95, 0.99, 1.04);
+                else if (row > 1.5) fxRgb *= vec3(1.04, 0.98, 0.94);
+                float lineY = min(abs(uv.y - 0.333333), abs(uv.y - 0.666667));
+                if (lineY < px.y * 2.0) fxRgb = vec3(1.0);
+            } else if (vf == 10) {
+                // 10 九宫格分身 (3x3 live clone grid)
+                vec2 g = fract(uv * 3.0);
+                fxRgb = texture2D(inputImageTexture, g).rgb;
+                float lx = min(abs(uv.x - 0.333333), abs(uv.x - 0.666667));
+                float ly = min(abs(uv.y - 0.333333), abs(uv.y - 0.666667));
+                if (lx < px.x * 2.0 || ly < px.y * 2.0) fxRgb = vec3(1.0);
+            } else if (vf == 11) {
+                // 11 万花筒镜像 (horizontal symmetry mirror)
+                vec2 muv = vec2(uv.x < 0.5 ? uv.x : (1.0 - uv.x), uv.y);
+                fxRgb = texture2D(inputImageTexture, muv).rgb;
+                float seam = exp(-abs(uv.x - 0.5) * 140.0) * 0.16;
+                fxRgb = clamp(fxRgb + vec3(seam), 0.0, 1.0);
+            } else if (vf == 12) {
+                // 12 高级黑白电影 (silver-halide monochrome + dramatic vignette + fine grain)
+                float bw = dot(rgb, vec3(0.32, 0.56, 0.12));
+                bw = clamp((bw - 0.48) * 1.32 + 0.50, 0.0, 1.0);
+                vec2 dv = (uv - vec2(0.5)) * vec2(1.08, 0.95);
+                bw *= clamp(1.06 - dot(dv, dv) * 0.58, 0.52, 1.04);
+                float gr = (hash11(dot(floor(uv * vec2(540.0, 300.0)), vec2(12.9, 78.2)) + floor(timeSec * 12.0)) - 0.5) * 0.04;
+                fxRgb = vec3(clamp(bw + gr, 0.0, 1.0));
+            }
+
+            // Geometric split/mirror effects (8..11) apply crisp at full frame; tonal/artistic effects blend smoothly by strength
+            float mixAmt = (vf >= 8 && vf <= 11) ? smoothstep(0.0, 0.15, videoFxStrength) : videoFxStrength;
+            rgb = mix(rgb, fxRgb, clamp(mixAmt, 0.0, 1.0));
+        }
+
         // ---- 1. Face-anchored transparent PNG sticker (alpha-blended) ----
         if (stickerOn > 0.5) {
             vec2 d = ap - vec2(stickerCx * aspect, stickerCy);
@@ -208,6 +418,8 @@ const char* kAnimatedFxFragmentShader = R"(
         }
 
         // ---- 2. Full-screen GPU Ambient Animations (styles 1..6) ----
+)";
+static const char* kAnimatedFxFragmentShaderPart2 = R"(
         if (animStyle > 0.5 && animStrength > 0.005) {
             int st = int(animStyle + 0.5);
             vec3 addCol = vec3(0.0);
@@ -392,8 +604,10 @@ std::vector<StickerEntry> ScanStickerDir(const std::string& dirUtf8) {
 bool AnimatedFxFilter::Init(const std::string& name) {
     bool ok = false;
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
+        const std::string frag =
+            std::string(kAnimatedFxFragmentShader) + kAnimatedFxFragmentShaderPart2;
         filter_ = gpupixel::Filter::CreateWithFragmentShaderString(kPassthroughFrag);
-        if (filter_ && filter_->InitWithFragmentShaderString(kAnimatedFxFragmentShader, 2)) {
+        if (filter_ && filter_->InitWithFragmentShaderString(frag, 2)) {
             filter_->SetFilterClassName(name);
             ok = true;
         }
@@ -640,11 +854,13 @@ void AnimatedFxFilter::Update(const FaceLandmarks& lm, const TransformParams& xf
         }
     }
 
+    const bool videoFxOn =
+        (p.videoFxStyle > 0 && p.videoFxStyle < kVideoFxCount && p.videoFxStrength > 0.005f);
     const bool animOn = (p.animStyle > 0 && p.animStyle < kAnimStyleCount && p.animStrength > 0.005f);
     const bool burstOn = (smileBurst_ > 0.01f || mouthBurst_ > 0.01f || winkBurst_ > 0.01f ||
                           browBurst_ > 0.01f);
     const bool stOn = p.stickerEnabled && stickerLoaded_ && hasFace;
-    const bool anyOn = animOn || burstOn || stOn;
+    const bool anyOn = videoFxOn || animOn || burstOn || stOn;
 
     if (!anyOn) {
         if (wasActive_) {
@@ -665,6 +881,11 @@ void AnimatedFxFilter::Update(const FaceLandmarks& lm, const TransformParams& xf
         prog->SetUniformValue("fxOn", 1.0f);
         prog->SetUniformValue("aspect", aspect);
         prog->SetUniformValue("timeSec", timeSec);
+        prog->SetUniformValue("texelSize",
+                              gpupixel::Vector2(1.0f / (float)std::max(1, width_),
+                                                1.0f / (float)std::max(1, height_)));
+        prog->SetUniformValue("videoFxStyle", videoFxOn ? (float)p.videoFxStyle : 0.0f);
+        prog->SetUniformValue("videoFxStrength", videoFxOn ? p.videoFxStrength : 0.0f);
         prog->SetUniformValue("animStyle", animOn ? (float)p.animStyle : 0.0f);
         prog->SetUniformValue("animStrength", animOn ? p.animStrength : 0.0f);
         prog->SetUniformValue("animSpeed", spd);

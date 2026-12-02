@@ -485,22 +485,31 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     }
     if (brightnessActive_) brightness_->setBrightness(brightness);
 
-    // Single-pass exact-polygon natural makeup & skin-detail retouch.
+    // Single-pass exact-polygon natural makeup v2 & skin-detail retouch.
     // Uses transformed landmarks so zoom / pan / mirror / rotation stay aligned.
     if (makeup_.Ready()) {
         makeup_.SetImageSize(in.width, in.height);
+        const bool mkOn = !params.bypass && !params.muteMakeup;
         NaturalMakeupParams mp;
         mp.lipstick = MapFace(lipV);
         mp.lipShade = params.lipstickColor;
+        mp.lipFinish = params.lipFinish;
         mp.blusher = MapFace(blushV);
         mp.blushStyle = params.blusherStyle;
+        mp.contour = mkOn ? MapFace(params.contour) : 0.0f;
         mp.eyeshadow = MapFace(eyeshadowV);
         mp.eyeshadowShade = params.eyeshadowColor;
+        mp.eyeliner = mkOn ? MapFace(params.eyeliner) : 0.0f;
+        mp.eyelinerColor = params.eyelinerColor;
+        mp.aegyoSal = mkOn ? MapFace(params.aegyoSal) : 0.0f;
+        mp.contactLens = mkOn ? MapFace(params.contactLens) : 0.0f;
+        mp.contactShade = params.contactShade;
         mp.brightEye = MapFace(brightV);
         mp.whitenTeeth = MapFace(teethV);
         mp.darkCircle = MapFace(darkCircleV);
         mp.nasolabial = MapFace(nasolabialV);
         mp.eyebrow = MapFace(eyebrowV);
+        mp.browColor = params.browColor;
         makeup_.Update(downstreamLm, downstreamTp, mp);
     }
 
@@ -693,6 +702,8 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         AnimatedFxParams fp;
         if (!params.bypass) {
             if (!params.muteAnim) {
+                fp.videoFxStyle = params.videoFxStyle;
+                fp.videoFxStrength = Clamp01(params.videoFxStrength / 10.0f);
                 fp.animStyle = params.animStyle;
                 fp.animStrength = Clamp01(params.animStrength / 10.0f);
                 fp.animSpeed = Clamp01(params.animSpeed / 10.0f);

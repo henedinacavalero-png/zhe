@@ -1,11 +1,17 @@
 // ------------------------------------------------------------------
-// natural_makeup_filter.h - Single-pass GPU natural makeup (lips / blush / eye / teeth)
+// natural_makeup_filter.h - Single-pass GPU Makeup Engine v2
 //
-// Uses exact MediaPipe 468 polygon contours (20-pt outer lip + 12-pt inner
-// mouth) with fast AABB rejection so 98%+ of pixels exit in 4 float compares.
-// Supports 6 lipstick shades, 3 blusher styles, elliptical eye brightening,
-// and open-mouth teeth whitening - all in one GLSL 1.20 pass (~0.3 ms at 1080p)
-// with zero geometric warping.
+// Full-face real-time 9-layer GLSL 1.20 makeup locked onto MediaPipe 468
+// landmarks (post-sculpt warped landmarks so makeup never drifts):
+//   1. Lipstick (8 shades x 3 finishes: matte / gloss / gradient bite)
+//   2. Teeth whitening (open-mouth gated)
+//   3. Blusher (4 styles: apple / drunk-igari+nose / peach / sculpted)
+//   4. 3D Contour & Nose-Bridge Highlight (shadow sides + luminous ridge)
+//   5. Two-zone Gradient Eyeshadow (6 palettes: base + outer-V + pearl)
+//   6. Precision Upper Eyeliner (exact lash-curve polyline + soft wing)
+//   7. Aegyo-Sal / Lying Silkworm (soft lower-lid pearl puff + crease)
+//   8. Colored Contact Lenses (4 natural iris shades + limbal ring)
+//   9. Natural Feathered Eyebrow (4 brow colors) + Bright Eye + Concealer
 // ------------------------------------------------------------------
 #pragma once
 
@@ -20,9 +26,12 @@ namespace gpupixel {
 class Filter;
 }
 
-constexpr int kLipShadeCount = 6;
-constexpr int kBlushStyleCount = 3;
-constexpr int kEyeshadowShadeCount = 4;
+constexpr int kLipShadeCount = 8;
+constexpr int kLipFinishCount = 3;
+constexpr int kBlushStyleCount = 4;
+constexpr int kEyeshadowShadeCount = 6;
+constexpr int kBrowColorCount = 4;
+constexpr int kContactShadeCount = 4;
 
 struct LipShade {
     const char* nameZh;
@@ -30,21 +39,32 @@ struct LipShade {
 };
 
 const LipShade& GetLipShade(int index);
+const char* LipFinishNameZh(int index);
 const char* BlushStyleNameZh(int index);
 const LipShade& GetEyeshadowShade(int index);
+const LipShade& GetBrowColor(int index);
+const LipShade& GetContactShade(int index);
 
 struct NaturalMakeupParams {
     float lipstick = 0.0f;      // 0..1
-    int lipShade = 0;           // 0..5
+    int lipShade = 0;           // 0..7
+    int lipFinish = 0;          // 0=丝绒哑光, 1=水光唇釉, 2=渐变咬唇
     float blusher = 0.0f;       // 0..1
-    int blushStyle = 0;         // 0..2
+    int blushStyle = 0;         // 0..3
+    float contour = 0.0f;       // 0..1 立体修容与鼻影高光
     float eyeshadow = 0.0f;     // 0..1
-    int eyeshadowShade = 0;     // 0..3
+    int eyeshadowShade = 0;     // 0..5
+    float eyeliner = 0.0f;      // 0..1 精准上眼线
+    int eyelinerColor = 0;      // 0=自然黑, 1=柔雾棕
+    float aegyoSal = 0.0f;      // 0..1 立体卧蚕
+    float contactLens = 0.0f;   // 0..1 自然美瞳
+    int contactShade = 0;       // 0..3
     float brightEye = 0.0f;     // 0..1
     float whitenTeeth = 0.0f;   // 0..1
     float darkCircle = 0.0f;    // 0..1 under-eye concealer
     float nasolabial = 0.0f;    // 0..1 nasolabial fold softening
     float eyebrow = 0.0f;       // 0..1 natural eyebrow definition
+    int browColor = 0;          // 0..3 眉色
 };
 
 class NaturalMakeupFilter {

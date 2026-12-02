@@ -113,12 +113,12 @@ add_custom_command(TARGET beauty_vcam POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory
           "${CMAKE_SOURCE_DIR}/luts" "$<TARGET_FILE_DIR:beauty_vcam>/luts"
   COMMAND ${CMAKE_COMMAND} -E copy_directory
-          "${CMAKE_SOURCE_DIR}/overlays" "$<TARGET_FILE_DIR:beauty_vcam>/overlays"
+          "${CMAKE_SOURCE_DIR}/effects" "$<TARGET_FILE_DIR:beauty_vcam>/effects"
   COMMAND ${CMAKE_COMMAND} -E copy_directory
           "${CMAKE_SOURCE_DIR}/backgrounds" "$<TARGET_FILE_DIR:beauty_vcam>/backgrounds"
   COMMAND ${CMAKE_COMMAND} -E copy_directory
           "${CMAKE_SOURCE_DIR}/stickers" "$<TARGET_FILE_DIR:beauty_vcam>/stickers"
-  COMMENT "Copying runtime DLLs, res/, models/, luts/, overlays/, backgrounds/ and stickers/ next to beauty_vcam.exe")
+  COMMENT "Copying runtime DLLs, res/, models/, luts/, effects/, backgrounds/ and stickers/ next to beauty_vcam.exe")
 
 # Standalone camera driver property-sheet helper. Linked with static CRT (/MT)
 # and GUI subsystem so it lives in dist\tools\ with zero VC redist dependency

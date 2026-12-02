@@ -179,14 +179,23 @@ void ApplyPreset(Preset p, BeautyParams& params) {
         params.darkCircle = 0.0f;
         params.nasolabial = 0.0f;
         params.eyebrow = 0.0f;
+        params.browColor = 0;
         params.lipstick = 0.0f;
         params.lipstickColor = 0;
+        params.lipFinish = 0;
         params.blusher = 0.0f;
         params.blusherStyle = 0;
+        params.contour = 0.0f;
         params.eyeshadow = 0.0f;
         params.eyeshadowColor = 0;
+        params.eyeliner = 0.0f;
+        params.eyelinerColor = 0;
+        params.aegyoSal = 0.0f;
+        params.contactLens = 0.0f;
+        params.contactShade = 0;
         params.brightEye = 0.0f;
         params.whitenTeeth = 0.0f;
+        params.videoFxStyle = 0;
         params.lutPath.clear();
         params.lutStrength = 0.0f;
     };
@@ -282,10 +291,12 @@ const char* PresetLabelZh(Preset p) {
 const char* MakeupPresetNameZh(int index) {
     static const char* const kNames[kMakeupPresetCount] = {
         "一键卸妆",
-        "清透裸妆",
-        "元气桃桃",
-        "知性豆沙",
-        "氛围港风",
+        "清透伪素颜",
+        "纯欲蜜桃妆",
+        "元气直播妆",
+        "复古港风妆",
+        "温柔奶杏妆",
+        "清冷轻欧美",
     };
     if (index < 0 || index >= kMakeupPresetCount) return kNames[0];
     return kNames[index];
@@ -293,46 +304,89 @@ const char* MakeupPresetNameZh(int index) {
 
 void ApplyMakeupPreset(int index, BeautyParams& p) {
     p.muteMakeup = false;
+    // Reset all makeup v2 channels first so switching themes never leaves stray settings
+    p.lipstick = 0.0f; p.lipstickColor = 0; p.lipFinish = 0;
+    p.blusher = 0.0f;  p.blusherStyle = 0;
+    p.contour = 0.0f;
+    p.eyeshadow = 0.0f; p.eyeshadowColor = 0;
+    p.eyeliner = 0.0f;  p.eyelinerColor = 0;
+    p.aegyoSal = 0.0f;
+    p.contactLens = 0.0f; p.contactShade = 0;
+    p.eyebrow = 0.0f; p.browColor = 0;
+    p.brightEye = 0.0f;
+    p.whitenTeeth = 0.0f;
     switch (index) {
-        case 1:  // 清透裸妆
-            p.lipstick = 3.0f; p.lipstickColor = 4;
-            p.blusher = 2.5f;  p.blusherStyle = 0;
-            p.eyeshadow = 2.0f; p.eyeshadowColor = 0;
-            p.eyebrow = 2.5f;
-            p.brightEye = 2.5f;
-            p.whitenTeeth = 2.0f;
-            break;
-        case 2:  // 元气桃桃
-            p.lipstick = 4.5f; p.lipstickColor = 2;
-            p.blusher = 4.0f;  p.blusherStyle = 1;
-            p.eyeshadow = 3.5f; p.eyeshadowColor = 1;
-            p.eyebrow = 2.5f;
-            p.brightEye = 3.5f;
-            p.whitenTeeth = 3.0f;
-            break;
-        case 3:  // 知性豆沙
-            p.lipstick = 4.5f; p.lipstickColor = 0;
-            p.blusher = 3.0f;  p.blusherStyle = 2;
-            p.eyeshadow = 3.0f; p.eyeshadowColor = 2;
-            p.eyebrow = 3.5f;
+        case 1:  // 清透伪素颜: soft nude gloss + light brow + gentle aegyo-sal + bright eye
+            p.lipstick = 3.2f; p.lipstickColor = 0; p.lipFinish = 1;
+            p.blusher = 2.4f;  p.blusherStyle = 0;
+            p.contour = 2.0f;
+            p.eyeshadow = 1.8f; p.eyeshadowColor = 0;
+            p.eyeliner = 2.0f;  p.eyelinerColor = 1;
+            p.aegyoSal = 2.8f;
+            p.eyebrow = 2.5f;  p.browColor = 1;
             p.brightEye = 3.0f;
             p.whitenTeeth = 2.5f;
             break;
-        case 4:  // 氛围港风
-            p.lipstick = 5.5f; p.lipstickColor = 3;
-            p.blusher = 3.5f;  p.blusherStyle = 2;
-            p.eyeshadow = 4.0f; p.eyeshadowColor = 3;
-            p.eyebrow = 4.5f;
-            p.brightEye = 3.5f;
+        case 2:  // 纯欲蜜桃妆: juicy peach bite lip + drunk blush + peach shadow + prominent aegyo-sal + brown contacts
+            p.lipstick = 5.0f; p.lipstickColor = 2; p.lipFinish = 2;
+            p.blusher = 4.6f;  p.blusherStyle = 1;
+            p.contour = 2.5f;
+            p.eyeshadow = 4.2f; p.eyeshadowColor = 1;
+            p.eyeliner = 3.2f;  p.eyelinerColor = 1;
+            p.aegyoSal = 4.8f;
+            p.contactLens = 3.8f; p.contactShade = 0;
+            p.eyebrow = 2.8f;  p.browColor = 2;
+            p.brightEye = 4.0f;
+            p.whitenTeeth = 3.0f;
+            break;
+        case 3:  // 元气直播妆: grapefruit gloss + apple blush + rose-gold lid + crisp brown liner + 3D nose contour
+            p.lipstick = 4.8f; p.lipstickColor = 6; p.lipFinish = 1;
+            p.blusher = 3.8f;  p.blusherStyle = 0;
+            p.contour = 4.0f;
+            p.eyeshadow = 3.6f; p.eyeshadowColor = 2;
+            p.eyeliner = 4.2f;  p.eyelinerColor = 0;
+            p.aegyoSal = 3.8f;
+            p.contactLens = 3.2f; p.contactShade = 3;
+            p.eyebrow = 3.6f;  p.browColor = 0;
+            p.brightEye = 4.2f;
             p.whitenTeeth = 3.5f;
             break;
-        default:  // 一键卸妆
-            p.lipstick = 0.0f; p.lipstickColor = 0;
-            p.blusher = 0.0f;  p.blusherStyle = 0;
-            p.eyeshadow = 0.0f; p.eyeshadowColor = 0;
-            p.eyebrow = 0.0f;
-            p.brightEye = 0.0f;
-            p.whitenTeeth = 0.0f;
+        case 4:  // 复古港风妆: velvet crimson red + sculpted blush + strong 3D contour + crisp black winged liner + dark brows
+            p.lipstick = 6.2f; p.lipstickColor = 3; p.lipFinish = 0;
+            p.blusher = 3.5f;  p.blusherStyle = 3;
+            p.contour = 5.2f;
+            p.eyeshadow = 4.2f; p.eyeshadowColor = 0;
+            p.eyeliner = 5.5f;  p.eyelinerColor = 0;
+            p.aegyoSal = 2.2f;
+            p.eyebrow = 4.8f;  p.browColor = 0;
+            p.brightEye = 3.8f;
+            p.whitenTeeth = 4.0f;
+            break;
+        case 5:  // 温柔奶杏妆: caramel milk-tea gloss + apricot blush + sunset brown lid + soft brown brow
+            p.lipstick = 4.4f; p.lipstickColor = 4; p.lipFinish = 1;
+            p.blusher = 4.0f;  p.blusherStyle = 2;
+            p.contour = 3.4f;
+            p.eyeshadow = 3.8f; p.eyeshadowColor = 3;
+            p.eyeliner = 3.4f;  p.eyelinerColor = 1;
+            p.aegyoSal = 3.4f;
+            p.contactLens = 3.5f; p.contactShade = 0;
+            p.eyebrow = 3.2f;  p.browColor = 2;
+            p.brightEye = 3.5f;
+            p.whitenTeeth = 2.8f;
+            break;
+        case 6:  // 清冷轻欧美: dry-rose matte + sculpted contour + light smoky shadow + misty gray contacts + black liner
+            p.lipstick = 5.2f; p.lipstickColor = 7; p.lipFinish = 0;
+            p.blusher = 3.2f;  p.blusherStyle = 3;
+            p.contour = 5.8f;
+            p.eyeshadow = 4.8f; p.eyeshadowColor = 5;
+            p.eyeliner = 5.4f;  p.eyelinerColor = 0;
+            p.aegyoSal = 2.0f;
+            p.contactLens = 4.6f; p.contactShade = 1;
+            p.eyebrow = 4.4f;  p.browColor = 0;
+            p.brightEye = 4.0f;
+            p.whitenTeeth = 3.5f;
+            break;
+        default:  // 0: 一键卸妆 (already cleared above)
             break;
     }
 }
@@ -409,11 +463,19 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     GetFloat(json, "dark_circle", cfg.beauty.darkCircle);
     GetFloat(json, "nasolabial", cfg.beauty.nasolabial);
     GetFloat(json, "eyebrow", cfg.beauty.eyebrow);
+    GetInt(json, "brow_color", cfg.beauty.browColor);
     GetFloat(json, "lipstick", cfg.beauty.lipstick);
+    GetInt(json, "lip_finish", cfg.beauty.lipFinish);
     GetFloat(json, "blusher", cfg.beauty.blusher);
     GetInt(json, "blusher_style", cfg.beauty.blusherStyle);
+    GetFloat(json, "contour", cfg.beauty.contour);
     GetFloat(json, "eyeshadow", cfg.beauty.eyeshadow);
     GetInt(json, "eyeshadow_color", cfg.beauty.eyeshadowColor);
+    GetFloat(json, "eyeliner", cfg.beauty.eyeliner);
+    GetInt(json, "eyeliner_color", cfg.beauty.eyelinerColor);
+    GetFloat(json, "aegyo_sal", cfg.beauty.aegyoSal);
+    GetFloat(json, "contact_lens", cfg.beauty.contactLens);
+    GetInt(json, "contact_shade", cfg.beauty.contactShade);
     GetFloat(json, "bright_eye", cfg.beauty.brightEye);
     GetFloat(json, "whiten_teeth", cfg.beauty.whitenTeeth);
     {
@@ -451,7 +513,9 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     GetBool(json, "portrait_916", cfg.beauty.portrait916);
     GetBool(json, "portrait_native", cfg.beauty.portraitNative);
 
-    // GPU ambient animations, micro-expression triggers & face stickers
+    // GPU Douyin creative effects, ambient animations & face stickers
+    GetInt(json, "video_fx_style", cfg.beauty.videoFxStyle);
+    GetFloat(json, "video_fx_strength", cfg.beauty.videoFxStrength);
     GetInt(json, "anim_style", cfg.beauty.animStyle);
     GetFloat(json, "anim_strength", cfg.beauty.animStrength);
     GetFloat(json, "anim_speed", cfg.beauty.animSpeed);
@@ -605,15 +669,27 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     clamp01(cfg.beauty.eyebrow);
     clamp01(cfg.beauty.lipstick);
     clamp01(cfg.beauty.blusher);
+    clamp01(cfg.beauty.contour);
     clamp01(cfg.beauty.eyeshadow);
+    clamp01(cfg.beauty.eyeliner);
+    clamp01(cfg.beauty.aegyoSal);
+    clamp01(cfg.beauty.contactLens);
     clamp01(cfg.beauty.brightEye);
     clamp01(cfg.beauty.whitenTeeth);
+    if (cfg.beauty.browColor < 0 || cfg.beauty.browColor >= kBrowColorCount) cfg.beauty.browColor = 0;
     if (cfg.beauty.lipstickColor < 0 || cfg.beauty.lipstickColor >= kLipShadeCount)
         cfg.beauty.lipstickColor = 0;
+    if (cfg.beauty.lipFinish < 0 || cfg.beauty.lipFinish >= kLipFinishCount) cfg.beauty.lipFinish = 0;
     if (cfg.beauty.blusherStyle < 0 || cfg.beauty.blusherStyle >= kBlushStyleCount)
         cfg.beauty.blusherStyle = 0;
     if (cfg.beauty.eyeshadowColor < 0 || cfg.beauty.eyeshadowColor >= kEyeshadowShadeCount)
         cfg.beauty.eyeshadowColor = 0;
+    if (cfg.beauty.eyelinerColor < 0 || cfg.beauty.eyelinerColor > 1) cfg.beauty.eyelinerColor = 0;
+    if (cfg.beauty.contactShade < 0 || cfg.beauty.contactShade >= kContactShadeCount)
+        cfg.beauty.contactShade = 0;
+    if (cfg.beauty.videoFxStyle < 0 || cfg.beauty.videoFxStyle >= kVideoFxCount)
+        cfg.beauty.videoFxStyle = 0;
+    clamp01(cfg.beauty.videoFxStrength);
     if (cfg.beauty.animStyle < 0 || cfg.beauty.animStyle >= kAnimStyleCount)
         cfg.beauty.animStyle = 0;
     clamp01(cfg.beauty.animStrength);
@@ -712,17 +788,33 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"eyebrow\": %.2f,\n", cfg.beauty.eyebrow);
     out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"brow_color\": %d,\n", cfg.beauty.browColor);
+    out += buf;
     sprintf_s(buf, sizeof(buf), "  \"lipstick\": %.2f,\n", cfg.beauty.lipstick);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"lipstick_color\": %d,\n", cfg.beauty.lipstickColor);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"lip_finish\": %d,\n", cfg.beauty.lipFinish);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"blusher\": %.2f,\n", cfg.beauty.blusher);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"blusher_style\": %d,\n", cfg.beauty.blusherStyle);
     out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"contour\": %.2f,\n", cfg.beauty.contour);
+    out += buf;
     sprintf_s(buf, sizeof(buf), "  \"eyeshadow\": %.2f,\n", cfg.beauty.eyeshadow);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"eyeshadow_color\": %d,\n", cfg.beauty.eyeshadowColor);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"eyeliner\": %.2f,\n", cfg.beauty.eyeliner);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"eyeliner_color\": %d,\n", cfg.beauty.eyelinerColor);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"aegyo_sal\": %.2f,\n", cfg.beauty.aegyoSal);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"contact_lens\": %.2f,\n", cfg.beauty.contactLens);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"contact_shade\": %d,\n", cfg.beauty.contactShade);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"bright_eye\": %.2f,\n", cfg.beauty.brightEye);
     out += buf;
@@ -772,6 +864,10 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"portrait_native\": %s,\n",
               cfg.beauty.portraitNative ? "true" : "false");
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"video_fx_style\": %d,\n", cfg.beauty.videoFxStyle);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"video_fx_strength\": %.2f,\n", cfg.beauty.videoFxStrength);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"anim_style\": %d,\n", cfg.beauty.animStyle);
     out += buf;

@@ -24,8 +24,12 @@ class Filter;
 class SourceImage;
 }  // namespace gpupixel
 
-constexpr int kAnimStyleCount = 7;  // 0 = none, 1..6 = 6 ambient animations
+constexpr int kAnimStyleCount = 7;   // 0 = none, 1..6 = 6 ambient animations
 const char* AnimStyleNameZh(int index);
+
+constexpr int kVideoFxCount = 13;    // 0 = none, 1..12 = 12 Douyin-style GPU creative effects
+const char* VideoFxNameZh(int index);
+const char* VideoFxThumbFile(int index);
 
 struct StickerEntry {
     std::string name;      // display stem (UTF-8)
@@ -43,6 +47,10 @@ struct ExpressionLiveState {
 };
 
 struct AnimatedFxParams {
+    // 12 Douyin-style real-time GPU creative camera effects
+    int videoFxStyle = 0;         // 0=关闭, 1..12 见 VideoFxNameZh
+    float videoFxStrength = 0.8f; // 0..1
+
     // 6 full-screen GPU ambient animations
     int animStyle = 0;         // 0=无, 1=星光, 2=樱花, 3=爱心, 4=飘雪, 5=气泡, 6=追光
     float animStrength = 0.0f; // 0..1

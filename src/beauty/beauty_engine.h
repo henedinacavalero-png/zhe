@@ -68,12 +68,20 @@ struct BeautyParams {
     float darkCircle = 0.0f;  // 祛黑眼圈 0..10
     float nasolabial = 0.0f;  // 淡化法令纹 0..10
     float eyebrow = 0.0f;     // 自然画眉 0..10
+    int browColor = 0;        // 眉色 0..3 (见 GetBrowColor)
     float lipstick = 0.0f;    // 口红 0..10
-    int lipstickColor = 0;    // 色号 0..5 (见 GetLipShade)
+    int lipstickColor = 0;    // 色号 0..7 (见 GetLipShade)
+    int lipFinish = 0;        // 质感 0=丝绒哑光 / 1=水光唇釉 / 2=渐变咬唇
     float blusher = 0.0f;     // 腮红 0..10
-    int blusherStyle = 0;     // 腮红风格 0..2 (见 BlushStyleNameZh)
-    float eyeshadow = 0.0f;   // 自然眼影 0..10
-    int eyeshadowColor = 0;   // 眼影色系 0..3 (见 GetEyeshadowShade)
+    int blusherStyle = 0;     // 腮红风格 0..3 (见 BlushStyleNameZh)
+    float contour = 0.0f;     // 立体修容与鼻影高光 0..10
+    float eyeshadow = 0.0f;   // 双层渐变眼影 0..10
+    int eyeshadowColor = 0;   // 眼影色系 0..5 (见 GetEyeshadowShade)
+    float eyeliner = 0.0f;    // 精准上眼线 0..10
+    int eyelinerColor = 0;    // 眼线色 0=自然黑 / 1=柔雾棕
+    float aegyoSal = 0.0f;    // 立体卧蚕 0..10
+    float contactLens = 0.0f; // 自然美瞳 0..10
+    int contactShade = 0;     // 瞳色 0..3 (见 GetContactShade)
     float brightEye = 0.0f;   // 亮眼 0..10
     float whitenTeeth = 0.0f; // 亮牙 0..10
 
@@ -102,7 +110,9 @@ struct BeautyParams {
     bool portrait916 = false;    // 9:16 竖屏直播画幅
     bool portraitNative = true;  // true=原生竖屏流(1080x1920), false=16:9画布加黑边兼容
 
-    // Pure GPU Ambient Animations, Micro-Expression Triggers & Face Stickers.
+    // Pure GPU Douyin Creative Effects, Ambient Animations & Face Stickers.
+    int videoFxStyle = 0;        // 0=无, 1..12 见 VideoFxNameZh (漫画/油画/CCD/VHS/故障/分屏等)
+    float videoFxStrength = 8.0f;// 创意特效强度 0..10
     int animStyle = 0;           // 0=无, 1..6 见 AnimStyleNameZh
     float animStrength = 6.0f;   // 动画强度 0..10
     float animSpeed = 5.0f;      // 动画速度 0..10

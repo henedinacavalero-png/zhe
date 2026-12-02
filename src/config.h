@@ -47,8 +47,8 @@ void ApplyPreset(Preset p, BeautyParams& params);
 // Reverse lookup: which preset do these values correspond to (Custom if none)?
 Preset MatchPreset(const BeautyParams& params);
 
-// One-click makeup style presets (0=卸妆, 1=清透裸妆, 2=元气桃桃, 3=知性豆沙, 4=氛围港风).
-constexpr int kMakeupPresetCount = 5;
+// One-click makeup v2 themes (0=卸妆, 1..6 = 6 full-face signature themes).
+constexpr int kMakeupPresetCount = 7;
 const char* MakeupPresetNameZh(int index);
 void ApplyMakeupPreset(int index, BeautyParams& params);
 

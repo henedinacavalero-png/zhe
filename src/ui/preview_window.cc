@@ -1451,8 +1451,10 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         const bool hasWarp = p.slimFace > 0.01f || p.bigEye > 0.01f || p.noseSlim > 0.01f ||
                              std::fabs(p.chin) > 0.01f || p.smile > 0.01f ||
                              std::fabs(p.forehead) > 0.01f || p.sculpt.AnyActive();
-        const bool hasMakeup = p.lipstick > 0.01f || p.blusher > 0.01f || p.eyeshadow > 0.01f ||
-                               p.eyebrow > 0.01f || p.brightEye > 0.01f || p.whitenTeeth > 0.01f;
+        const bool hasMakeup = p.lipstick > 0.01f || p.blusher > 0.01f || p.contour > 0.01f ||
+                               p.eyeshadow > 0.01f || p.eyeliner > 0.01f || p.aegyoSal > 0.01f ||
+                               p.contactLens > 0.01f || p.eyebrow > 0.01f ||
+                               p.brightEye > 0.01f || p.whitenTeeth > 0.01f;
         const bool hasFilter = p.toneStyle > 0 || (p.lutStrength > 0.01f && !p.lutPath.empty()) ||
                                p.shadowLift > 0.01f || p.highlightRoll > 0.01f ||
                                p.faceLight > 0.01f || p.softGlow > 0.01f ||
@@ -1461,8 +1463,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                                std::fabs(p.tint) > 0.01f;
         const bool hasChroma = p.chromaEnabled;
         const bool hasSticker = !p.stickerPath.empty();
-        const bool hasAnim = p.animStyle > 0 && p.animStrength > 0.01f;
-        const bool hasOverlay = !p.overlayPath.empty() && p.overlayOpacity > 0.01f;
+        const bool hasVideoFx = p.videoFxStyle > 0 && p.videoFxStrength > 0.01f;
+        const bool hasAnim = hasVideoFx || (p.animStyle > 0 && p.animStrength > 0.01f);
 
         struct LayerRow {
             const char* id;
@@ -1475,7 +1477,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         std::vector<LayerRow> layers;
         if (hasSkin) layers.push_back({"l_skin", "美颜 - 美肤", 1, 0, &ui.params.muteSkin, 0});
         if (hasWarp) layers.push_back({"l_warp", "美颜 - 五官整形", 1, 1, &ui.params.muteWarp, 1});
-        if (hasMakeup) layers.push_back({"l_mk", "美妆 - 彩妆", 2, 0, &ui.params.muteMakeup, 2});
+        if (hasMakeup) layers.push_back({"l_mk", "美妆 - 全脸彩妆", 2, 0, &ui.params.muteMakeup, 2});
         if (hasFilter) {
             std::string ft = "滤镜 - ";
             if (p.toneStyle > 0) ft += ToneStyleNameZh(p.toneStyle);
@@ -1493,11 +1495,11 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             layers.push_back({"l_ex", "贴纸 - 面部贴纸", 5, 0, &ui.params.muteExpr, 5});
         }
         if (hasAnim) {
-            layers.push_back({"l_an", std::string("动画 - ") + AnimStyleNameZh(p.animStyle), 6, 0,
-                              &ui.params.muteAnim, 6});
+            std::string fxTitle = hasVideoFx
+                                      ? (std::string("特效 - ") + VideoFxNameZh(p.videoFxStyle))
+                                      : (std::string("特效 - ") + AnimStyleNameZh(p.animStyle));
+            layers.push_back({"l_an", fxTitle, 6, hasVideoFx ? 0 : 1, &ui.params.muteAnim, 6});
         }
-        if (hasOverlay)
-            layers.push_back({"l_ov", "画面 - 边框水印", 7, 1, &ui.params.muteOverlay, 7});
 
         const float treeH = bwmax(30.0f * S, saveBtnY - sy - 10.0f * S);
         ImGui::SetCursorScreenPos(ImVec2(lx, sy));
@@ -1560,7 +1562,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     if (lr.targetDrawer == 1) ui.beautySubTab = lr.targetSub;
                     else if (lr.targetDrawer == 3) ui.colorSubTab = lr.targetSub;
                     else if (lr.targetDrawer == 5) ui.exprSubTab = lr.targetSub;
-                    else if (lr.targetDrawer == 7) ui.frameSubTab = lr.targetSub;
+                    else if (lr.targetDrawer == 6) ui.fxSubTab = lr.targetSub;
                 }
 
                 // Eye mute toggle button (temporary hide without losing parameters)
@@ -1628,10 +1630,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                             ui.params.exprBrow = false;
                         ui.params.stickerPath.clear();
                     } else if (lr.clearKind == 6) {
+                        ui.params.videoFxStyle = 0;
                         ui.params.animStyle = 0;
-                    } else if (lr.clearKind == 7) {
-                        ui.params.overlayPath.clear();
-                        ui.params.overlayOpacity = 0.0f;
                     }
                 }
                 lcy += rowStep;
@@ -1705,7 +1705,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         };
         const RailItem items[9] = {
             {"美颜", 1, false}, {"美妆", 2, false}, {"滤镜", 3, false}, {"抠图", 4, false},
-            {"贴纸", 5, false}, {"动画", 6, false}, {"画面", 7, false},
+            {"贴纸", 5, false}, {"特效", 6, false}, {"画面", 7, false},
             {"硬件", 0, true},  {"设置", 8, false},
         };
         const float availRailH = bwmax(320.0f, canvasY1 - topH - 22.0f * S);
@@ -1823,8 +1823,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         const float dx = canvasX1 + 18.0f * S;
         const float dw = drawerW - 36.0f * S;
         float dy = topH + 14.0f * S;
-        const char* titles[9] = {"", "美颜", "美妆", "滤镜与调色", "智能抠图",
-                                 "面部贴纸", "氛围动画", "画面与边框", "系统设置"};
+        const char* titles[9] = {"", "美颜", "精致美妆", "滤镜与调色", "智能抠图",
+                                 "面部贴纸", "创意特效", "画面构图", "系统设置"};
         const int tIdx = (ui.drawer >= 0 && ui.drawer < 9) ? ui.drawer : 0;
         textBold(ImVec2(dx, dy), colInk, 15.5f * S, titles[tIdx]);
 
@@ -1915,11 +1915,16 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     ui.params.stickerOffsetY = 0.0f;
                     ui.params.muteExpr = false;
                 } else if (ui.drawer == 6) {
-                    ui.params.animStyle = 0;
-                    ui.params.animStrength = 6.0f;
-                    ui.params.animSpeed = 5.0f;
+                    if (ui.fxSubTab == 0) {
+                        ui.params.videoFxStyle = 0;
+                        ui.params.videoFxStrength = 8.0f;
+                    } else {
+                        ui.params.animStyle = 0;
+                        ui.params.animStrength = 6.0f;
+                        ui.params.animSpeed = 5.0f;
+                    }
                     ui.params.muteAnim = false;
-                } else if (ui.drawer == 7 && ui.frameSubTab == 0) {
+                } else if (ui.drawer == 7) {
                     ui.params.zoom = 1.0f;
                     ui.params.panX = 0.0f;
                     ui.params.panY = 0.0f;
@@ -1929,14 +1934,6 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     ui.params.crop43 = false;
                     ui.params.portrait916 = false;
                     ui.showGrid = false;
-                } else if (ui.drawer == 7 && ui.frameSubTab == 1) {
-                    ui.params.overlayPath.clear();
-                    ui.params.overlayMode = 0;
-                    ui.params.overlayBlend = 0;
-                    ui.params.overlayOpacity = 0.0f;
-                    ui.params.overlayScale = 0.18f;
-                    ui.params.overlayMargin = 0.03f;
-                    ui.params.muteOverlay = false;
                 }
             }
         }
@@ -1945,17 +1942,17 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         dl->AddLine(ImVec2(dx, dy), ImVec2(dx + dw, dy), colLine, 1.0f);
         dy += 10.0f * S;
 
-        // Level-2 sub-tabs (2 clean tabs for 美颜=1, 滤镜=3, 画面=7)
+        // Level-2 sub-tabs (2 clean tabs for 美颜=1, 滤镜=3, 特效=6)
         static int prevDrawer = -1;
         static int prevSubTab = -1;
         int curSubTab = 0;
-        if (ui.drawer == 1 || ui.drawer == 3 || ui.drawer == 7) {
+        if (ui.drawer == 1 || ui.drawer == 3 || ui.drawer == 6) {
             const char* subLabels[2] = {
-                ui.drawer == 1 ? "美肤" : (ui.drawer == 3 ? "风格与 LUT" : "构图"),
-                ui.drawer == 1 ? "五官整形" : (ui.drawer == 3 ? "专业调色" : "边框与水印")};
+                ui.drawer == 1 ? "美肤" : (ui.drawer == 3 ? "风格与 LUT" : "抖音特效"),
+                ui.drawer == 1 ? "五官整形" : (ui.drawer == 3 ? "专业调色" : "氛围粒子")};
             int* tabPtr = (ui.drawer == 1)
                               ? &ui.beautySubTab
-                              : ((ui.drawer == 3) ? &ui.colorSubTab : &ui.frameSubTab);
+                              : ((ui.drawer == 3) ? &ui.colorSubTab : &ui.fxSubTab);
             if (*tabPtr < 0 || *tabPtr >= 2) *tabPtr = 0;
             const float tabGap = 6.0f * S;
             const float tabW = (dw - tabGap) * 0.5f;
@@ -2151,7 +2148,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         static bool accWarpFace = true;
         static bool accWarpFeat = true;
         static bool accMkLipCheek = true;
-        static bool accMkEyeTeeth = false;
+        static bool accMkEyeTeeth = true;
+        static bool accMkCheekBrow = false;
         static bool accColLight = true;
         static bool accColTone = false;
         static bool accChromaFine = false;
@@ -2505,17 +2503,25 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cy += 34.0f * S;
             }
         } else if (ui.drawer == 2) {
-            // ---- 美妆 (Dedicated 1st-level drawer: 一键风格妆容 + 唇颊 + 眼眉与美牙) ----
+            // ---- 精致美妆 v2 (9-layer GPU Makeup: 6 Themes + Lip x3 Finish + Eyes + Cheek/Contour/Brow) ----
             faceStatusPill("选择妆容或拖动滑块自动启用人脸追踪",
-                           "人脸追踪已锁定 · 精准唇形与肤色门控中");
+                           "468 点贴合已锁定 · 9 层质感彩妆渲染中");
 
-            sectionHdr("① 一键风格妆容");
+            sectionHdr("① 一键主题全妆（6 套搭配）");
             {
+                // 3-dot palette preview per theme (lip, eyeshadow, blush)
+                static const ImU32 kThemeDots[6][3] = {
+                    {IM_COL32(226, 128, 124, 255), IM_COL32(215, 165, 148, 255), IM_COL32(242, 168, 162, 255)}, // 1 清纯白开水
+                    {IM_COL32(226, 114, 134, 255), IM_COL32(236, 168, 184, 255), IM_COL32(246, 152, 174, 255)}, // 2 纯欲甜桃
+                    {IM_COL32(198, 92, 92, 255),   IM_COL32(158, 112, 92, 255),  IM_COL32(220, 140, 126, 255)}, // 3 职场气质
+                    {IM_COL32(204, 108, 90, 255),  IM_COL32(198, 142, 108, 255), IM_COL32(238, 154, 128, 255)}, // 4 日杂微醺
+                    {IM_COL32(182, 42, 52, 255),   IM_COL32(150, 96, 86, 255),   IM_COL32(214, 126, 122, 255)}, // 5 港风复古
+                    {IM_COL32(196, 106, 130, 255), IM_COL32(162, 126, 164, 255), IM_COL32(228, 154, 174, 255)}, // 6 女团千金
+                };
                 const float gGap = 6.0f * S;
-                const float mH = 30.0f * S;
-                // Row 1: 4 styles (2x2), Row 2: 一键卸妆
+                const float mH = 34.0f * S;
                 const float mW = (cdw - gGap) * 0.5f;
-                for (int i = 1; i <= 4; ++i) {
+                for (int i = 1; i < kMakeupPresetCount; ++i) {
                     const int col = (i - 1) % 2, row = (i - 1) / 2;
                     const ImVec2 mn(cdx + col * (mW + gGap), cy + row * (mH + gGap));
                     const ImVec2 mx(mn.x + mW, mn.y + mH);
@@ -2523,12 +2529,24 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     std::snprintf(id, sizeof(id), "##mkpre%d", i);
                     auto hit = cprobe(id, mn, mx);
                     cdl->AddRectFilled(mn, mx, hit.first ? colSelBg : colWhite, 7.0f * S);
-                    cdl->AddRect(mn, mx, hit.first ? colSelBorder : colLine, 7.0f * S, 0, 1.0f);
+                    cdl->AddRect(mn, mx, hit.first ? colSelBorder : colLine, 7.0f * S, 0,
+                                 hit.first ? 1.4f : 1.0f);
+                    // 3 overlapping swatch dots on the left
+                    const float dotY = (mn.y + mx.y) * 0.5f;
+                    for (int d = 0; d < 3; ++d) {
+                        const float dotX = mn.x + (11.0f + d * 6.5f) * S;
+                        cdl->AddCircleFilled(ImVec2(dotX, dotY), 4.0f * S, kThemeDots[i - 1][d], 14);
+                        cdl->AddCircle(ImVec2(dotX, dotY), 4.0f * S, colWhite, 14, 1.0f);
+                    }
                     const char* nm = MakeupPresetNameZh(i);
-                    drawCentered(cdl, fontBody_, 12.5f * S, mn, mx, colInk, nm);
-                    if (hit.second) ApplyMakeupPreset(i, ui.params);
+                    drawLeftMid(cdl, fontBody_, 12.0f * S, mn.x + 33.0f * S, mn, mx, colInk, nm);
+                    if (hit.second) {
+                        ApplyMakeupPreset(i, ui.params);
+                        ui.params.muteMakeup = false;
+                    }
                 }
-                cy += 2 * (mH + gGap);
+                const int preRows = (kMakeupPresetCount - 1 + 1) / 2;
+                cy += preRows * (mH + gGap);
                 const ImVec2 cMin(cdx, cy);
                 const ImVec2 cMax(cdx + cdw, cy + 28.0f * S);
                 auto chit = cprobe("##mkpre0", cMin, cMax);
@@ -2541,12 +2559,36 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cy += 36.0f * S;
             }
 
-            const bool lcOn = ui.params.lipstick > 0.01f || ui.params.blusher > 0.01f;
-            if (accordion("##acc_mklc", "② 唇妆与腮红", &accMkLipCheek, lcOn)) {
+            const bool lipOn = ui.params.lipstick > 0.01f;
+            if (accordion("##acc_mklip", "② 唇妆（8 色号 × 3 质感）", &accMkLipCheek, lipOn)) {
                 slider("##s_lip", "口红浓度", &ui.params.lipstick, 0.0f, 10.0f, "%.1f", false);
+                // 3 Lip finishes: 丝绒哑光 | 水光唇釉 | 渐变咬唇
+                const float fGap = 6.0f * S;
+                const float fW = (cdw - fGap * 2.0f) / 3.0f;
+                const float fH = 26.0f * S;
+                for (int f = 0; f < kLipFinishCount; ++f) {
+                    const ImVec2 mn(cdx + f * (fW + fGap), cy);
+                    const ImVec2 mx(mn.x + fW, mn.y + fH);
+                    char fid[24];
+                    std::snprintf(fid, sizeof(fid), "##lipf%d", f);
+                    auto hit = cprobe(fid, mn, mx);
+                    const bool sel = (ui.params.lipFinish == f);
+                    cdl->AddRectFilled(mn, mx, sel ? colSelBg : JellyU32(theme_.pillBg), 6.0f * S);
+                    if (sel || hit.first)
+                        cdl->AddRect(mn, mx, sel ? colSelBorder : colInkDim, 6.0f * S, 0,
+                                     sel ? 1.4f : 1.0f);
+                    drawCentered(cdl, fontSmall_, 11.2f * S, mn, mx, sel ? colInk : colInkDim,
+                                 LipFinishNameZh(f));
+                    if (hit.second) {
+                        ui.params.lipFinish = f;
+                        if (ui.params.lipstick < 0.5f) ui.params.lipstick = 4.0f;
+                    }
+                }
+                cy += fH + 8.0f * S;
+
                 const float gGap = 7.0f * S;
                 const float cW = (cdw - gGap) * 0.5f;
-                const float cH = 30.0f * S;
+                const float cH = 29.0f * S;
                 for (int i = 0; i < kLipShadeCount; ++i) {
                     const int col = i % 2, row = i / 2;
                     const ImVec2 mn(cdx + col * (cW + gGap), cy + row * (cH + gGap));
@@ -2562,43 +2604,23 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     cdl->AddCircleFilled(ImVec2(mn.x + 13.0f * S, (mn.y + mx.y) * 0.5f), 5.0f * S,
                                          IM_COL32((int)(sh.r * 255), (int)(sh.g * 255),
                                                   (int)(sh.b * 255), 255));
-                    cdl->AddText(fontBody_, 12.0f * S, ImVec2(mn.x + 24.0f * S, mn.y + 7.5f * S),
-                                 sel ? colInk : colInkDim, sh.nameZh);
+                    drawLeftMid(cdl, fontBody_, 12.0f * S, mn.x + 24.0f * S, mn, mx,
+                                sel ? colInk : colInkDim, sh.nameZh);
                     if (hit.second) {
                         ui.params.lipstickColor = i;
                         if (ui.params.lipstick < 0.5f) ui.params.lipstick = 4.0f;
                     }
                 }
-                cy += ((kLipShadeCount + 1) / 2) * (cH + gGap) + 8.0f * S;
-
-                slider("##s_blush", "腮红浓度", &ui.params.blusher, 0.0f, 10.0f, "%.1f", false);
-                const float bGap = 6.0f * S;
-                const float bW = (cdw - bGap * 2.0f) / 3.0f;
-                const float bH = 28.0f * S;
-                for (int i = 0; i < kBlushStyleCount; ++i) {
-                    const ImVec2 mn(cdx + i * (bW + bGap), cy);
-                    const ImVec2 mx(mn.x + bW, mn.y + bH);
-                    char id[24];
-                    std::snprintf(id, sizeof(id), "##blst%d", i);
-                    auto hit = cprobe(id, mn, mx);
-                    const bool sel = (ui.params.blusherStyle == i);
-                    cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
-                    cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
-                                 6.0f * S, 0, sel ? 1.5f : 1.0f);
-                    const char* nm = BlushStyleNameZh(i);
-                    drawCentered(cdl, fontSmall_, 11.5f * S, mn, mx, sel ? colInk : colInkDim, nm);
-                    if (hit.second) {
-                        ui.params.blusherStyle = i;
-                        if (ui.params.blusher < 0.5f) ui.params.blusher = 4.0f;
-                    }
-                }
-                cy += bH + 12.0f * S;
+                cy += ((kLipShadeCount + 1) / 2) * (cH + gGap) + 6.0f * S;
             }
 
-            const bool etOn = ui.params.eyeshadow > 0.01f || ui.params.eyebrow > 0.01f ||
-                              ui.params.brightEye > 0.01f || ui.params.whitenTeeth > 0.01f;
-            if (accordion("##acc_mket", "③ 眼影、画眉与美牙", &accMkEyeTeeth, etOn)) {
-                slider("##s_eshadow", "自然眼影", &ui.params.eyeshadow, 0.0f, 10.0f, "%.1f", false);
+            const bool eyeOn = ui.params.eyeshadow > 0.01f || ui.params.eyeliner > 0.01f ||
+                               ui.params.aegyoSal > 0.01f || ui.params.contactLens > 0.01f ||
+                               ui.params.brightEye > 0.01f;
+            if (accordion("##acc_mkeye", "③ 立体眼妆（眼影/眼线/卧蚕/美瞳）", &accMkEyeTeeth,
+                          eyeOn)) {
+                slider("##s_eshadow", "双层渐变眼影", &ui.params.eyeshadow, 0.0f, 10.0f, "%.1f",
+                       false);
                 const float eGap = 7.0f * S;
                 const float eW = (cdw - eGap) * 0.5f;
                 const float eH = 28.0f * S;
@@ -2617,17 +2639,134 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     cdl->AddCircleFilled(ImVec2(mn.x + 13.0f * S, (mn.y + mx.y) * 0.5f), 4.8f * S,
                                          IM_COL32((int)(sh.r * 255), (int)(sh.g * 255),
                                                   (int)(sh.b * 255), 255));
-                    cdl->AddText(fontSmall_, 12.0f * S, ImVec2(mn.x + 24.0f * S, mn.y + 7.0f * S),
-                                 sel ? colInk : colInkDim, sh.nameZh);
+                    drawLeftMid(cdl, fontSmall_, 12.0f * S, mn.x + 24.0f * S, mn, mx,
+                                sel ? colInk : colInkDim, sh.nameZh);
                     if (hit.second) {
                         ui.params.eyeshadowColor = i;
                         if (ui.params.eyeshadow < 0.5f) ui.params.eyeshadow = 3.5f;
                     }
                 }
-                cy += 2 * (eH + eGap) + 8.0f * S;
+                cy += ((kEyeshadowShadeCount + 1) / 2) * (eH + eGap) + 8.0f * S;
 
-                slider("##s_brow", "自然画眉", &ui.params.eyebrow, 0.0f, 10.0f, "%.1f", false);
+                slider("##s_eliner", "精准上眼线（睫毛根部贴合）", &ui.params.eyeliner, 0.0f, 10.0f,
+                       "%.1f", false);
+                {
+                    const char* lnNames[2] = {"自然黑", "柔雾棕"};
+                    const ImU32 lnDots[2] = {IM_COL32(34, 34, 38, 255), IM_COL32(96, 66, 52, 255)};
+                    const float lGap = 7.0f * S;
+                    const float lW = (cdw - lGap) * 0.5f;
+                    const float lH = 26.0f * S;
+                    for (int c = 0; c < 2; ++c) {
+                        const ImVec2 mn(cdx + c * (lW + lGap), cy);
+                        const ImVec2 mx(mn.x + lW, mn.y + lH);
+                        char lid[24];
+                        std::snprintf(lid, sizeof(lid), "##elnc%d", c);
+                        auto hit = cprobe(lid, mn, mx);
+                        const bool sel = (ui.params.eyelinerColor == c);
+                        cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
+                        cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
+                                     6.0f * S, 0, sel ? 1.4f : 1.0f);
+                        cdl->AddCircleFilled(ImVec2(mn.x + 13.0f * S, (mn.y + mx.y) * 0.5f),
+                                             4.2f * S, lnDots[c]);
+                        drawLeftMid(cdl, fontSmall_, 11.8f * S, mn.x + 24.0f * S, mn, mx,
+                                    sel ? colInk : colInkDim, lnNames[c]);
+                        if (hit.second) {
+                            ui.params.eyelinerColor = c;
+                            if (ui.params.eyeliner < 0.5f) ui.params.eyeliner = 4.0f;
+                        }
+                    }
+                    cy += lH + 8.0f * S;
+                }
+
+                slider("##s_aegyo", "立体卧蚕（下睑珠光提亮）", &ui.params.aegyoSal, 0.0f, 10.0f,
+                       "%.1f", false);
+
+                slider("##s_clens", "自然美瞳（虹膜混色）", &ui.params.contactLens, 0.0f, 10.0f,
+                       "%.1f", false);
+                for (int i = 0; i < kContactShadeCount; ++i) {
+                    const int col = i % 2, row = i / 2;
+                    const ImVec2 mn(cdx + col * (eW + eGap), cy + row * (eH + eGap));
+                    const ImVec2 mx(mn.x + eW, mn.y + eH);
+                    char id[24];
+                    std::snprintf(id, sizeof(id), "##clsc%d", i);
+                    auto hit = cprobe(id, mn, mx);
+                    const bool sel = (ui.params.contactShade == i);
+                    cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
+                    cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
+                                 6.0f * S, 0, sel ? 1.5f : 1.0f);
+                    const LipShade& sh = GetContactShade(i);
+                    const ImVec2 dc(mn.x + 13.0f * S, (mn.y + mx.y) * 0.5f);
+                    cdl->AddCircleFilled(dc, 5.0f * S,
+                                         IM_COL32((int)(sh.r * 255), (int)(sh.g * 255),
+                                                  (int)(sh.b * 255), 255));
+                    cdl->AddCircleFilled(dc, 2.0f * S, IM_COL32(20, 20, 24, 255));
+                    drawLeftMid(cdl, fontSmall_, 11.8f * S, mn.x + 24.0f * S, mn, mx,
+                                sel ? colInk : colInkDim, sh.nameZh);
+                    if (hit.second) {
+                        ui.params.contactShade = i;
+                        if (ui.params.contactLens < 0.5f) ui.params.contactLens = 4.0f;
+                    }
+                }
+                cy += ((kContactShadeCount + 1) / 2) * (eH + eGap) + 8.0f * S;
+
                 slider("##s_beye", "亮眼提神", &ui.params.brightEye, 0.0f, 10.0f, "%.1f", false);
+            }
+
+            const bool cbOn = ui.params.blusher > 0.01f || ui.params.contour > 0.01f ||
+                              ui.params.eyebrow > 0.01f || ui.params.whitenTeeth > 0.01f;
+            if (accordion("##acc_mkcb", "④ 腮红、修容与眉牙", &accMkCheekBrow, cbOn)) {
+                slider("##s_blush", "腮红浓度", &ui.params.blusher, 0.0f, 10.0f, "%.1f", false);
+                const float bGap = 7.0f * S;
+                const float bW = (cdw - bGap) * 0.5f;
+                const float bH = 28.0f * S;
+                for (int i = 0; i < kBlushStyleCount; ++i) {
+                    const int col = i % 2, row = i / 2;
+                    const ImVec2 mn(cdx + col * (bW + bGap), cy + row * (bH + bGap));
+                    const ImVec2 mx(mn.x + bW, mn.y + bH);
+                    char id[24];
+                    std::snprintf(id, sizeof(id), "##blst%d", i);
+                    auto hit = cprobe(id, mn, mx);
+                    const bool sel = (ui.params.blusherStyle == i);
+                    cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
+                    cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
+                                 6.0f * S, 0, sel ? 1.5f : 1.0f);
+                    drawCentered(cdl, fontSmall_, 11.8f * S, mn, mx, sel ? colInk : colInkDim,
+                                 BlushStyleNameZh(i));
+                    if (hit.second) {
+                        ui.params.blusherStyle = i;
+                        if (ui.params.blusher < 0.5f) ui.params.blusher = 3.8f;
+                    }
+                }
+                cy += ((kBlushStyleCount + 1) / 2) * (bH + bGap) + 8.0f * S;
+
+                slider("##s_contour", "立体修容与鼻梁高光", &ui.params.contour, 0.0f, 10.0f, "%.1f",
+                       false);
+
+                slider("##s_brow", "自然雾眉", &ui.params.eyebrow, 0.0f, 10.0f, "%.1f", false);
+                for (int i = 0; i < kBrowColorCount; ++i) {
+                    const int col = i % 2, row = i / 2;
+                    const ImVec2 mn(cdx + col * (bW + bGap), cy + row * (bH + bGap));
+                    const ImVec2 mx(mn.x + bW, mn.y + bH);
+                    char id[24];
+                    std::snprintf(id, sizeof(id), "##browc%d", i);
+                    auto hit = cprobe(id, mn, mx);
+                    const bool sel = (ui.params.browColor == i);
+                    cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
+                    cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
+                                 6.0f * S, 0, sel ? 1.5f : 1.0f);
+                    const LipShade& sh = GetBrowColor(i);
+                    cdl->AddCircleFilled(ImVec2(mn.x + 13.0f * S, (mn.y + mx.y) * 0.5f), 4.6f * S,
+                                         IM_COL32((int)(sh.r * 255), (int)(sh.g * 255),
+                                                  (int)(sh.b * 255), 255));
+                    drawLeftMid(cdl, fontSmall_, 11.8f * S, mn.x + 24.0f * S, mn, mx,
+                                sel ? colInk : colInkDim, sh.nameZh);
+                    if (hit.second) {
+                        ui.params.browColor = i;
+                        if (ui.params.eyebrow < 0.5f) ui.params.eyebrow = 3.5f;
+                    }
+                }
+                cy += ((kBrowColorCount + 1) / 2) * (bH + bGap) + 8.0f * S;
+
                 slider("##s_teeth", "牙齿美白", &ui.params.whitenTeeth, 0.0f, 10.0f, "%.1f", false);
             }
         } else if (ui.drawer == 3 && ui.colorSubTab == 0) {
@@ -2792,7 +2931,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 slider("##s_warm", "色温（冷↔暖）", &ui.params.warmth, -5.0f, 5.0f, "%.1f", false);
                 slider("##s_tint", "色调（绿↔粉）", &ui.params.tint, -5.0f, 5.0f, "%.1f", false);
             }
-        } else if (ui.drawer == 7 && ui.frameSubTab == 0) {
+        } else if (ui.drawer == 7) {
             // ---- 画面 -> 构图: zoom / pan / flip / rotate / 4:3 / 9:16 / preview grid ----
             sectionHdr("数字变焦与移位");
             slider("##s_zoom", "画面缩放", &ui.params.zoom, 1.0f, 2.0f, "%.2fx", false, 1.0f);
@@ -2880,178 +3019,6 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx, cy), colInkDim,
                          "提示：九宫格仅显示在预览区，不会推流给授课软件。");
             cy += 20.0f * S;
-        } else if (ui.drawer == 7 && ui.frameSubTab == 1) {
-            // ---- 画面 -> 边框与水印: 6 HD broadcast frames (2-col thumbnails) + corner Logo ----
-            cdl->AddText(fontSmall_, 11.5f * S, ImVec2(cdx, cy + 3.0f * S), colInkDim,
-                         "演播室边框 & 机构 Logo 水印");
-            {
-                const float impW = 56.0f * S;
-                const float refW = 42.0f * S;
-                const ImVec2 impMin(cdx + cdw - impW, cy);
-                const ImVec2 impMax(cdx + cdw, cy + 22.0f * S);
-                auto ihit = cprobe("##ov_imp", impMin, impMax);
-                cdl->AddRectFilled(impMin, impMax, ihit.first ? JellyU32(theme_.tagBg) : colWhite,
-                                   5.0f * S);
-                cdl->AddRect(impMin, impMax, ihit.first ? colInkDim : colLine, 5.0f * S, 0, 1.0f);
-                drawCentered(cdl, fontSmall_, 11.5f * S, impMin, impMax, colInk, "导入…");
-                if (ihit.first) ImGui::SetTooltip("导入自定义透明 PNG 边框或机构 Logo 水印");
-                if (ihit.second) ui.overlayImportRequested = true;
-
-                const ImVec2 refMin(impMin.x - refW - 6.0f * S, cy);
-                const ImVec2 refMax(impMin.x - 6.0f * S, cy + 22.0f * S);
-                auto rhit = cprobe("##ov_ref", refMin, refMax);
-                cdl->AddRectFilled(refMin, refMax, rhit.first ? JellyU32(theme_.tagBg) : colWhite,
-                                   5.0f * S);
-                cdl->AddRect(refMin, refMax, rhit.first ? colInkDim : colLine, 5.0f * S, 0, 1.0f);
-                drawCentered(cdl, fontSmall_, 11.5f * S, refMin, refMax, colInkDim, "刷新");
-                if (rhit.second) {
-                    ReleaseStickerThumbs();
-                    ui.overlayRefreshRequested = true;
-                }
-            }
-            cy += 28.0f * S;
-
-            {
-                const ImVec2 mn(cdx, cy);
-                const ImVec2 mx(cdx + cdw, cy + 30.0f * S);
-                auto hit = cprobe("##ov_none", mn, mx);
-                const bool sel = ui.params.overlayPath.empty();
-                cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
-                cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
-                             6.0f * S, 0, sel ? 1.5f : 1.0f);
-                drawCentered(cdl, fontBody_, 12.5f * S, mn, mx, sel ? colInk : colInkDim,
-                             "不使用边框 / 水印");
-                if (hit.second) {
-                    ui.params.overlayPath.clear();
-                    ui.params.overlayOpacity = 0.0f;
-                }
-                cy += 38.0f * S;
-            }
-
-            // 2-column dark-canvas 16:9 thumbnail cards so bright/gold/neon frames pop immediately
-            bool ovListed = ui.params.overlayPath.empty();
-            const float ovGap = 8.0f * S;
-            const float ovW = (cdw - ovGap) * 0.5f;
-            const float ovH = 92.0f * S;
-            for (size_t i = 0; i < ui.overlays.size(); ++i) {
-                const OverlayEntry& e = ui.overlays[i];
-                const bool sel = (ui.params.overlayPath == e.fullPath);
-                if (sel) ovListed = true;
-                const int col = (int)(i % 2);
-                const int row = (int)(i / 2);
-                const ImVec2 mn(cdx + col * (ovW + ovGap), cy + row * (ovH + ovGap));
-                const ImVec2 mx(mn.x + ovW, mn.y + ovH);
-                char oid[32];
-                std::snprintf(oid, sizeof(oid), "##ov_%zu", i);
-                auto hit = cprobe(oid, mn, mx);
-                cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 8.0f * S);
-                cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
-                             8.0f * S, 0, sel ? 1.6f : 1.0f);
-
-                const float pad = 5.0f * S;
-                const ImVec2 pMin(mn.x + pad, mn.y + pad);
-                const ImVec2 pMax(mx.x - pad, mn.y + 64.0f * S);
-                cdl->AddRectFilled(pMin, pMax, IM_COL32(36, 43, 56, 255), 5.0f * S);
-                // Subtle portrait silhouette hint inside the dark 16:9 preview box
-                const float pcx = (pMin.x + pMax.x) * 0.5f;
-                cdl->AddCircleFilled(ImVec2(pcx, pMin.y + 24.0f * S), 10.0f * S,
-                                     IM_COL32(68, 79, 98, 180), 16);
-                cdl->AddRectFilled(ImVec2(pcx - 16.0f * S, pMin.y + 38.0f * S),
-                                   ImVec2(pcx + 16.0f * S, pMax.y - 2.0f * S),
-                                   IM_COL32(62, 74, 94, 170), 8.0f * S);
-
-                const StickerThumb* th = GetOrLoadStickerThumb(e.fullPath);
-                if (th && th->srv && th->w > 0 && th->h > 0) {
-                    const float boxW = bwmax(1.0f, pMax.x - pMin.x);
-                    const float boxH = bwmax(1.0f, pMax.y - pMin.y);
-                    const float asp = (float)th->w / (float)th->h;
-                    float iw = boxW, ih = iw / asp;
-                    if (ih > boxH) {
-                        ih = boxH;
-                        iw = ih * asp;
-                    }
-                    const ImVec2 iMin((pMin.x + pMax.x - iw) * 0.5f,
-                                      (pMin.y + pMax.y - ih) * 0.5f);
-                    const ImVec2 iMax(iMin.x + iw, iMin.y + ih);
-                    cdl->AddImage((ImTextureID)(intptr_t)th->srv, iMin, iMax);
-                }
-
-                if (sel) {
-                    const ImVec2 ck(pMax.x - 9.0f * S, pMin.y + 9.0f * S);
-                    cdl->AddCircleFilled(ck, 7.0f * S, JellyU32(theme_.mintB), 16);
-                    drawCheckmark(cdl, ck, 3.6f * S, colWhite);
-                }
-
-                const ImVec2 lMin(mn.x + 4.0f * S, pMax.y + 1.0f * S);
-                const ImVec2 lMax(mx.x - 4.0f * S, mx.y - 2.0f * S);
-                cdl->PushClipRect(lMin, lMax, true);
-                drawCentered(cdl, fontSmall_, 11.0f * S, lMin, lMax, sel ? colInk : colInkDim,
-                             e.name.c_str());
-                cdl->PopClipRect();
-
-                if (hit.first) ImGui::SetTooltip("%s", e.name.c_str());
-                if (hit.second) {
-                    ui.params.overlayPath = e.fullPath;
-                    ui.params.overlayBlend = 0;  // crisp normal alpha (never washed-out filter look)
-                    ui.params.muteOverlay = false;
-                    if (ui.params.overlayOpacity < 1.0f) ui.params.overlayOpacity = 9.5f;
-                }
-            }
-            if (!ui.overlays.empty()) {
-                const int rows = (int)((ui.overlays.size() + 1) / 2);
-                cy += rows * (ovH + ovGap) + 4.0f * S;
-            }
-            if (!ovListed && !ui.params.overlayPath.empty()) {
-                std::string label = ui.params.overlayPath;
-                const size_t slash = label.find_last_of("\\/");
-                if (slash != std::string::npos) label = label.substr(slash + 1);
-                const ImVec2 mn(cdx, cy);
-                const ImVec2 mx(cdx + cdw, cy + 30.0f * S);
-                cdl->AddRectFilled(mn, mx, colSelBg, 6.0f * S);
-                cdl->AddRect(mn, mx, colSelBorder, 6.0f * S, 0, 1.5f);
-                drawLeftMid(cdl, fontBody_, 12.5f * S, mn.x + 12.0f * S, mn, mx, colInk,
-                            label.c_str());
-                cy += 36.0f * S;
-            }
-
-            cdl->AddLine(ImVec2(cdx, cy), ImVec2(cdx + cdw, cy), colLine, 1.0f);
-            cy += 10.0f * S;
-
-            slider("##s_ovop", "边框 / 水印不透明度", &ui.params.overlayOpacity, 0.0f, 10.0f,
-                   "%.1f", ui.params.overlayPath.empty(), 9.5f);
-
-            sectionHdr("摆放位置（全屏边框 / 四角 Logo 水印）");
-            const float mGap = 6.0f * S;
-            const float mW = (cdw - mGap * 2.0f) / 3.0f;
-            const float mH = 28.0f * S;
-            for (int m = 0; m < kOverlayModeCount; ++m) {
-                const int col = m % 3;
-                const int row = m / 3;
-                const ImVec2 mn(cdx + col * (mW + mGap), cy + row * (mH + mGap));
-                const ImVec2 mx(mn.x + mW, mn.y + mH);
-                char mid[24];
-                std::snprintf(mid, sizeof(mid), "##ovm%d", m);
-                auto hit = cprobe(mid, mn, mx);
-                const bool sel = (ui.params.overlayMode == m);
-                cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
-                cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
-                             6.0f * S, 0, sel ? 1.5f : 1.0f);
-                const char* nm = (m == 0) ? "全屏边框" : OverlayModeNameZh(m);
-                drawCentered(cdl, fontSmall_, 11.2f * S, mn, mx, sel ? colInk : colInkDim, nm);
-                if (hit.second) ui.params.overlayMode = m;
-            }
-            cy += 2 * (mH + mGap) + 8.0f * S;
-
-            const bool isCorner = (ui.params.overlayMode != 0);
-            if (isCorner) {
-                slider("##s_ovsc", "Logo 角标大小", &ui.params.overlayScale, 0.05f, 0.60f, "%.2f",
-                       false, 0.18f);
-                slider("##s_ovmg", "边缘留白间距", &ui.params.overlayMargin, 0.0f, 0.12f, "%.2f",
-                       false, 0.03f);
-            }
-            cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx, cy + 2.0f * S), colInkDim,
-                         "提示：将透明 PNG 放入 overlays\\ 自动识别。");
-            cy += 22.0f * S;
         } else if (ui.drawer == 4) {
             // ---- 抠图 (Dedicated 1st-level drawer: AI Portrait + Green/Blue Screen) ----
             {
@@ -3377,24 +3344,51 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cy += 28.0f * S;
 
                 bool bgListed = ui.params.chromaBgPath.empty();
+                auto isBuiltinBg = [](const std::string& nm) {
+                    return nm == "暖光书房背景" || nm == "演播室科技蓝" || nm == "简约明亮教室";
+                };
                 for (size_t i = 0; i < ui.backgrounds.size(); ++i) {
                     const BgEntry& e = ui.backgrounds[i];
                     const bool sel = (ui.params.chromaBgPath == e.fullPath);
+                    const bool canDel = !isBuiltinBg(e.name);
                     if (sel) bgListed = true;
+                    const float delW = canDel ? 28.0f * S : 0.0f;
                     const ImVec2 mn(cdx, cy);
-                    const ImVec2 mx(cdx + cdw, cy + 30.0f * S);
+                    const ImVec2 mx(cdx + cdw - (canDel ? (delW + 5.0f * S) : 0.0f), cy + 30.0f * S);
                     char bid[32];
                     std::snprintf(bid, sizeof(bid), "##bg_%zu", i);
                     auto hit = cprobe(bid, mn, mx);
                     cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
                     cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
                                  6.0f * S, 0, sel ? 1.5f : 1.0f);
-                    cdl->AddText(fontBody_, 12.5f * S, ImVec2(mn.x + 12.0f * S, mn.y + 7.0f * S),
-                                 sel ? colInk : colInkDim, e.name.c_str());
+                    cdl->PushClipRect(ImVec2(mn.x + 8.0f * S, mn.y),
+                                      ImVec2(mx.x - 8.0f * S, mx.y), true);
+                    drawLeftMid(cdl, fontBody_, 12.5f * S, mn.x + 12.0f * S, mn, mx,
+                                sel ? colInk : colInkDim, e.name.c_str());
+                    cdl->PopClipRect();
                     if (hit.second) {
                         ui.params.chromaBgPath = e.fullPath;
                         ui.params.chromaBgMode = 1;
                         ui.params.chromaEnabled = true;
+                    }
+                    if (canDel) {
+                        const ImVec2 dMin(mx.x + 5.0f * S, cy);
+                        const ImVec2 dMax(cdx + cdw, cy + 30.0f * S);
+                        char did[32];
+                        std::snprintf(did, sizeof(did), "##bgdel_%zu", i);
+                        auto dhit = cprobe(did, dMin, dMax);
+                        cdl->AddRectFilled(dMin, dMax,
+                                           dhit.first ? IM_COL32(254, 226, 226, 255) : colWhite,
+                                           6.0f * S);
+                        cdl->AddRect(dMin, dMax,
+                                     dhit.first ? IM_COL32(220, 68, 68, 255) : colLine, 6.0f * S, 0,
+                                     1.0f);
+                        drawCross(cdl,
+                                  ImVec2((dMin.x + dMax.x) * 0.5f, (dMin.y + dMax.y) * 0.5f),
+                                  3.6f * S,
+                                  dhit.first ? IM_COL32(185, 28, 28, 255) : colInkDim, 1.3f);
+                        if (dhit.first) ImGui::SetTooltip("从背景图库永久删除此图片");
+                        if (dhit.second) ui.bgDeletePath = e.fullPath;
                     }
                     cy += 36.0f * S;
                 }
@@ -3411,7 +3405,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     cy += 36.0f * S;
                 }
                 cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx, cy + 2.0f * S), colInkDim,
-                             "提示：将任意 PNG/JPG 放入 backgrounds\\ 自动识别。");
+                             "提示：导入的图片会永久保存到 backgrounds\\，切换不丢失。");
                 cy += 22.0f * S;
             }
         } else if (ui.drawer == 5) {
@@ -3563,9 +3557,128 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx, cy + 2.0f * S), colInkDim,
                          "提示：将透明 PNG 放入 stickers\\ 自动识别。");
             cy += 22.0f * S;
-        } else if (ui.drawer == 6) {
-            // ---- 动画 (6 pure-GPU real-time ambient animations, 0 CPU overhead) ----
-            sectionHdr("纯 GPU 氛围动效（实时进推流）");
+        } else if (ui.drawer == 6 && ui.fxSubTab == 0) {
+            // ---- 创意特效 -> 抖音特效 (12 real-time GPU camera effects + 4 one-click templates) ----
+            sectionHdr("热门一键同款");
+            {
+                struct ComboFx {
+                    const char* name;
+                    int videoFx;
+                    float videoStr;
+                    int anim;
+                    float animStr;
+                    ImU32 dot;
+                };
+                const ComboFx combos[4] = {
+                    {"千禧 CCD 氛围", 3, 7.5f, 0, 6.0f, IM_COL32(56, 189, 248, 255)},
+                    {"次元漫画主角",  1, 8.5f, 0, 6.0f, IM_COL32(244, 114, 182, 255)},
+                    {"纯欲仙女闪光",  6, 7.5f, 1, 4.5f, IM_COL32(250, 204, 21, 255)},
+                    {"复古港风胶片",  7, 7.5f, 0, 6.0f, IM_COL32(251, 146, 60, 255)},
+                };
+                const float gGap = 6.0f * S;
+                const float cW = (cdw - gGap) * 0.5f;
+                const float cH = 30.0f * S;
+                for (int c = 0; c < 4; ++c) {
+                    const int col = c % 2, row = c / 2;
+                    const ImVec2 mn(cdx + col * (cW + gGap), cy + row * (cH + gGap));
+                    const ImVec2 mx(mn.x + cW, mn.y + cH);
+                    char cid[24];
+                    std::snprintf(cid, sizeof(cid), "##vfx_cmb%d", c);
+                    auto hit = cprobe(cid, mn, mx);
+                    const bool active = (ui.params.videoFxStyle == combos[c].videoFx &&
+                                         ui.params.animStyle == combos[c].anim);
+                    cdl->AddRectFilled(mn, mx, active ? colSelBg : colWhite, 7.0f * S);
+                    cdl->AddRect(mn, mx, active ? colSelBorder : (hit.first ? colInkDim : colLine),
+                                 7.0f * S, 0, active ? 1.5f : 1.0f);
+                    cdl->AddCircleFilled(ImVec2(mn.x + 12.0f * S, (mn.y + mx.y) * 0.5f), 4.2f * S,
+                                         combos[c].dot);
+                    drawLeftMid(cdl, fontSmall_, 11.8f * S, mn.x + 22.0f * S, mn, mx,
+                                active ? colInk : colInkDim, combos[c].name);
+                    if (hit.second) {
+                        ui.params.videoFxStyle = combos[c].videoFx;
+                        ui.params.videoFxStrength = combos[c].videoStr;
+                        ui.params.animStyle = combos[c].anim;
+                        if (combos[c].anim > 0) ui.params.animStrength = combos[c].animStr;
+                        ui.params.muteAnim = false;
+                    }
+                }
+                cy += 2 * (cH + gGap) + 8.0f * S;
+            }
+
+            slider("##s_vfxstr", "特效强度", &ui.params.videoFxStrength, 0.0f, 10.0f, "%.1f",
+                   ui.params.videoFxStyle == 0, 8.0f);
+
+            // Clear button
+            {
+                const ImVec2 mn(cdx, cy);
+                const ImVec2 mx(cdx + cdw, cy + 28.0f * S);
+                auto hit = cprobe("##vfx_none", mn, mx);
+                const bool sel = (ui.params.videoFxStyle == 0);
+                cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
+                cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
+                             6.0f * S, 0, sel ? 1.5f : 1.0f);
+                drawCentered(cdl, fontSmall_, 12.0f * S, mn, mx, sel ? colInk : colInkDim,
+                             "关闭创意特效（原画面）");
+                if (hit.second) ui.params.videoFxStyle = 0;
+                cy += 36.0f * S;
+            }
+
+            sectionHdr("12 款实时镜头特效（可与氛围粒子叠加）");
+            {
+                const float gGap = 8.0f * S;
+                const float cardW = (cdw - gGap) * 0.5f;
+                const float imgH = cardW * (9.0f / 16.0f);
+                const float cardH = imgH + 26.0f * S;
+                for (int i = 1; i < kVideoFxCount; ++i) {
+                    const int idx = i - 1;
+                    const int col = idx % 2, row = idx / 2;
+                    const ImVec2 mn(cdx + col * (cardW + gGap), cy + row * (cardH + gGap));
+                    const ImVec2 mx(mn.x + cardW, mn.y + cardH);
+                    char fid[24];
+                    std::snprintf(fid, sizeof(fid), "##vfx_%d", i);
+                    auto hit = cprobe(fid, mn, mx);
+                    const bool sel = (ui.params.videoFxStyle == i);
+                    cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 8.0f * S);
+                    cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
+                                 8.0f * S, 0, sel ? 1.6f : 1.0f);
+
+                    const float pad = 4.0f * S;
+                    const ImVec2 pMin(mn.x + pad, mn.y + pad);
+                    const ImVec2 pMax(mx.x - pad, mn.y + pad + imgH - pad);
+                    cdl->AddRectFilled(pMin, pMax, IM_COL32(26, 30, 42, 255), 5.0f * S);
+                    const char* tf = VideoFxThumbFile(i);
+                    if (tf && tf[0] != '\0' && !ui.effectsDir.empty()) {
+                        const StickerThumb* th =
+                            GetOrLoadStickerThumb(ui.effectsDir + "\\" + tf);
+                        if (th && th->srv && th->w > 0 && th->h > 0) {
+                            cdl->AddImageRounded((ImTextureID)(intptr_t)th->srv, pMin, pMax,
+                                                 ImVec2(0, 0), ImVec2(1, 1),
+                                                 IM_COL32(255, 255, 255, 255), 5.0f * S);
+                        }
+                    }
+                    if (sel) {
+                        const ImVec2 ck(pMax.x - 9.0f * S, pMin.y + 9.0f * S);
+                        cdl->AddCircleFilled(ck, 7.0f * S, JellyU32(theme_.mintB), 16);
+                        drawCheckmark(cdl, ck, 3.6f * S, colWhite);
+                    }
+                    const ImVec2 lMin(mn.x + 4.0f * S, pMax.y + 1.0f * S);
+                    const ImVec2 lMax(mx.x - 4.0f * S, mx.y - 2.0f * S);
+                    drawCentered(cdl, fontSmall_, 11.5f * S, lMin, lMax, sel ? colInk : colInkDim,
+                                 VideoFxNameZh(i));
+                    if (hit.second) {
+                        ui.params.videoFxStyle = sel ? 0 : i;
+                        ui.params.muteAnim = false;
+                        if (ui.params.videoFxStyle > 0 && ui.params.videoFxStrength < 1.0f) {
+                            ui.params.videoFxStrength = 8.0f;
+                        }
+                    }
+                }
+                const int rows = (kVideoFxCount - 1 + 1) / 2;
+                cy += rows * (cardH + gGap) + 6.0f * S;
+            }
+        } else if (ui.drawer == 6 && ui.fxSubTab == 1) {
+            // ---- 创意特效 -> 氛围粒子 (6 pure-GPU real-time ambient animations, stackable) ----
+            sectionHdr("纯 GPU 氛围粒子（可与抖音特效叠加）");
             static const ImU32 kAnimDots[kAnimStyleCount] = {
                 IM_COL32(209, 213, 219, 255),  // 0 关闭
                 IM_COL32(250, 204, 21, 255),   // 1 星光
@@ -3603,10 +3716,10 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
 
             cdl->AddLine(ImVec2(cdx, cy), ImVec2(cdx + cdw, cy), colLine, 1.0f);
             cy += 12.0f * S;
-            sectionHdr("动效参数");
-            slider("##s_anstr", "动效强度（亮度 / 透明度）", &ui.params.animStrength, 0.0f, 10.0f,
+            sectionHdr("粒子参数");
+            slider("##s_anstr", "粒子强度（亮度 / 透明度）", &ui.params.animStrength, 0.0f, 10.0f,
                    "%.1f", ui.params.animStyle == 0, 6.0f);
-            slider("##s_anspd", "运动速度", &ui.params.animSpeed, 0.0f, 10.0f, "%.1f",
+            slider("##s_anspd", "飘落速度", &ui.params.animSpeed, 0.0f, 10.0f, "%.1f",
                    ui.params.animStyle == 0, 5.0f);
         } else if (ui.drawer == 8) {
             char res[96];

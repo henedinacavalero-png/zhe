@@ -1812,10 +1812,7 @@ int RunBeautyProbe(const std::string& root) {
         float lutStrength = 0.0f;
         float zoom = 1.0f;
         bool crop43 = false;
-        const char* overlayFile = nullptr;
-        float overlayOpacity = 0.0f;
     };
-    const std::string probeOverlayPath = root + "\\overlays\\录影机取景框 REC.png";
     // Write a deterministic 2^3 R<->B swap .cube LUT to logs/ so --beauty-probe
     // verifies the real .cube parser + GPU 3D trilinear lookup end-to-end.
     const std::string probeCubePath = root + "\\logs\\probe_rb_swap.cube";
@@ -1862,8 +1859,7 @@ int RunBeautyProbe(const std::string& root) {
         {"cube_rb_swap", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, probeCubePath.c_str(), 10.0f},
         {"zoom1.5", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, nullptr, 0.0f, 1.5f, false},
         {"crop43", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, nullptr, 0.0f, 1.0f, true},
-        {"overlay_glow", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, nullptr, 0.0f, 1.0f, false, probeOverlayPath.c_str(), 10.0f},
-        {"bypass(all)", 4.0f, 3.0f, 2.0f, 0.2f, true, 5.0f, 5.0f, 5.0f, 3.0f, 6.0f, 5, 5.0f, 5.0f, 3.0f, 3.0f, 3.0f, probeCubePath.c_str(), 10.0f, 1.0f, false, probeOverlayPath.c_str(), 10.0f},
+        {"bypass(all)", 4.0f, 3.0f, 2.0f, 0.2f, true, 5.0f, 5.0f, 5.0f, 3.0f, 6.0f, 5, 5.0f, 5.0f, 3.0f, 3.0f, 3.0f, probeCubePath.c_str(), 10.0f, 1.0f, false},
     };
 
     printf("\n=========== beauty probe (synthetic chart %dx%d) ===========\n", W, H);
@@ -1895,8 +1891,6 @@ int RunBeautyProbe(const std::string& root) {
         p.lutStrength = c.lutStrength;
         p.zoom = c.zoom;
         p.crop43 = c.crop43;
-        if (c.overlayFile) p.overlayPath = c.overlayFile;
-        p.overlayOpacity = c.overlayOpacity;
         if (!engine.Process(in, p)) {
             printf("%-22s FAILED: %s\n", c.name, engine.LastError().c_str());
             return 2;
@@ -2121,7 +2115,36 @@ int RunBeautyProbe(const std::string& root) {
             printf("portrait native  : %dx%d (vertical 9:16) -> %s\n", ow, oh,
                    pNatOk ? "OK" : "FAIL");
         }
-        animFxOk = aOk && pOk && pNatOk;
+        // v5.2 Douyin real-time GPU creative camera effects (Comic + Quad split-screen)
+        bool vfxOk = false;
+        {
+            BeautyParams vp1;
+            vp1.autoColorAlign = false;
+            vp1.videoFxStyle = 1;  // 二次元漫画
+            vp1.videoFxStrength = 8.5f;
+            bool c1 = false;
+            double dComic = 0.0;
+            if (engine.Process(in, vp1) && engine.Output()) {
+                dComic = DetailEnergy(engine.Output(), engine.OutputWidth(), engine.OutputHeight(),
+                                      engine.OutputWidth() * 4);
+                c1 = (dComic > 0.0 && fabs(dComic - detailOrig) > 0.05);
+            }
+            BeautyParams vp8;
+            vp8.autoColorAlign = false;
+            vp8.videoFxStyle = 8;  // 四格分身
+            vp8.videoFxStrength = 9.0f;
+            bool c8 = false;
+            double dQuad = 0.0;
+            if (engine.Process(in, vp8) && engine.Output()) {
+                dQuad = DetailEnergy(engine.Output(), engine.OutputWidth(), engine.OutputHeight(),
+                                     engine.OutputWidth() * 4);
+                c8 = (dQuad > 0.0 && fabs(dQuad - detailOrig) > 0.05);
+            }
+            vfxOk = c1 && c8;
+            printf("douyin video fx  : comic=%.3f quad=%.3f vs orig=%.3f -> %s\n", dComic, dQuad,
+                   detailOrig, vfxOk ? "OK" : "FAIL");
+        }
+        animFxOk = aOk && pOk && pNatOk && vfxOk;
     }
 
     // Verify new v5.0 GPU 16-bit dense displacement field face sculpt engine:
@@ -2164,6 +2187,20 @@ int RunBeautyProbe(const std::string& root) {
         setPt(336, 0.54f, 0.37f); setPt(334, 0.58f, 0.35f); setPt(300, 0.62f, 0.37f);
 
         engine.SetLandmarks(flm);
+        // Also smoke-test v5.2 Makeup Engine v2 (9-layer GPU shader) with the same frontal face.
+        bool makeupV2Ok = false;
+        {
+            BeautyParams mp;
+            mp.autoColorAlign = false;
+            ApplyMakeupPreset(1, mp);
+            if (engine.Process(in, mp) && engine.Output()) {
+                const double dMk = DetailEnergy(engine.Output(), engine.OutputWidth(),
+                                                engine.OutputHeight(), engine.OutputWidth() * 4);
+                makeupV2Ok = (dMk > 0.0 && fabs(dMk - detailOrig) > 0.01);
+                printf("makeup v2 gpu    : detail %.3f vs orig %.3f -> %s\n", dMk, detailOrig,
+                       makeupV2Ok ? "OK" : "FAIL");
+            }
+        }
         BeautyParams wp;
         wp.autoColorAlign = false;
         wp.slimFace = 7.0f;
@@ -2185,7 +2222,7 @@ int RunBeautyProbe(const std::string& root) {
             const uint8_t origBrR = in.data[((size_t)(H - 1) * W + (W - 1)) * 4 + 2];
             const bool borderClean = (abs((int)p0[0] - (int)origTlR) <= 1 &&
                                       abs((int)pBr[0] - (int)origBrR) <= 1);
-            denseWarpOk = (fabs(dWarp - detailOrig) > 0.05) && borderClean;
+            denseWarpOk = (fabs(dWarp - detailOrig) > 0.05) && borderClean && makeupV2Ok;
             printf("dense warp v5    : detail %.3f vs orig %.3f  borderLock=%s -> %s\n", dWarp,
                    detailOrig, borderClean ? "OK" : "FAIL", denseWarpOk ? "OK" : "FAIL");
         }
@@ -2393,12 +2430,20 @@ int RunConfigProbe(const std::string& root) {
     a.beauty.darkCircle = 4.0f;
     a.beauty.nasolabial = 3.0f;
     a.beauty.eyebrow = 4.5f;
+    a.beauty.browColor = 2;
     a.beauty.lipstick = 5.0f;
     a.beauty.lipstickColor = 4;
+    a.beauty.lipFinish = 1;
     a.beauty.blusher = 3.5f;
     a.beauty.blusherStyle = 2;
+    a.beauty.contour = 4.0f;
     a.beauty.eyeshadow = 4.0f;
     a.beauty.eyeshadowColor = 2;
+    a.beauty.eyeliner = 4.5f;
+    a.beauty.eyelinerColor = 1;
+    a.beauty.aegyoSal = 3.5f;
+    a.beauty.contactLens = 4.0f;
+    a.beauty.contactShade = 3;
     a.beauty.brightEye = 4.0f;
     a.beauty.whitenTeeth = 3.0f;
     a.beauty.highlightRoll = 4.5f;
@@ -2421,6 +2466,8 @@ int RunConfigProbe(const std::string& root) {
     a.beauty.animStyle = 3;
     a.beauty.animStrength = 7.5f;
     a.beauty.animSpeed = 6.0f;
+    a.beauty.videoFxStyle = 5;
+    a.beauty.videoFxStrength = 7.5f;
     a.beauty.exprSmile = true;
     a.beauty.exprMouth = true;
     a.beauty.exprWink = true;
@@ -2508,12 +2555,20 @@ int RunConfigProbe(const std::string& root) {
     check("makeup", fabs(b.beauty.darkCircle - a.beauty.darkCircle) < 0.01f &&
                         fabs(b.beauty.nasolabial - a.beauty.nasolabial) < 0.01f &&
                         fabs(b.beauty.eyebrow - a.beauty.eyebrow) < 0.01f &&
+                        b.beauty.browColor == a.beauty.browColor &&
                         fabs(b.beauty.lipstick - a.beauty.lipstick) < 0.01f &&
                         b.beauty.lipstickColor == a.beauty.lipstickColor &&
+                        b.beauty.lipFinish == a.beauty.lipFinish &&
                         fabs(b.beauty.blusher - a.beauty.blusher) < 0.01f &&
                         b.beauty.blusherStyle == a.beauty.blusherStyle &&
+                        fabs(b.beauty.contour - a.beauty.contour) < 0.01f &&
                         fabs(b.beauty.eyeshadow - a.beauty.eyeshadow) < 0.01f &&
                         b.beauty.eyeshadowColor == a.beauty.eyeshadowColor &&
+                        fabs(b.beauty.eyeliner - a.beauty.eyeliner) < 0.01f &&
+                        b.beauty.eyelinerColor == a.beauty.eyelinerColor &&
+                        fabs(b.beauty.aegyoSal - a.beauty.aegyoSal) < 0.01f &&
+                        fabs(b.beauty.contactLens - a.beauty.contactLens) < 0.01f &&
+                        b.beauty.contactShade == a.beauty.contactShade &&
                         fabs(b.beauty.brightEye - a.beauty.brightEye) < 0.01f &&
                         fabs(b.beauty.whitenTeeth - a.beauty.whitenTeeth) < 0.01f);
     check("highlight_roll", fabs(b.beauty.highlightRoll - a.beauty.highlightRoll) < 0.01f);
@@ -2532,10 +2587,12 @@ int RunConfigProbe(const std::string& root) {
               b.beauty.rotation == a.beauty.rotation && b.beauty.crop43 == a.beauty.crop43 &&
               b.beauty.portrait916 == a.beauty.portrait916 &&
               b.beauty.portraitNative == a.beauty.portraitNative);
-    check("anim/expr/sticker",
+    check("anim/fx/expr/sticker",
           b.beauty.animStyle == a.beauty.animStyle &&
               fabs(b.beauty.animStrength - a.beauty.animStrength) < 0.01f &&
               fabs(b.beauty.animSpeed - a.beauty.animSpeed) < 0.01f &&
+              b.beauty.videoFxStyle == a.beauty.videoFxStyle &&
+              fabs(b.beauty.videoFxStrength - a.beauty.videoFxStrength) < 0.01f &&
               b.beauty.exprSmile == a.beauty.exprSmile &&
               b.beauty.exprMouth == a.beauty.exprMouth &&
               b.beauty.exprWink == a.beauty.exprWink && b.beauty.exprBrow == a.beauty.exprBrow &&
@@ -2669,23 +2726,44 @@ bool SampleFramePatchRgb(const Frame& f, const BeautyParams& bp, float u, float 
     return true;
 }
 
-// Native Windows file picker for importing a PNG/JPG overlay (UTF-8 return).
-std::string PickOverlayFile(HWND owner) {
-    wchar_t fileBuf[MAX_PATH * 2] = {};
-    OPENFILENAMEW ofn = {};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = owner;
-    ofn.lpstrFilter = L"图片文件 (*.png;*.jpg;*.jpeg)\0*.png;*.jpg;*.jpeg\0All Files (*.*)\0*.*\0";
-    ofn.lpstrFile = fileBuf;
-    ofn.nMaxFile = (DWORD)(sizeof(fileBuf) / sizeof(fileBuf[0]));
-    ofn.lpstrTitle = L"选择透明 PNG 边框 / 光晕遮罩 / Logo 图片";
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    if (!GetOpenFileNameW(&ofn)) return {};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, fileBuf, -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 1) return {};
-    std::string utf8((size_t)n - 1, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, fileBuf, -1, utf8.data(), n, nullptr, nullptr);
-    return utf8;
+// Copies a user-picked image into the app's local library folder (e.g. backgrounds\ or stickers\)
+// so switching back to built-in items never loses the imported file.
+std::string CopyAssetToLibraryUtf8(const std::string& pickedUtf8, const std::string& targetDirUtf8) {
+    if (pickedUtf8.empty() || targetDirUtf8.empty()) return pickedUtf8;
+    const std::wstring srcW = Utf8ToWideLocal(pickedUtf8);
+    const std::wstring dirW = Utf8ToWideLocal(targetDirUtf8);
+    if (srcW.empty() || dirW.empty()) return pickedUtf8;
+    CreateDirectoryW(dirW.c_str(), nullptr);
+
+    // If the file is already inside targetDirW, return it as-is.
+    auto normPath = [](std::wstring s) {
+        for (wchar_t& c : s) {
+            if (c == L'/') c = L'\\';
+            else if (c >= L'A' && c <= L'Z') c = (wchar_t)(c - L'A' + L'a');
+        }
+        while (!s.empty() && s.back() == L'\\') s.pop_back();
+        return s;
+    };
+    const size_t sl = srcW.find_last_of(L"\\/");
+    const std::wstring srcParent = (sl == std::wstring::npos) ? L"" : srcW.substr(0, sl);
+    const std::wstring fileName = (sl == std::wstring::npos) ? srcW : srcW.substr(sl + 1);
+    if (normPath(srcParent) == normPath(dirW)) return pickedUtf8;
+
+    const size_t dot = fileName.find_last_of(L'.');
+    const std::wstring stem = (dot == std::wstring::npos) ? fileName : fileName.substr(0, dot);
+    const std::wstring ext = (dot == std::wstring::npos) ? L"" : fileName.substr(dot);
+
+    std::wstring dstW = dirW + L"\\" + fileName;
+    for (int idx = 2; idx < 100 && GetFileAttributesW(dstW.c_str()) != INVALID_FILE_ATTRIBUTES; ++idx) {
+        dstW = dirW + L"\\" + stem + L"_" + std::to_wstring(idx) + ext;
+    }
+    if (!CopyFileW(srcW.c_str(), dstW.c_str(), FALSE)) return pickedUtf8;
+
+    const int n = WideCharToMultiByte(CP_UTF8, 0, dstW.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return pickedUtf8;
+    std::string out((size_t)n - 1, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, dstW.c_str(), -1, out.data(), n, nullptr, nullptr);
+    return out;
 }
 
 // Native Windows file pickers for scene preset JSON import / export (UTF-8).
@@ -3386,8 +3464,7 @@ int main(int argc, char** argv) {
     ui.props = autoOpenForSnapshot ? capture.Props() : nullptr;
     const std::string lutDir = rootUtf8 + "\\luts";
     ui.luts = ScanCubeLutDir(lutDir);
-    const std::string overlayDir = rootUtf8 + "\\overlays";
-    ui.overlays = ScanOverlayDir(overlayDir);
+    ui.effectsDir = rootUtf8 + "\\effects";
     const std::string bgDir = rootUtf8 + "\\backgrounds";
     ui.backgrounds = ScanBackgroundDir(bgDir);
     const std::string stickerDir = rootUtf8 + "\\stickers";
@@ -3734,21 +3811,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        // ---- Overlay scan / import ----
-        if (ui.overlayRefreshRequested) {
-            ui.overlayRefreshRequested = false;
-            ui.overlays = ScanOverlayDir(overlayDir);
-        }
-        if (ui.overlayImportRequested) {
-            ui.overlayImportRequested = false;
-            const std::string picked = PickOverlayFile(window.Handle());
-            if (!picked.empty()) {
-                ui.params.overlayPath = picked;
-                if (ui.params.overlayOpacity < 1.0f) ui.params.overlayOpacity = 9.0f;
-            }
-        }
-
-        // ---- Background image scan / import & Chroma Key eyedropper ----
+        // ---- Background image scan / import / delete & Chroma Key eyedropper ----
         if (ui.bgRefreshRequested) {
             ui.bgRefreshRequested = false;
             ui.backgrounds = ScanBackgroundDir(bgDir);
@@ -3757,9 +3820,26 @@ int main(int argc, char** argv) {
             ui.bgImportRequested = false;
             const std::string picked = PickBackgroundFile(window.Handle());
             if (!picked.empty()) {
-                ui.params.chromaBgPath = picked;
+                const std::string saved = CopyAssetToLibraryUtf8(picked, bgDir);
+                ui.backgrounds = ScanBackgroundDir(bgDir);
+                ui.params.chromaBgPath = saved;
                 ui.params.chromaBgMode = 1;
                 ui.params.chromaEnabled = true;
+                ui.toastText = "背景图已导入并永久保存到背景图库";
+                ui.toastUntilMs = NowMs() + 2600.0;
+            }
+        }
+        if (!ui.bgDeletePath.empty()) {
+            const std::string delPath = ui.bgDeletePath;
+            ui.bgDeletePath.clear();
+            const std::wstring delW = Utf8ToWideLocal(delPath);
+            if (!delW.empty() && DeleteFileW(delW.c_str())) {
+                if (ui.params.chromaBgPath == delPath) {
+                    ui.params.chromaBgPath.clear();
+                }
+                ui.backgrounds = ScanBackgroundDir(bgDir);
+                ui.toastText = "已从背景图库删除图片";
+                ui.toastUntilMs = NowMs() + 2200.0;
             }
         }
         if (ui.chromaPickCommit) {
@@ -4048,8 +4128,12 @@ int main(int argc, char** argv) {
             ui.stickerImportRequested = false;
             const std::string picked = PickStickerFile(window.Handle());
             if (!picked.empty()) {
-                ui.params.stickerPath = picked;
+                const std::string saved = CopyAssetToLibraryUtf8(picked, stickerDir);
+                ui.stickers = ScanStickerDir(stickerDir);
+                ui.params.stickerPath = saved;
                 ui.params.muteExpr = false;
+                ui.toastText = "贴纸已导入并保存到贴纸库";
+                ui.toastUntilMs = NowMs() + 2400.0;
             }
         }
 
@@ -4126,7 +4210,7 @@ int main(int argc, char** argv) {
                              capture.DeviceName().c_str());
                     } else {
                         Logf("[UI] cannot launch property tool (error %lu)", GetLastError());
-                        ui.toastText = "无法拉起原厂属性页，请直接使用下方内置硬件滑块";
+                        ui.toastText = "无法拉起系统原厂属性页，请确认摄像头已连接";
                         ui.toastUntilMs = NowMs() + 3000.0;
                     }
                 }
@@ -4169,9 +4253,12 @@ int main(int argc, char** argv) {
 
         if (gotFrame) {
             lastLagMs = NowMs() - (double)work.captureTickMs;
-            // Expression trigger bursts were removed in v5.0.2; sanitize any legacy config flags.
+            // Expression trigger bursts (v5.0.2) and border/watermark overlays (v5.2.0) were removed;
+            // sanitize any legacy config flags cleanly.
             ui.params.exprSmile = ui.params.exprMouth = ui.params.exprWink = ui.params.exprBrow =
                 false;
+            ui.params.overlayPath.clear();
+            ui.params.overlayOpacity = 0.0f;
             // Only load & run FaceTracker while a face-driven slider is active.
             const BeautyParams& bp0 = ui.params;
             const bool needWarp = !bp0.muteWarp &&
@@ -4183,7 +4270,9 @@ int main(int argc, char** argv) {
                                       (bp0.darkCircle > 0.01f || bp0.nasolabial > 0.01f);
             const bool needMakeup = !bp0.muteMakeup &&
                                     (bp0.eyebrow > 0.01f || bp0.lipstick > 0.01f ||
-                                     bp0.blusher > 0.01f || bp0.eyeshadow > 0.01f ||
+                                     bp0.blusher > 0.01f || bp0.contour > 0.01f ||
+                                     bp0.eyeshadow > 0.01f || bp0.eyeliner > 0.01f ||
+                                     bp0.aegyoSal > 0.01f || bp0.contactLens > 0.01f ||
                                      bp0.brightEye > 0.01f || bp0.whitenTeeth > 0.01f);
             const bool needExpr = !bp0.muteExpr && !bp0.stickerPath.empty();
             const bool needFace = needWarp || needSkinFace || needMakeup || needExpr;

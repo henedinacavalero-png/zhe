@@ -45,13 +45,14 @@ struct UiState {
     CameraProps* props = nullptr;   // hardware controls of the live camera (may be null)
 
     // --- redesigned 4-zone workbench state ---
-    // 0=collapsed, 1=美颜, 2=美妆, 3=滤镜, 4=抠图, 5=表情, 6=动画, 7=画面, 8=设置, 9=硬件
+    // 0=collapsed, 1=美颜, 2=美妆, 3=滤镜, 4=抠图, 5=贴纸, 6=特效, 7=画面, 8=设置
     int drawer = 0;
     int beautySubTab = 0;    // 0 = 美肤, 1 = 五官整形
     int sculptTab = 0;       // 0=比例 1=脸型 2=眼睛 3=鼻子 4=嘴巴 5=眉毛 6=其他
     int colorSubTab = 0;     // 0 = 风格与 LUT, 1 = 专业调色
-    int exprSubTab = 0;      // 0 = 表情触发, 1 = 面部贴纸
-    int frameSubTab = 0;     // 0 = 构图, 1 = 边框与水印
+    int exprSubTab = 0;      // 面部贴纸
+    int fxSubTab = 0;        // 0 = 抖音特效, 1 = 氛围粒子
+    int frameSubTab = 0;     // 画面构图
     int faceTrackState = 0;  // 0=未加载 1=加载中 2=就绪(已检测到人脸) 3=就绪(未检测到) 4=失败
     int segState = 0;        // 0=未加载 1=加载中 2=已就绪 3=失败 (AI 前景抠图)
     bool hasRvmModel = false;    // models/rvm_mobilenetv3_fp32.onnx available on disk
@@ -77,6 +78,8 @@ struct UiState {
     std::vector<BgEntry> backgrounds;
     bool bgRefreshRequested = false;
     bool bgImportRequested = false;
+    std::string bgDeletePath;
+    std::string effectsDir;
     // Stage 6: custom scene presets + boot-restore Softcam check
     std::vector<UserPreset> userPresets;
     std::string activeUserPreset;

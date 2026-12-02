@@ -1,5 +1,5 @@
 // ------------------------------------------------------------------
-// natural_makeup_filter.cc
+// natural_makeup_filter.cc - Single-pass GPU Makeup Engine v2
 // ------------------------------------------------------------------
 #include "beauty/natural_makeup_filter.h"
 
@@ -13,22 +13,35 @@
 
 const LipShade& GetLipShade(int index) {
     static const LipShade kShades[kLipShadeCount] = {
-        {"自然豆沙", 0.74f, 0.36f, 0.42f},
-        {"活力珊瑚", 0.86f, 0.42f, 0.38f},
-        {"元气橘粉", 0.88f, 0.48f, 0.40f},
-        {"丝绒正红", 0.72f, 0.16f, 0.22f},
-        {"温柔奶茶", 0.76f, 0.48f, 0.42f},
-        {"显白莓果", 0.66f, 0.20f, 0.38f},
+        {"豆沙裸粉", 0.75f, 0.37f, 0.43f},
+        {"烂番茄红", 0.84f, 0.28f, 0.24f},
+        {"蜜桃乌龙", 0.88f, 0.47f, 0.44f},
+        {"丝绒正红", 0.74f, 0.14f, 0.20f},
+        {"焦糖奶茶", 0.74f, 0.44f, 0.36f},
+        {"显白莓果", 0.66f, 0.18f, 0.36f},
+        {"水嫩西柚", 0.92f, 0.44f, 0.38f},
+        {"干枯玫瑰", 0.70f, 0.32f, 0.40f},
     };
     if (index < 0 || index >= kLipShadeCount) return kShades[0];
     return kShades[index];
 }
 
+const char* LipFinishNameZh(int index) {
+    static const char* const kNames[kLipFinishCount] = {
+        "丝绒哑光",
+        "水光唇釉",
+        "渐变咬唇",
+    };
+    if (index < 0 || index >= kLipFinishCount) return kNames[0];
+    return kNames[index];
+}
+
 const char* BlushStyleNameZh(int index) {
     static const char* const kNames[kBlushStyleCount] = {
         "元气苹果肌",
-        "微醺日系",
-        "氛围修容",
+        "日系微醺",
+        "纯欲杏桃",
+        "斜扫氛围",
     };
     if (index < 0 || index >= kBlushStyleCount) return kNames[0];
     return kNames[index];
@@ -36,13 +49,37 @@ const char* BlushStyleNameZh(int index) {
 
 const LipShade& GetEyeshadowShade(int index) {
     static const LipShade kShades[kEyeshadowShadeCount] = {
-        {"大地棕", 0.54f, 0.37f, 0.28f},
-        {"蜜桃粉", 0.84f, 0.50f, 0.50f},
-        {"玫瑰金", 0.78f, 0.46f, 0.48f},
-        {"轻烟熏", 0.38f, 0.32f, 0.36f},
+        {"大地奶咖", 0.56f, 0.39f, 0.30f},
+        {"纯欲蜜桃", 0.86f, 0.52f, 0.52f},
+        {"玫瑰碎金", 0.78f, 0.45f, 0.49f},
+        {"日落橘棕", 0.82f, 0.46f, 0.32f},
+        {"温柔芋紫", 0.64f, 0.48f, 0.66f},
+        {"轻甜烟熏", 0.40f, 0.33f, 0.38f},
     };
     if (index < 0 || index >= kEyeshadowShadeCount) return kShades[0];
     return kShades[index];
+}
+
+const LipShade& GetBrowColor(int index) {
+    static const LipShade kColors[kBrowColorCount] = {
+        {"自然灰黑", 0.22f, 0.21f, 0.22f},
+        {"柔雾深棕", 0.32f, 0.24f, 0.20f},
+        {"奶茶浅棕", 0.46f, 0.36f, 0.28f},
+        {"栗子红棕", 0.42f, 0.25f, 0.21f},
+    };
+    if (index < 0 || index >= kBrowColorCount) return kColors[0];
+    return kColors[index];
+}
+
+const LipShade& GetContactShade(int index) {
+    static const LipShade kColors[kContactShadeCount] = {
+        {"焦糖暖棕", 0.58f, 0.38f, 0.22f},
+        {"混血雾灰", 0.52f, 0.56f, 0.62f},
+        {"星河微蓝", 0.32f, 0.48f, 0.68f},
+        {"通透亮黑", 0.16f, 0.17f, 0.20f},
+    };
+    if (index < 0 || index >= kContactShadeCount) return kColors[0];
+    return kColors[index];
 }
 
 namespace {
@@ -54,75 +91,112 @@ constexpr int kInnerLipIds[12] = {78, 191, 80, 82, 13, 312, 310, 308, 324, 317, 
 // Official MediaPipe 468 eyebrow contours (10 pts each, closed loop).
 constexpr int kBrowLIds[10] = {70, 63, 105, 66, 107, 55, 65, 52, 53, 46};
 constexpr int kBrowRIds[10] = {300, 293, 334, 296, 336, 285, 295, 282, 283, 276};
+// Upper lash curves (6 pts from inner corner -> outer corner, plus computed wing tip at idx 6).
+constexpr int kLashLIds[6] = {133, 173, 158, 159, 161, 33};
+constexpr int kLashRIds[6] = {362, 398, 385, 386, 388, 263};
 
-// Single-pass GLSL 1.20 (NEVER write `precision`!).
+// Single-pass GLSL 1.20 (NEVER write `precision` or reserved word `active`!).
 const char* kNaturalMakeupFragmentShader = R"(
     varying vec2 textureCoordinate;
     uniform sampler2D inputImageTexture;
 
     uniform float makeupActive;
     uniform float aspect;
-    uniform float weight;  // 0..1 smoothed presence & yaw gate
+    uniform float weight;
 
-    // Lipstick + Teeth whitening
+    // 1. Lipstick (matte / gloss / bite gradient) + Teeth whitening
     uniform float lipstick;
+    uniform int lipFinish;
     uniform float whitenTeeth;
     uniform float lipR;
     uniform float lipG;
     uniform float lipB;
-    uniform float mouthOpen;    // 0..1 normalised vertical mouth aperture
-    uniform float lipFeather;   // aspect-space edge softness
-    uniform vec4 lipBox;        // (minX, minY, maxX, maxY) in raw uv for fast reject
-    uniform float outerLip[40]; // 20 x (x*aspect, y)
-    uniform float innerLip[24]; // 12 x (x*aspect, y)
+    uniform float mouthOpen;
+    uniform float lipFeather;
+    uniform vec4 lipBox;
+    uniform vec2 lipGlossCenter;  // lower-lip center highlight pos in aspect space
+    uniform float outerLip[40];
+    uniform float innerLip[24];
 
-    // Blusher
+    // 2. Blusher (4 styles + optional subtle nose flush)
     uniform float blusher;
+    uniform float blushNose;
     uniform float blushR;
     uniform float blushG;
     uniform float blushB;
-    uniform vec4 cheekL;  // (cx, cy, rx, ry) in aspect-scaled space
+    uniform vec4 cheekL;
     uniform vec4 cheekR;
+    uniform vec4 cheekNose;
     uniform float cheekAngleL;
     uniform float cheekAngleR;
 
-    // Bright eye
+    // 3. 3D Contour & Nose-Bridge Highlight
+    uniform float contour;
+    uniform vec4 noseShadeL;
+    uniform vec4 noseShadeR;
+    uniform vec4 noseHi;
+    uniform vec4 cheekContL;
+    uniform vec4 cheekContR;
+    uniform float noseAngle;
+
+    // 4. Eye aperture + Bright Eye + Colored Contacts
     uniform float brightEye;
-    uniform vec4 eyeL;    // (cx, cy, rx, ry) in aspect-scaled space
+    uniform float contactLens;
+    uniform float contactR;
+    uniform float contactG;
+    uniform float contactB;
+    uniform vec4 eyeL;
     uniform vec4 eyeR;
     uniform float eyeAngleL;
     uniform float eyeAngleR;
 
-    // Dark-circle under-eye concealer
+    // 5. Under-eye Dark Circle & Nasolabial
     uniform float darkCircle;
     uniform vec4 dcL;
     uniform vec4 dcR;
     uniform float dcAngleL;
     uniform float dcAngleR;
-
-    // Nasolabial fold shadow lift
     uniform float nasolabial;
     uniform vec4 nlL;
     uniform vec4 nlR;
     uniform float nlAngleL;
     uniform float nlAngleR;
 
-    // Natural eyebrow fill (10-pt polygons + AABB fast reject)
+    // 6. Eyebrow (4 colors)
     uniform float eyebrow;
+    uniform float browRCol;
+    uniform float browGCol;
+    uniform float browBCol;
     uniform float browFeather;
     uniform vec4 browBox;
     uniform float browL[20];
     uniform float browR[20];
 
-    // Natural upper-eyelid eyeshadow (4 shades, excludes eyeball & dark rims)
+    // 7. Two-zone Gradient Eyeshadow (base + outer-V depth + pearl shimmer)
     uniform float eyeshadow;
     uniform float esR;
     uniform float esG;
     uniform float esB;
     uniform vec4 esL;
     uniform vec4 esR_el;
+    uniform vec4 esOutL;
+    uniform vec4 esOutR;
 
-    // Exact signed distance to a 20-vertex polygon (negative = inside).
+    // 8. Precision Upper Eyeliner (7-pt polyline per eye incl. soft wing)
+    uniform float eyeliner;
+    uniform float linerDark;  // 0=black, 1=soft brown
+    uniform float linerWidth;
+    uniform vec4 eyeBox;
+    uniform float lashL[14];
+    uniform float lashR[14];
+
+    // 9. Aegyo-Sal (Lying Silkworm highlight pillow + soft shadow crease)
+    uniform float aegyoSal;
+    uniform vec4 aegyoHiL;
+    uniform vec4 aegyoHiR;
+    uniform vec4 aegyoShL;
+    uniform vec4 aegyoShR;
+
     float sdPoly20(vec2 p) {
         vec2 v0 = vec2(outerLip[0], outerLip[1]);
         float d = dot(p - v0, p - v0);
@@ -143,7 +217,6 @@ const char* kNaturalMakeupFragmentShader = R"(
         return s * sqrt(d);
     }
 
-    // Exact signed distance to a 12-vertex inner mouth polygon (negative = inside).
     float sdPoly12(vec2 p) {
         vec2 v0 = vec2(innerLip[0], innerLip[1]);
         float d = dot(p - v0, p - v0);
@@ -204,6 +277,40 @@ const char* kNaturalMakeupFragmentShader = R"(
         return s * sqrt(d);
     }
 
+    // Distance to 7-pt upper lash polyline with natural width tapering (thin inner -> fuller outer -> wing tip)
+    float lashMaskL(vec2 p, float baseW) {
+        float best = 0.0;
+        for (int i = 0; i < 6; ++i) {
+            vec2 a = vec2(lashL[i * 2], lashL[i * 2 + 1]);
+            vec2 b = vec2(lashL[(i + 1) * 2], lashL[(i + 1) * 2 + 1]);
+            vec2 ab = b - a;
+            float t = clamp(dot(p - a, ab) / max(dot(ab, ab), 1e-8), 0.0, 1.0);
+            float dist = length(p - (a + ab * t));
+            float u = (float(i) + t) / 6.0;
+            // Taper: slender at inner corner (u=0), richest near outer lash (u=0.78), sharp wing tip (u=1)
+            float thick = baseW * (0.42 + 0.95 * smoothstep(0.0, 0.72, u)) * (1.0 - 0.80 * smoothstep(0.78, 1.0, u));
+            float m = smoothstep(thick * 1.65, thick * 0.25, dist);
+            best = max(best, m);
+        }
+        return best;
+    }
+
+    float lashMaskR(vec2 p, float baseW) {
+        float best = 0.0;
+        for (int i = 0; i < 6; ++i) {
+            vec2 a = vec2(lashR[i * 2], lashR[i * 2 + 1]);
+            vec2 b = vec2(lashR[(i + 1) * 2], lashR[(i + 1) * 2 + 1]);
+            vec2 ab = b - a;
+            float t = clamp(dot(p - a, ab) / max(dot(ab, ab), 1e-8), 0.0, 1.0);
+            float dist = length(p - (a + ab * t));
+            float u = (float(i) + t) / 6.0;
+            float thick = baseW * (0.42 + 0.95 * smoothstep(0.0, 0.72, u)) * (1.0 - 0.80 * smoothstep(0.78, 1.0, u));
+            float m = smoothstep(thick * 1.65, thick * 0.25, dist);
+            best = max(best, m);
+        }
+        return best;
+    }
+
     float tiltedEllipse(vec2 p, vec4 el, float ang) {
         vec2 d = p - el.xy;
         float ca = cos(ang), sa = sin(ang);
@@ -228,7 +335,7 @@ const char* kNaturalMakeupFragmentShader = R"(
         vec2 uv = textureCoordinate;
         vec2 ap = vec2(uv.x * aspect, uv.y);
 
-        // ---- 1. Exact-polygon Lipstick & Open-Mouth Teeth Whitening ----
+        // ---- 1. Exact-polygon Lipstick (3 finishes) & Teeth Whitening ----
         if ((lipstick > 0.001 || whitenTeeth > 0.001) &&
             uv.x >= lipBox.x && uv.x <= lipBox.z &&
             uv.y >= lipBox.y && uv.y <= lipBox.w) {
@@ -238,22 +345,34 @@ const char* kNaturalMakeupFragmentShader = R"(
 
             if (outerMask > 0.001) {
                 float sdIn = sdPoly12(ap);
-                // When mouth is closed, don't cut out a gap inside the lip seal.
                 float openGate = smoothstep(0.035, 0.11, mouthOpen);
                 float innerMask = smoothstep(fOut * 0.55, -fOut * 0.45, sdIn) * openGate;
                 float lipMask = outerMask * (1.0 - innerMask);
 
                 if (lipstick > 0.001 && lipMask > 0.001) {
                     vec3 shade = vec3(lipR, lipG, lipB);
-                    // Natural translucent lip tint: soft-feathered edge + luminance/crease
-                    // preservation + glossy highlight keep so it never looks like flat paint.
                     float l = dot(rgb, vec3(0.299, 0.587, 0.114));
-                    vec3 mulBlend = rgb * mix(vec3(1.0), shade * 1.32, 0.62);
-                    vec3 tinted = mix(mulBlend, softLight(rgb, shade), 0.55);
+                    vec3 mulBlend = rgb * mix(vec3(1.0), shade * 1.30, 0.64);
+                    vec3 tinted = mix(mulBlend, softLight(rgb, shade), 0.56);
                     float softMask = lipMask * lipMask * (3.0 - 2.0 * lipMask);
-                    float specKeep = smoothstep(0.55, 0.88, l) * 0.45;
-                    float alpha = softMask * lipstick * weight * 0.50 * (1.0 - specKeep);
-                    rgb = mix(rgb, clamp(tinted, 0.0, 1.0), alpha);
+
+                    // Finish modulation
+                    float finishMul = 1.0;
+                    if (lipFinish == 2) {
+                        // 渐变咬唇: richer near inner seam, feathered soft outward
+                        float innerProx = 1.0 - smoothstep(0.0, fOut * 3.8, max(sdIn, 0.0));
+                        finishMul = 0.28 + 0.92 * innerProx;
+                    }
+                    float specKeep = smoothstep(0.58, 0.88, l) * (lipFinish == 1 ? 0.25 : 0.48);
+                    float alpha = softMask * lipstick * weight * 0.56 * finishMul * (1.0 - specKeep);
+                    rgb = mix(rgb, clamp(tinted, 0.0, 1.0), clamp(alpha, 0.0, 0.85));
+
+                    if (lipFinish == 1) {
+                        // 水光唇釉: juicy specular highlight gleam on lower-lip plump center
+                        vec2 gd = (ap - lipGlossCenter) / vec2(max(fOut * 3.2, 0.006), max(fOut * 1.15, 0.003));
+                        float glossSpot = exp(-dot(gd, gd) * 1.45) * softMask * smoothstep(0.20, 0.55, l);
+                        rgb = clamp(rgb + vec3(0.32, 0.27, 0.26) * glossSpot * lipstick * weight, 0.0, 1.0);
+                    }
                 }
 
                 if (whitenTeeth > 0.001 && innerMask > 0.01) {
@@ -261,7 +380,6 @@ const char* kNaturalMakeupFragmentShader = R"(
                     float mx = max(rgb.r, max(rgb.g, rgb.b));
                     float mn = min(rgb.r, min(rgb.g, rgb.b));
                     float sat = mx - mn;
-                    // Target bright/warm teeth pixels; ignore dark mouth interior & red tongue.
                     float toothMask = smoothstep(0.32, 0.58, l) *
                                       (1.0 - smoothstep(0.18, 0.40, sat)) *
                                       smoothstep(-0.02, 0.08, rgb.r - rgb.b);
@@ -275,67 +393,71 @@ const char* kNaturalMakeupFragmentShader = R"(
             }
         }
 
-        // ---- 2. Skin-gated Natural Blusher ----
+        // ---- 2. 3D Contour & Nose-Bridge Highlight (Sculpted studio depth) ----
+        if (contour > 0.001) {
+            float l = dot(rgb, vec3(0.299, 0.587, 0.114));
+            float skinGate = smoothstep(-0.03, 0.07, rgb.r - rgb.b) *
+                             smoothstep(0.16, 0.34, l) *
+                             (1.0 - smoothstep(0.86, 0.97, l));
+            if (skinGate > 0.001) {
+                float nsL = smoothstep(1.0, 0.0, tiltedEllipse(ap, noseShadeL, noseAngle));
+                float nsR = smoothstep(1.0, 0.0, tiltedEllipse(ap, noseShadeR, noseAngle));
+                float ccL = smoothstep(1.0, 0.0, tiltedEllipse(ap, cheekContL, cheekAngleL));
+                float ccR = smoothstep(1.0, 0.0, tiltedEllipse(ap, cheekContR, cheekAngleR));
+                float shMask = max(max(nsL * nsL, nsR * nsR), max(ccL * ccL, ccR * ccR) * 0.78);
+                if (shMask > 0.001) {
+                    vec3 taupe = vec3(0.46, 0.36, 0.31);
+                    vec3 shaded = mix(rgb * mix(vec3(1.0), taupe * 1.38, 0.55), softLight(rgb, taupe), 0.48);
+                    rgb = mix(rgb, clamp(shaded, 0.0, 1.0), shMask * skinGate * contour * weight * 0.42);
+                }
+                float hiM = smoothstep(1.0, 0.0, tiltedEllipse(ap, noseHi, noseAngle));
+                hiM = hiM * hiM;
+                if (hiM > 0.001) {
+                    rgb = clamp(rgb + vec3(0.24, 0.21, 0.18) * hiM * skinGate * contour * weight * (1.0 - l * 0.55),
+                                0.0, 1.0);
+                }
+            }
+        }
+
+        // ---- 3. Skin-gated Natural Blusher (4 styles + optional subtle nose flush) ----
         if (blusher > 0.001) {
             float dL = tiltedEllipse(ap, cheekL, cheekAngleL);
             float dR = tiltedEllipse(ap, cheekR, cheekAngleR);
             float mL = smoothstep(1.0, 0.0, dL);
             float mR = smoothstep(1.0, 0.0, dR);
-            // Airy cubic falloff eliminates any visible outer circle edge.
             float m = max(mL * mL * mL, mR * mR * mR);
+            if (blushNose > 0.5) {
+                float mn = smoothstep(1.0, 0.0, tiltedEllipse(ap, cheekNose, cheekAngleL));
+                m = max(m, mn * mn * mn * 0.55);
+            }
             if (m > 0.001) {
                 float l = dot(rgb, vec3(0.299, 0.587, 0.114));
-                // Skin warmth + brightness gate prevents tinting dark hair/glasses/whiteboard.
                 float skinGate = smoothstep(-0.02, 0.08, rgb.r - rgb.b) *
                                  smoothstep(0.14, 0.34, l) *
                                  (1.0 - smoothstep(0.84, 0.96, l));
                 vec3 bCol = vec3(blushR, blushG, blushB);
-                vec3 bl = mix(rgb * mix(vec3(1.0), bCol * 1.18, 0.65), softLight(rgb, bCol), 0.56);
-                float alpha = m * skinGate * blusher * weight * 0.62;
+                vec3 bl = mix(rgb * mix(vec3(1.0), bCol * 1.16, 0.65), softLight(rgb, bCol), 0.56);
+                float alpha = m * skinGate * blusher * weight * 0.64;
                 rgb = mix(rgb, clamp(bl, 0.0, 1.0), alpha);
             }
         }
 
-        // ---- 3. Elliptical Aperture Bright Eye ----
-        if (brightEye > 0.001) {
-            float eL = tiltedEllipse(ap, eyeL, eyeAngleL);
-            float eR = tiltedEllipse(ap, eyeR, eyeAngleR);
-            float mL = smoothstep(1.0, 0.15, eL);
-            float mR = smoothstep(1.0, 0.15, eR);
-            float em = max(mL, mR);
-            if (em > 0.001) {
-                float l = dot(rgb, vec3(0.299, 0.587, 0.114));
-                // Subtle sclera brightening + crisp iris catchlight boost.
-                vec3 lifted = rgb + (vec3(1.0) - rgb) * (0.22 * smoothstep(0.20, 0.70, l));
-                lifted = (lifted - vec3(0.45)) * (1.0 + 0.24 * brightEye) + vec3(0.45);
-                rgb = mix(rgb, clamp(lifted, 0.0, 1.0), em * brightEye * weight * 0.72);
-            }
-        }
-
-        // ---- 4. Under-eye Dark Circle Concealer (shadow + cool-cast lift) ----
+        // ---- 4. Under-eye Dark Circle Concealer & Nasolabial ----
         if (darkCircle > 0.001) {
-            float dL = tiltedEllipse(ap, dcL, dcAngleL);
-            float dR = tiltedEllipse(ap, dcR, dcAngleR);
-            float mL = smoothstep(1.0, 0.0, dL);
-            float mR = smoothstep(1.0, 0.0, dR);
+            float mL = smoothstep(1.0, 0.0, tiltedEllipse(ap, dcL, dcAngleL));
+            float mR = smoothstep(1.0, 0.0, tiltedEllipse(ap, dcR, dcAngleR));
             float m = max(mL * mL, mR * mR);
             if (m > 0.001) {
                 float l = dot(rgb, vec3(0.299, 0.587, 0.114));
-                // Exclude dark glasses rims/lashes (l<0.16) and bright highlights (l>0.86)
                 float gate = smoothstep(0.16, 0.34, l) * (1.0 - smoothstep(0.62, 0.86, l)) *
                              smoothstep(-0.04, 0.06, rgb.r - rgb.b);
                 float k = m * gate * darkCircle * weight * 0.36;
-                vec3 lift = vec3(0.26, 0.21, 0.14) * k;
-                rgb = clamp(rgb + lift * (1.0 - rgb * 0.45), 0.0, 1.0);
+                rgb = clamp(rgb + vec3(0.26, 0.21, 0.14) * k * (1.0 - rgb * 0.45), 0.0, 1.0);
             }
         }
-
-        // ---- 5. Nasolabial Fold Softening (strictly shadow-gated) ----
         if (nasolabial > 0.001) {
-            float dL = tiltedEllipse(ap, nlL, nlAngleL);
-            float dR = tiltedEllipse(ap, nlR, nlAngleR);
-            float mL = smoothstep(1.0, 0.0, dL);
-            float mR = smoothstep(1.0, 0.0, dR);
+            float mL = smoothstep(1.0, 0.0, tiltedEllipse(ap, nlL, nlAngleL));
+            float mR = smoothstep(1.0, 0.0, tiltedEllipse(ap, nlR, nlAngleR));
             float m = max(mL * mL, mR * mR);
             if (m > 0.001) {
                 float l = dot(rgb, vec3(0.299, 0.587, 0.114));
@@ -346,7 +468,113 @@ const char* kNaturalMakeupFragmentShader = R"(
             }
         }
 
-        // ---- 6. Natural Eyebrow Definition (exact 10-pt polygons + AABB) ----
+        // ---- 5. Eye Zone (Contacts, Bright Eye, 2-Zone Eyeshadow, Eyeliner, Aegyo-Sal) ----
+)";
+static const char* kNaturalMakeupFragmentShaderPart2 = R"(
+        if ((brightEye > 0.001 || contactLens > 0.001 || eyeshadow > 0.001 ||
+             eyeliner > 0.001 || aegyoSal > 0.001) &&
+            uv.x >= eyeBox.x && uv.x <= eyeBox.z &&
+            uv.y >= eyeBox.y && uv.y <= eyeBox.w) {
+            float eL = tiltedEllipse(ap, eyeL, eyeAngleL);
+            float eR = tiltedEllipse(ap, eyeR, eyeAngleR);
+
+            // 5a. Colored Contact Lenses (iris disk inside open eye aperture, keeps catchlights!)
+            if (contactLens > 0.001) {
+                float irisRadL = max(0.004, eyeL.z * 0.46);
+                float irisRadR = max(0.004, eyeR.z * 0.46);
+                float dIrisL = length(ap - eyeL.xy) / irisRadL;
+                float dIrisR = length(ap - eyeR.xy) / irisRadR;
+                float apL = smoothstep(0.95, 0.65, eL);
+                float apR = smoothstep(0.95, 0.65, eR);
+                float iMaskL = smoothstep(1.02, 0.82, dIrisL) * apL;
+                float iMaskR = smoothstep(1.02, 0.82, dIrisR) * apR;
+                float dIris = (iMaskL >= iMaskR) ? dIrisL : dIrisR;
+                float iMask = max(iMaskL, iMaskR);
+                if (iMask > 0.01) {
+                    float l = dot(rgb, vec3(0.299, 0.587, 0.114));
+                    // Strictly dark-iris gated: never tints white sclera or bright catchlight!
+                    float darkIrisGate = (1.0 - smoothstep(0.36, 0.62, l));
+                    // Dark limbal ring at outer edge (0.72..0.98) + colored iris mid-ring (0.30..0.78)
+                    float limbal = smoothstep(0.68, 0.92, dIris) * (1.0 - smoothstep(0.92, 1.02, dIris));
+                    float ring = smoothstep(0.22, 0.44, dIris) * (1.0 - smoothstep(0.76, 0.96, dIris));
+                    vec3 lensCol = vec3(contactR, contactG, contactB);
+                    vec3 tinted = mix(rgb, mix(lensCol * (0.55 + 0.95 * l), lensCol, 0.35), ring * 0.78);
+                    tinted = mix(tinted, tinted * 0.55, limbal * 0.70);
+                    rgb = mix(rgb, clamp(tinted, 0.0, 1.0), iMask * darkIrisGate * contactLens * weight * 0.76);
+                }
+            }
+
+            // 5b. Bright Eye (crisp sclera + iris catchlight)
+            if (brightEye > 0.001) {
+                float em = max(smoothstep(1.0, 0.15, eL), smoothstep(1.0, 0.15, eR));
+                if (em > 0.001) {
+                    float l = dot(rgb, vec3(0.299, 0.587, 0.114));
+                    vec3 lifted = rgb + (vec3(1.0) - rgb) * (0.22 * smoothstep(0.20, 0.70, l));
+                    lifted = (lifted - vec3(0.45)) * (1.0 + 0.24 * brightEye) + vec3(0.45);
+                    rgb = mix(rgb, clamp(lifted, 0.0, 1.0), em * brightEye * weight * 0.72);
+                }
+            }
+
+            // 5c. Two-zone Gradient Eyeshadow (base wash + deeper outer-V + subtle pearl lid glow)
+            if (eyeshadow > 0.001) {
+                float mL = smoothstep(1.0, 0.05, tiltedEllipse(ap, esL, eyeAngleL));
+                float mR = smoothstep(1.0, 0.05, tiltedEllipse(ap, esR_el, eyeAngleR));
+                float oL = smoothstep(1.0, 0.05, tiltedEllipse(ap, esOutL, eyeAngleL));
+                float oR = smoothstep(1.0, 0.05, tiltedEllipse(ap, esOutR, eyeAngleR));
+                float eOutL = smoothstep(0.68, 1.02, eL);
+                float eOutR = smoothstep(0.68, 1.02, eR);
+                float baseM = max(mL * mL * eOutL, mR * mR * eOutR);
+                float outM = max(oL * oL * eOutL, oR * oR * eOutR);
+                if (baseM > 0.001 || outM > 0.001) {
+                    float l = dot(rgb, vec3(0.299, 0.587, 0.114));
+                    float skinGate = smoothstep(0.16, 0.34, l) * (1.0 - smoothstep(0.84, 0.96, l));
+                    vec3 esCol = vec3(esR, esG, esB);
+                    vec3 deepCol = esCol * 0.68;
+                    vec3 tinted = mix(rgb * mix(vec3(1.0), esCol * 1.24, 0.66), softLight(rgb, esCol), 0.54);
+                    rgb = mix(rgb, clamp(tinted, 0.0, 1.0), baseM * skinGate * eyeshadow * weight * 0.54);
+                    if (outM > 0.001) {
+                        vec3 deepT = mix(rgb * mix(vec3(1.0), deepCol * 1.20, 0.65), softLight(rgb, deepCol), 0.50);
+                        rgb = mix(rgb, clamp(deepT, 0.0, 1.0), outM * skinGate * eyeshadow * weight * 0.42);
+                    }
+                    // Subtle champagne pearl shimmer at center lid
+                    float pearlM = max(mL * mL * mL * (1.0 - oL * 0.6) * eOutL,
+                                       mR * mR * mR * (1.0 - oR * 0.6) * eOutR);
+                    rgb = clamp(rgb + vec3(0.14, 0.12, 0.10) * pearlM * skinGate * eyeshadow * weight, 0.0, 1.0);
+                }
+            }
+
+            // 5d. Aegyo-Sal (Lying Silkworm: luminous lower-lid puff + soft shadow crease)
+            if (aegyoSal > 0.001) {
+                float eOutL = smoothstep(0.78, 1.08, eL);
+                float eOutR = smoothstep(0.78, 1.08, eR);
+                float hL = smoothstep(1.0, 0.0, tiltedEllipse(ap, aegyoHiL, eyeAngleL)) * eOutL;
+                float hR = smoothstep(1.0, 0.0, tiltedEllipse(ap, aegyoHiR, eyeAngleR)) * eOutR;
+                float sL = smoothstep(1.0, 0.0, tiltedEllipse(ap, aegyoShL, eyeAngleL)) * eOutL;
+                float sR = smoothstep(1.0, 0.0, tiltedEllipse(ap, aegyoShR, eyeAngleR)) * eOutR;
+                float hiM = max(hL * hL, hR * hR);
+                float shM = max(sL * sL, sR * sR);
+                if (hiM > 0.001 || shM > 0.001) {
+                    float l = dot(rgb, vec3(0.299, 0.587, 0.114));
+                    float skinGate = smoothstep(0.16, 0.34, l) * (1.0 - smoothstep(0.86, 0.97, l));
+                    rgb = clamp(rgb + vec3(0.22, 0.19, 0.17) * hiM * skinGate * aegyoSal * weight * (1.0 - l * 0.45),
+                                0.0, 1.0);
+                    vec3 creaseCol = rgb * vec3(0.78, 0.72, 0.70);
+                    rgb = mix(rgb, creaseCol, shM * skinGate * aegyoSal * weight * 0.34);
+                }
+            }
+
+            // 5e. Precision Upper Eyeliner (exact lash curve + subtle tapered outer wing)
+            if (eyeliner > 0.001) {
+                float lm = max(lashMaskL(ap, linerWidth), lashMaskR(ap, linerWidth));
+                if (lm > 0.005) {
+                    vec3 lCol = mix(vec3(0.08, 0.07, 0.08), vec3(0.24, 0.16, 0.13), linerDark);
+                    float alpha = lm * eyeliner * weight * 0.78;
+                    rgb = mix(rgb, lCol, alpha);
+                }
+            }
+        }
+
+        // ---- 6. Natural Feathered Eyebrow (4 brow colors) ----
         if (eyebrow > 0.001 &&
             uv.x >= browBox.x && uv.x <= browBox.z &&
             uv.y >= browBox.y && uv.y <= browBox.w) {
@@ -355,34 +583,13 @@ const char* kNaturalMakeupFragmentShader = R"(
             float bm = smoothstep(bf, -bf * 0.5, sdB);
             if (bm > 0.001) {
                 float l = dot(rgb, vec3(0.299, 0.587, 0.114));
-                vec3 browTint = vec3(0.26, 0.21, 0.19);
-                vec3 darkened = mix(rgb * mix(vec3(1.0), browTint * 2.1, 0.55),
-                                    softLight(rgb, browTint), 0.45);
+                vec3 browTint = vec3(browRCol, browGCol, browBCol);
+                vec3 darkened = mix(rgb * mix(vec3(1.0), browTint * 2.0, 0.58),
+                                    softLight(rgb, browTint), 0.48);
                 float softBm = bm * bm * (3.0 - 2.0 * bm);
                 float hairBias = 0.65 + 0.35 * (1.0 - smoothstep(0.25, 0.65, l));
-                float alpha = softBm * eyebrow * weight * 0.46 * hairBias;
+                float alpha = softBm * eyebrow * weight * 0.48 * hairBias;
                 rgb = mix(rgb, clamp(darkened, 0.0, 1.0), alpha);
-            }
-        }
-
-        // ---- 7. Natural Upper-Eyelid Eyeshadow (protects eyeball & glasses) ----
-        if (eyeshadow > 0.001) {
-            float dL = tiltedEllipse(ap, esL, eyeAngleL);
-            float dR = tiltedEllipse(ap, esR_el, eyeAngleR);
-            float mL = smoothstep(1.0, 0.05, dL);
-            float mR = smoothstep(1.0, 0.05, dR);
-            // Cut out the open eye aperture so eyeshadow never tints sclera/iris.
-            float eOutL = smoothstep(0.62, 1.02, tiltedEllipse(ap, eyeL, eyeAngleL));
-            float eOutR = smoothstep(0.62, 1.02, tiltedEllipse(ap, eyeR, eyeAngleR));
-            float em = max(mL * mL * eOutL, mR * mR * eOutR);
-            if (em > 0.001) {
-                float l = dot(rgb, vec3(0.299, 0.587, 0.114));
-                float skinGate = smoothstep(0.16, 0.34, l) * (1.0 - smoothstep(0.84, 0.96, l));
-                vec3 esCol = vec3(esR, esG, esB);
-                vec3 tinted = mix(rgb * mix(vec3(1.0), esCol * 1.25, 0.65),
-                                  softLight(rgb, esCol), 0.52);
-                float alpha = em * skinGate * eyeshadow * weight * 0.56;
-                rgb = mix(rgb, clamp(tinted, 0.0, 1.0), alpha);
             }
         }
 
@@ -395,7 +602,9 @@ const char* kNaturalMakeupFragmentShader = R"(
 bool NaturalMakeupFilter::Init(const std::string& name) {
     bool ok = false;
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
-        filter_ = gpupixel::Filter::CreateWithFragmentShaderString(kNaturalMakeupFragmentShader);
+        const std::string frag =
+            std::string(kNaturalMakeupFragmentShader) + kNaturalMakeupFragmentShaderPart2;
+        filter_ = gpupixel::Filter::CreateWithFragmentShaderString(frag);
         if (filter_) {
             filter_->SetFilterClassName(name);
             ok = true;
@@ -422,12 +631,13 @@ void NaturalMakeupFilter::SetImageSize(int width, int height) {
 void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
                                  const NaturalMakeupParams& p) {
     if (!filter_) return;
-    const bool want = p.lipstick > 0.001f || p.blusher > 0.001f || p.eyeshadow > 0.001f ||
-                      p.brightEye > 0.001f || p.whitenTeeth > 0.001f || p.darkCircle > 0.001f ||
-                      p.nasolabial > 0.001f || p.eyebrow > 0.001f;
-    const bool active = want && lm.valid && lm.weight > 0.015f;
+    const bool want = p.lipstick > 0.001f || p.blusher > 0.001f || p.contour > 0.001f ||
+                      p.eyeshadow > 0.001f || p.eyeliner > 0.001f || p.aegyoSal > 0.001f ||
+                      p.contactLens > 0.001f || p.brightEye > 0.001f || p.whitenTeeth > 0.001f ||
+                      p.darkCircle > 0.001f || p.nasolabial > 0.001f || p.eyebrow > 0.001f;
+    const bool isOn = want && lm.valid && lm.weight > 0.015f;
 
-    if (!active) {
+    if (!isOn) {
         if (wasActive_) {
             wasActive_ = false;
             gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
@@ -445,10 +655,21 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
         oy = lm.pts[id * 2 + 1];
         TransformFilter::MapPointForward(xf, aspect, ox, oy);
     };
+    auto avgPt = [&](std::initializer_list<int> ids, float& ax, float& ay) {
+        ax = ay = 0.0f;
+        for (int id : ids) {
+            float tx, ty;
+            pt(id, tx, ty);
+            ax += tx * aspect;
+            ay += ty;
+        }
+        const float n = (float)ids.size();
+        ax /= n;
+        ay /= n;
+    };
 
-    // ---- 1. Lip polygon contours (aspect-scaled) + fast AABB ----
-    float outerArr[40];
-    float innerArr[24];
+    // ---- 1. Lip polygon contours + gloss highlight center ----
+    float outerArr[40], innerArr[24];
     float minX = 1.0f, minY = 1.0f, maxX = 0.0f, maxY = 0.0f;
     for (int i = 0; i < 20; ++i) {
         float x = 0.0f, y = 0.0f;
@@ -466,20 +687,22 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
         innerArr[i * 2 + 0] = x * aspect;
         innerArr[i * 2 + 1] = y;
     }
-
-    float l61x, l61y, l291x, l291y, l13x, l13y, l14x, l14y;
+    float l61x, l61y, l291x, l291y, l13x, l13y, l14x, l14y, l17x, l17y;
     pt(61, l61x, l61y);
     pt(291, l291x, l291y);
     pt(13, l13x, l13y);
     pt(14, l14x, l14y);
+    pt(17, l17x, l17y);
     const float lipW = std::hypot((l291x - l61x) * aspect, l291y - l61y);
     const float mouthGap = std::hypot((l14x - l13x) * aspect, l14y - l13y);
     const float mouthOpen = (lipW > 0.005f) ? (mouthGap / lipW) : 0.0f;
     const float lipFeather = std::max(0.004f, lipW * 0.068f);
     const float padX = lipFeather * 2.5f / aspect;
     const float padY = lipFeather * 2.5f;
+    const float glossX = (l14x * 0.45f + l17x * 0.55f) * aspect;
+    const float glossY = (l14y * 0.45f + l17y * 0.55f);
 
-    // ---- 2. Eye ellipses (left & right) ----
+    // ---- 2. Eye ellipses & combined eye AABB ----
     auto buildEye = [&](int c0, int c1, int top, int bot, float out[4], float& ang) {
         float x0, y0, x1, y1, xt, yt, xb, yb;
         pt(c0, x0, y0);
@@ -502,55 +725,83 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
     float eyeAngL = 0.0f, eyeAngR = 0.0f;
     buildEye(33, 133, 159, 145, eyeLArr, eyeAngL);
     buildEye(362, 263, 386, 374, eyeRArr, eyeAngR);
-
-    // ---- 3. Cheek ellipses (3 styles) ----
     float iod = std::hypot(eyeRArr[0] - eyeLArr[0], eyeRArr[1] - eyeLArr[1]);
     if (iod < 0.02f) iod = 0.10f;
-    float blushR = 0.95f, blushG = 0.48f, blushB = 0.52f;
-    float cLArr[4], cRArr[4];
-    float cAngL = 0.0f, cAngR = 0.0f;
-    auto avgPt = [&](std::initializer_list<int> ids, float& ax, float& ay) {
-        ax = ay = 0.0f;
-        for (int id : ids) {
-            float tx, ty;
-            pt(id, tx, ty);
-            ax += tx * aspect;
-            ay += ty;
-        }
-        const float n = (float)ids.size();
-        ax /= n;
-        ay /= n;
-    };
     const float faceAng = std::atan2(eyeRArr[1] - eyeLArr[1], eyeRArr[0] - eyeLArr[0]);
+    const float mirrorSign = (eyeRArr[0] >= eyeLArr[0]) ? 1.0f : -1.0f;
+
+    // Face downward unit vector (perpendicular to eye line)
+    float downX = -std::sin(faceAng) * mirrorSign;
+    float downY = std::cos(faceAng) * mirrorSign;
+    if (downY < 0.0f) {
+        downX = -downX;
+        downY = -downY;
+    }
+
+    // ---- 3. Blusher (4 styles) ----
+    float blushR = 0.94f, blushG = 0.48f, blushB = 0.52f;
+    float blushNose = 0.0f;
+    float cLArr[4], cRArr[4], cNoseArr[4];
+    float cAngL = faceAng, cAngR = faceAng;
+    avgPt({1, 4, 195}, cNoseArr[0], cNoseArr[1]);
+    cNoseArr[2] = iod * 0.20f;
+    cNoseArr[3] = iod * 0.15f;
+
     if (p.blushStyle == 1) {
-        // 微醺日系: higher & horizontally wider flush right under eyes
-        blushR = 0.94f; blushG = 0.44f; blushB = 0.54f;
+        // 日系微醺: higher flush right under eyes + subtle nose bridge blush
+        blushR = 0.94f; blushG = 0.42f; blushB = 0.52f;
+        blushNose = 1.0f;
         avgPt({117, 118, 119, 50}, cLArr[0], cLArr[1]);
         avgPt({346, 347, 348, 280}, cRArr[0], cRArr[1]);
         cLArr[2] = cRArr[2] = iod * 0.42f;
-        cLArr[3] = cRArr[3] = iod * 0.24f;
-        cAngL = cAngR = faceAng;
+        cLArr[3] = cRArr[3] = iod * 0.22f;
     } else if (p.blushStyle == 2) {
-        // 氛围修容: outer cheekbone warm terracotta sculpt
-        blushR = 0.84f; blushG = 0.48f; blushB = 0.40f;
+        // 纯欲杏桃: soft warm apricot mid-high apple glow
+        blushR = 0.96f; blushG = 0.56f; blushB = 0.44f;
+        avgPt({118, 50, 101, 205}, cLArr[0], cLArr[1]);
+        avgPt({347, 280, 330, 425}, cRArr[0], cRArr[1]);
+        cLArr[2] = cRArr[2] = iod * 0.38f;
+        cLArr[3] = cRArr[3] = iod * 0.28f;
+    } else if (p.blushStyle == 3) {
+        // 斜扫氛围: outer cheekbone sculpted terracotta
+        blushR = 0.84f; blushG = 0.46f; blushB = 0.38f;
         avgPt({123, 50, 205, 187}, cLArr[0], cLArr[1]);
         avgPt({352, 280, 425, 411}, cRArr[0], cRArr[1]);
         cLArr[2] = cRArr[2] = iod * 0.40f;
-        cLArr[3] = cRArr[3] = iod * 0.26f;
-        const float mirrorSign = (eyeRArr[0] >= eyeLArr[0]) ? 1.0f : -1.0f;
+        cLArr[3] = cRArr[3] = iod * 0.24f;
         cAngL = faceAng - 0.35f * mirrorSign;
         cAngR = faceAng + 0.35f * mirrorSign;
     } else {
-        // 元气苹果肌: soft natural apple cheeks
+        // 元气苹果肌
         blushR = 0.94f; blushG = 0.48f; blushB = 0.52f;
         avgPt({118, 50, 205, 101}, cLArr[0], cLArr[1]);
         avgPt({347, 280, 425, 330}, cRArr[0], cRArr[1]);
         cLArr[2] = cRArr[2] = iod * 0.36f;
         cLArr[3] = cRArr[3] = iod * 0.30f;
-        cAngL = cAngR = faceAng;
     }
 
-    // ---- 4. Under-eye Dark Circle ellipses (below eyelashes) ----
+    // ---- 4. 3D Contour & Nose-Bridge Highlight ----
+    float nTopX, nTopY, nTipX, nTipY;
+    pt(6, nTopX, nTopY);
+    pt(1, nTipX, nTipY);
+    const float ndx = (nTipX - nTopX) * aspect;
+    const float ndy = (nTipY - nTopY);
+    const float noseLen = std::max(0.015f, std::hypot(ndx, ndy));
+    const float noseAng = std::atan2(ndy, ndx);
+    float noseHiArr[4] = {(nTopX + nTipX) * 0.5f * aspect, (nTopY + nTipY) * 0.5f,
+                          noseLen * 0.58f, std::max(0.004f, iod * 0.068f)};
+    float noseShL[4], noseShR[4];
+    avgPt({198, 217, 174}, noseShL[0], noseShL[1]);
+    avgPt({420, 437, 399}, noseShR[0], noseShR[1]);
+    noseShL[2] = noseShR[2] = noseLen * 0.62f;
+    noseShL[3] = noseShR[3] = std::max(0.005f, iod * 0.090f);
+    float chContL[4], chContR[4];
+    avgPt({147, 213, 192}, chContL[0], chContL[1]);
+    avgPt({376, 433, 416}, chContR[0], chContR[1]);
+    chContL[2] = chContR[2] = iod * 0.38f;
+    chContL[3] = chContR[3] = iod * 0.22f;
+
+    // ---- 5. Under-eye Dark Circle & Nasolabial ----
     float dcLArr[4], dcRArr[4];
     avgPt({117, 118, 119, 120, 23, 24}, dcLArr[0], dcLArr[1]);
     avgPt({346, 347, 348, 349, 253, 254}, dcRArr[0], dcRArr[1]);
@@ -559,7 +810,6 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
     dcRArr[2] = std::max(0.010f, eyeRArr[2] * 1.05f);
     dcRArr[3] = std::max(0.006f, eyeRArr[2] * 0.44f);
 
-    // ---- 5. Nasolabial fold tilted capsules ----
     auto buildFold = [&](int topId, int botId, std::initializer_list<int> mids, float out[4],
                          float& ang) {
         avgPt(mids, out[0], out[1]);
@@ -578,7 +828,7 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
     buildFold(205, 212, {205, 206, 216, 212}, nlLArr, nlAngL);
     buildFold(425, 432, {425, 426, 436, 432}, nlRArr, nlAngR);
 
-    // ---- 6. Eyebrow 10-pt polygons + combined AABB ----
+    // ---- 6. Eyebrow 10-pt polygons ----
     float browLArr[20], browRArr[20];
     float bMinX = 1.0f, bMinY = 1.0f, bMaxX = 0.0f, bMaxY = 0.0f;
     for (int i = 0; i < 10; ++i) {
@@ -603,17 +853,80 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
     const float bPadX = browFeather * 2.5f / aspect;
     const float bPadY = browFeather * 2.5f;
 
-    // ---- 7. Upper-eyelid eyeshadow ellipses ----
-    float esLArr[4], esRArr[4];
+    // ---- 7. Two-zone Gradient Eyeshadow (base + outer-V) ----
+    float esLArr[4], esRArr[4], esOutLArr[4], esOutRArr[4];
     avgPt({247, 30, 29, 27, 28, 56, 159}, esLArr[0], esLArr[1]);
     avgPt({467, 260, 259, 257, 258, 286, 386}, esRArr[0], esRArr[1]);
-    esLArr[2] = std::max(0.012f, eyeLArr[2] * 1.15f);
-    esLArr[3] = std::max(0.007f, eyeLArr[2] * 0.48f);
-    esRArr[2] = std::max(0.012f, eyeRArr[2] * 1.15f);
-    esRArr[3] = std::max(0.007f, eyeRArr[2] * 0.48f);
+    esLArr[2] = std::max(0.012f, eyeLArr[2] * 1.18f);
+    esLArr[3] = std::max(0.007f, eyeLArr[2] * 0.50f);
+    esRArr[2] = std::max(0.012f, eyeRArr[2] * 1.18f);
+    esRArr[3] = std::max(0.007f, eyeRArr[2] * 0.50f);
+    avgPt({33, 246, 247, 30}, esOutLArr[0], esOutLArr[1]);
+    avgPt({263, 466, 467, 260}, esOutRArr[0], esOutRArr[1]);
+    esOutLArr[2] = std::max(0.008f, eyeLArr[2] * 0.65f);
+    esOutLArr[3] = std::max(0.005f, eyeLArr[2] * 0.42f);
+    esOutRArr[2] = std::max(0.008f, eyeRArr[2] * 0.65f);
+    esOutRArr[3] = std::max(0.005f, eyeRArr[2] * 0.42f);
+
+    // ---- 8. Precision Upper Eyeliner (6 lash pts + soft outer wing tip) ----
+    float lashLArr[14], lashRArr[14];
+    for (int i = 0; i < 6; ++i) {
+        float x, y;
+        pt(kLashLIds[i], x, y);
+        lashLArr[i * 2 + 0] = x * aspect;
+        lashLArr[i * 2 + 1] = y;
+        pt(kLashRIds[i], x, y);
+        lashRArr[i * 2 + 0] = x * aspect;
+        lashRArr[i * 2 + 1] = y;
+    }
+    // Outer wing tip extends 14% of eye width outward & subtly upward
+    auto addWing = [&](float arr[14], float eyeW) {
+        const float dx = arr[10] - arr[0];
+        const float dy = arr[11] - arr[1];
+        const float len = std::max(0.005f, std::hypot(dx, dy));
+        const float ux = dx / len, uy = dy / len;
+        arr[12] = arr[10] + ux * (eyeW * 0.22f) - downX * (eyeW * 0.08f);
+        arr[13] = arr[11] + uy * (eyeW * 0.22f) - downY * (eyeW * 0.08f);
+    };
+    addWing(lashLArr, eyeLArr[2]);
+    addWing(lashRArr, eyeRArr[2]);
+    const float linerWidth = std::max(0.0016f, iod * 0.017f);
+
+    // ---- 9. Aegyo-Sal (Lying Silkworm highlight pillow + lower shadow crease) ----
+    float aegyoHiL[4], aegyoHiR[4], aegyoShL[4], aegyoShR[4];
+    float bLx, bLy, bRx, bRy;
+    pt(145, bLx, bLy);
+    pt(374, bRx, bRy);
+    aegyoHiL[0] = bLx * aspect + downX * (eyeLArr[2] * 0.24f);
+    aegyoHiL[1] = bLy + downY * (eyeLArr[2] * 0.24f);
+    aegyoHiL[2] = eyeLArr[2] * 0.82f;
+    aegyoHiL[3] = std::max(0.0035f, eyeLArr[2] * 0.20f);
+    aegyoHiR[0] = bRx * aspect + downX * (eyeRArr[2] * 0.24f);
+    aegyoHiR[1] = bRy + downY * (eyeRArr[2] * 0.24f);
+    aegyoHiR[2] = eyeRArr[2] * 0.82f;
+    aegyoHiR[3] = std::max(0.0035f, eyeRArr[2] * 0.20f);
+
+    aegyoShL[0] = bLx * aspect + downX * (eyeLArr[2] * 0.44f);
+    aegyoShL[1] = bLy + downY * (eyeLArr[2] * 0.44f);
+    aegyoShL[2] = eyeLArr[2] * 0.78f;
+    aegyoShL[3] = std::max(0.0028f, eyeLArr[2] * 0.12f);
+    aegyoShR[0] = bRx * aspect + downX * (eyeRArr[2] * 0.44f);
+    aegyoShR[1] = bRy + downY * (eyeRArr[2] * 0.44f);
+    aegyoShR[2] = eyeRArr[2] * 0.78f;
+    aegyoShR[3] = std::max(0.0028f, eyeRArr[2] * 0.12f);
+
+    // Combined eye zone AABB in UV for fast fragment reject
+    const float ePadX = std::max(eyeLArr[2], eyeRArr[2]) * 1.9f / aspect;
+    const float ePadY = std::max(eyeLArr[2], eyeRArr[2]) * 1.4f;
+    const float eMinX = std::min(eyeLArr[0], eyeRArr[0]) / aspect - ePadX;
+    const float eMaxX = std::max(eyeLArr[0], eyeRArr[0]) / aspect + ePadX;
+    const float eMinY = std::min(eyeLArr[1], eyeRArr[1]) - ePadY;
+    const float eMaxY = std::max(eyeLArr[1], eyeRArr[1]) + ePadY;
 
     const LipShade& shade = GetLipShade(p.lipShade);
     const LipShade& esShade = GetEyeshadowShade(p.eyeshadowShade);
+    const LipShade& brShade = GetBrowColor(p.browColor);
+    const LipShade& ctShade = GetContactShade(p.contactShade);
 
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
         gpupixel::GPUPixelGLProgram* prog = filter_->GetGlProgram();
@@ -622,6 +935,7 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
         prog->SetUniformValue("aspect", aspect);
         prog->SetUniformValue("weight", lm.weight);
         prog->SetUniformValue("lipstick", p.lipstick);
+        prog->SetUniformValue("lipFinish", p.lipFinish);
         prog->SetUniformValue("whitenTeeth", p.whitenTeeth);
         prog->SetUniformValue("lipR", shade.r);
         prog->SetUniformValue("lipG", shade.g);
@@ -629,17 +943,31 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
         prog->SetUniformValue("mouthOpen", mouthOpen);
         prog->SetUniformValue("lipFeather", lipFeather);
         prog->SetUniformValue("lipBox", minX - padX, minY - padY, maxX + padX, maxY + padY);
+        prog->SetUniformValue("lipGlossCenter", gpupixel::Vector2(glossX, glossY));
         prog->SetUniformValue("outerLip", outerArr, 40);
         prog->SetUniformValue("innerLip", innerArr, 24);
         prog->SetUniformValue("blusher", p.blusher);
+        prog->SetUniformValue("blushNose", blushNose);
         prog->SetUniformValue("blushR", blushR);
         prog->SetUniformValue("blushG", blushG);
         prog->SetUniformValue("blushB", blushB);
         prog->SetUniformValue("cheekL", cLArr[0], cLArr[1], cLArr[2], cLArr[3]);
         prog->SetUniformValue("cheekR", cRArr[0], cRArr[1], cRArr[2], cRArr[3]);
+        prog->SetUniformValue("cheekNose", cNoseArr[0], cNoseArr[1], cNoseArr[2], cNoseArr[3]);
         prog->SetUniformValue("cheekAngleL", cAngL);
         prog->SetUniformValue("cheekAngleR", cAngR);
+        prog->SetUniformValue("contour", p.contour);
+        prog->SetUniformValue("noseShadeL", noseShL[0], noseShL[1], noseShL[2], noseShL[3]);
+        prog->SetUniformValue("noseShadeR", noseShR[0], noseShR[1], noseShR[2], noseShR[3]);
+        prog->SetUniformValue("noseHi", noseHiArr[0], noseHiArr[1], noseHiArr[2], noseHiArr[3]);
+        prog->SetUniformValue("cheekContL", chContL[0], chContL[1], chContL[2], chContL[3]);
+        prog->SetUniformValue("cheekContR", chContR[0], chContR[1], chContR[2], chContR[3]);
+        prog->SetUniformValue("noseAngle", noseAng);
         prog->SetUniformValue("brightEye", p.brightEye);
+        prog->SetUniformValue("contactLens", p.contactLens);
+        prog->SetUniformValue("contactR", ctShade.r);
+        prog->SetUniformValue("contactG", ctShade.g);
+        prog->SetUniformValue("contactB", ctShade.b);
         prog->SetUniformValue("eyeL", eyeLArr[0], eyeLArr[1], eyeLArr[2], eyeLArr[3]);
         prog->SetUniformValue("eyeR", eyeRArr[0], eyeRArr[1], eyeRArr[2], eyeRArr[3]);
         prog->SetUniformValue("eyeAngleL", eyeAngL);
@@ -655,6 +983,9 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
         prog->SetUniformValue("nlAngleL", nlAngL);
         prog->SetUniformValue("nlAngleR", nlAngR);
         prog->SetUniformValue("eyebrow", p.eyebrow);
+        prog->SetUniformValue("browRCol", brShade.r);
+        prog->SetUniformValue("browGCol", brShade.g);
+        prog->SetUniformValue("browBCol", brShade.b);
         prog->SetUniformValue("browFeather", browFeather);
         prog->SetUniformValue("browBox", bMinX - bPadX, bMinY - bPadY, bMaxX + bPadX,
                               bMaxY + bPadY);
@@ -666,5 +997,18 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
         prog->SetUniformValue("esB", esShade.b);
         prog->SetUniformValue("esL", esLArr[0], esLArr[1], esLArr[2], esLArr[3]);
         prog->SetUniformValue("esR_el", esRArr[0], esRArr[1], esRArr[2], esRArr[3]);
+        prog->SetUniformValue("esOutL", esOutLArr[0], esOutLArr[1], esOutLArr[2], esOutLArr[3]);
+        prog->SetUniformValue("esOutR", esOutRArr[0], esOutRArr[1], esOutRArr[2], esOutRArr[3]);
+        prog->SetUniformValue("eyeliner", p.eyeliner);
+        prog->SetUniformValue("linerDark", p.eyelinerColor == 1 ? 1.0f : 0.0f);
+        prog->SetUniformValue("linerWidth", linerWidth);
+        prog->SetUniformValue("eyeBox", eMinX, eMinY, eMaxX, eMaxY);
+        prog->SetUniformValue("lashL", lashLArr, 14);
+        prog->SetUniformValue("lashR", lashRArr, 14);
+        prog->SetUniformValue("aegyoSal", p.aegyoSal);
+        prog->SetUniformValue("aegyoHiL", aegyoHiL[0], aegyoHiL[1], aegyoHiL[2], aegyoHiL[3]);
+        prog->SetUniformValue("aegyoHiR", aegyoHiR[0], aegyoHiR[1], aegyoHiR[2], aegyoHiR[3]);
+        prog->SetUniformValue("aegyoShL", aegyoShL[0], aegyoShL[1], aegyoShL[2], aegyoShL[3]);
+        prog->SetUniformValue("aegyoShR", aegyoShR[0], aegyoShR[1], aegyoShR[2], aegyoShR[3]);
     });
 }
