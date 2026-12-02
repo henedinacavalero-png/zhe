@@ -59,6 +59,16 @@ inline float SmoothStep01(float t) {
     return t * t * (3.0f - 2.0f * t);
 }
 
+// Gentle progressive response curve (lipstick-grade micro-adjustment feel):
+// Delicate, non-twitchy fine control across 0..50%, smoothly reaching a
+// natural, identity-preserving ceiling at 100%.
+inline float SoftCurve(float x) {
+    const float a = std::fabs(x);
+    if (a < 1e-5f) return 0.0f;
+    const float s = 0.50f * a + 0.50f * std::pow(a, 1.85f);
+    return x < 0.0f ? -s : s;
+}
+
 struct Vec2 {
     float x = 0.0f;
     float y = 0.0f;
@@ -299,75 +309,83 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
 
     // ===================================================================
     // 1. 比例 (PROPORTION): 头包脸 / 高颅顶 / 宽颅顶(L/R) / 中庭 / 人中 / 下庭
+    //    All gains calibrated to natural broadcast-grade micro-sculpting
+    //    (~35-40% ceiling + SoftCurve progressive response: clearly visible
+    //    enhancement while preserving 100% of the speaker's natural identity).
     // ===================================================================
     const Vec2 faceCenter = (pFhC + pChin) * 0.5f;
-    // 头包脸: subtly shrink inner face while gently puffing outer crown/hair silhouette
+    // 头包脸: subtly refine inner face while gently puffing outer crown/hair silhouette
     if (p.headShrink > 0.002f) {
-        const float s = ClampF(p.headShrink, 0.0f, 1.0f) * wt;
-        addScale(faceCenter + axisD * (faceH * 0.05f), -0.095f * s, -0.055f * s,
+        const float s = SoftCurve(ClampF(p.headShrink, 0.0f, 1.0f)) * wt;
+        addScale(faceCenter + axisD * (faceH * 0.05f), -0.036f * s, -0.020f * s,
                  faceW * 0.62f, faceH * 0.62f);
         const Vec2 crownTop = pFhC - axisD * (faceH * 0.22f);
-        addPull(crownTop, axisD * (-0.085f * faceH * s), faceW * 0.72f, faceH * 0.34f);
+        addPull(crownTop, axisD * (-0.032f * faceH * s), faceW * 0.72f, faceH * 0.34f);
         addPull(pFhC - axisR * (faceW * 0.48f) - axisD * (faceH * 0.06f),
-                axisR * (-0.065f * faceW * s), faceW * 0.38f, faceH * 0.42f);
+                axisR * (-0.026f * faceW * s), faceW * 0.38f, faceH * 0.42f);
         addPull(pFhC + axisR * (faceW * 0.48f) - axisD * (faceH * 0.06f),
-                axisR * (+0.065f * faceW * s), faceW * 0.38f, faceH * 0.42f);
+                axisR * (+0.026f * faceW * s), faceW * 0.38f, faceH * 0.42f);
     }
 
     // 高颅顶: lift hair/crown region above hairline (pt 10 / 109 / 338)
     if (std::fabs(p.crownHeight) > 0.002f) {
-        const float s = ClampF(p.crownHeight, -1.0f, 1.0f) * wt;
+        const float s = SoftCurve(ClampF(p.crownHeight, -1.0f, 1.0f)) * wt;
         const Vec2 crownC = pFhC - axisD * (faceH * 0.24f);
         const Vec2 crownL = pt(109) - axisD * (faceH * 0.20f) - axisR * (faceW * 0.08f);
         const Vec2 crownR = pt(338) - axisD * (faceH * 0.20f) + axisR * (faceW * 0.08f);
-        addPull(crownC, axisD * (-0.14f * faceH * s), faceW * 0.62f, faceH * 0.36f);
-        addPull(crownL, axisD * (-0.10f * faceH * s), faceW * 0.42f, faceH * 0.30f);
-        addPull(crownR, axisD * (-0.10f * faceH * s), faceW * 0.42f, faceH * 0.30f);
+        addPull(crownC, axisD * (-0.052f * faceH * s), faceW * 0.62f, faceH * 0.36f);
+        addPull(crownL, axisD * (-0.036f * faceH * s), faceW * 0.42f, faceH * 0.30f);
+        addPull(crownR, axisD * (-0.036f * faceH * s), faceW * 0.42f, faceH * 0.30f);
     }
 
     // 宽颅顶 (+ 左/右独立): expand/narrow upper-head temporal hair volume
     {
-        const float kwL = ClampF(p.crownWidth + p.crownWidthL, -1.5f, 1.5f) * wt;
-        const float kwR = ClampF(p.crownWidth + p.crownWidthR, -1.5f, 1.5f) * wt;
+        const float kwL = ClampF(SoftCurve(ClampF(p.crownWidth, -1.0f, 1.0f)) +
+                                     0.65f * SoftCurve(ClampF(p.crownWidthL, -1.0f, 1.0f)),
+                                 -1.4f, 1.4f) *
+                          wt;
+        const float kwR = ClampF(SoftCurve(ClampF(p.crownWidth, -1.0f, 1.0f)) +
+                                     0.65f * SoftCurve(ClampF(p.crownWidthR, -1.0f, 1.0f)),
+                                 -1.4f, 1.4f) *
+                          wt;
         if (std::fabs(kwL) > 0.002f) {
             const Vec2 cL = pt(127) - axisD * (faceH * 0.22f) - axisR * (faceW * 0.10f);
-            addPull(cL, axisR * (-0.11f * faceW * kwL), faceW * 0.40f, faceH * 0.44f);
+            addPull(cL, axisR * (-0.042f * faceW * kwL), faceW * 0.40f, faceH * 0.44f);
         }
         if (std::fabs(kwR) > 0.002f) {
             const Vec2 cR = pt(356) - axisD * (faceH * 0.22f) + axisR * (faceW * 0.10f);
-            addPull(cR, axisR * (+0.11f * faceW * kwR), faceW * 0.40f, faceH * 0.44f);
+            addPull(cR, axisR * (+0.042f * faceW * kwR), faceW * 0.40f, faceH * 0.44f);
         }
     }
 
     // 中庭 (Mid-face vertical length: shorten <0 / lengthen >0)
     if (std::fabs(p.midFace) > 0.002f) {
-        const float s = ClampF(p.midFace, -1.0f, 1.0f) * wt;
+        const float s = SoftCurve(ClampF(p.midFace, -1.0f, 1.0f)) * wt;
         const Vec2 midC = (pGlab + pNoseBase) * 0.5f;
-        addScale(midC, 0.0f, 0.12f * s, faceW * 0.52f, faceH * 0.28f);
+        addScale(midC, 0.0f, 0.046f * s, faceW * 0.52f, faceH * 0.28f);
     }
 
     // 人中 (Philtrum length between nose base pt 2 and upper lip pt 0)
     if (std::fabs(p.philtrum) > 0.002f) {
-        const float s = ClampF(p.philtrum, -1.0f, 1.0f) * wt;
+        const float s = SoftCurve(ClampF(p.philtrum, -1.0f, 1.0f)) * wt;
         const Vec2 philC = (pNoseBase + pt(0)) * 0.5f;
-        // Positive lengthens philtrum (pushes mouth slightly down); negative shortens (lifts lip)
-        addPull(pt(0), axisD * (0.045f * faceH * s), faceW * 0.28f, faceH * 0.14f);
-        addScale(philC, 0.0f, 0.14f * s, faceW * 0.24f, faceH * 0.10f);
+        addPull(pt(0), axisD * (0.016f * faceH * s), faceW * 0.28f, faceH * 0.14f);
+        addScale(philC, 0.0f, 0.050f * s, faceW * 0.24f, faceH * 0.10f);
     }
 
     // 下庭 (Lower-face length: nose base -> chin)
     if (std::fabs(p.lowerFace) > 0.002f) {
-        const float s = ClampF(p.lowerFace, -1.0f, 1.0f) * wt;
+        const float s = SoftCurve(ClampF(p.lowerFace, -1.0f, 1.0f)) * wt;
         const Vec2 lowC = (pNoseBase + pChin) * 0.5f + axisD * (faceH * 0.04f);
-        addScale(lowC, 0.0f, 0.13f * s, faceW * 0.50f, faceH * 0.30f);
+        addScale(lowC, 0.0f, 0.048f * s, faceW * 0.50f, faceH * 0.30f);
     }
 
     // ===================================================================
     // 2. 脸型 (FACE SHAPE): 瘦脸 / V脸 / 窄脸 / 颧骨(L/R) / 下颌骨(L/R) / 下巴 / 发际线
     // ===================================================================
-    // 瘦脸 (Full cheek-to-jaw contour sculpt — released YY-grade range!)
+    // 瘦脸 (Full cheek-to-jaw contour sculpt)
     if (p.slimFace > 0.002f) {
-        const float s = ClampF(p.slimFace, 0.0f, 1.0f) * wt;
+        const float s = SoftCurve(ClampF(p.slimFace, 0.0f, 1.0f)) * wt;
         static const int kSlimSrc[8] = {58, 288, 172, 397, 136, 365, 150, 379};
         static const int kSlimDst[8] = {2, 2, 0, 0, 17, 17, 175, 175};
         static const float kSlimGain[8] = {0.88f, 0.88f, 1.05f, 1.05f, 0.96f, 0.96f, 0.76f, 0.76f};
@@ -377,13 +395,13 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
             const Vec2 v = dst - src;
             const float hw = std::max(0.02f, Len(v));
             const Vec2 c = src + v * 0.14f;
-            addPull(c, v * (0.145f * s * kSlimGain[i]), hw * 0.62f * gMul, hw * 0.58f);
+            addPull(c, v * (0.055f * s * kSlimGain[i]), hw * 0.62f * gMul, hw * 0.58f);
         }
     }
 
     // V 脸 (Focused lower jaw + tapered chin V-line)
     if (p.vFace > 0.002f) {
-        const float s = ClampF(p.vFace, 0.0f, 1.0f) * wt;
+        const float s = SoftCurve(ClampF(p.vFace, 0.0f, 1.0f)) * wt;
         static const int kVSrc[4] = {136, 365, 150, 379};
         static const int kVDst[4] = {17, 17, 152, 152};
         for (int i = 0; i < 4; ++i) {
@@ -391,65 +409,77 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
             const Vec2 dst = pt(kVDst[i]);
             const Vec2 v = dst - src;
             const float hw = std::max(0.02f, Len(v));
-            addPull(src + v * 0.10f, v * (0.16f * s), hw * 0.58f, hw * 0.52f);
+            addPull(src + v * 0.10f, v * (0.058f * s), hw * 0.58f, hw * 0.52f);
         }
-        addPull(pChin, axisD * (0.045f * faceH * s), faceW * 0.28f, faceH * 0.20f);
+        addPull(pChin, axisD * (0.016f * faceH * s), faceW * 0.28f, faceH * 0.20f);
     }
 
     // 窄脸 (Horizontal slimming across whole face width)
     if (p.narrowFace > 0.002f) {
-        const float s = ClampF(p.narrowFace, 0.0f, 1.0f) * wt;
-        addScale(faceCenter + axisD * (faceH * 0.06f), -0.14f * s, 0.0f,
+        const float s = SoftCurve(ClampF(p.narrowFace, 0.0f, 1.0f)) * wt;
+        addScale(faceCenter + axisD * (faceH * 0.06f), -0.052f * s, 0.0f,
                  faceW * 0.68f * gMul, faceH * 0.60f);
     }
 
     // 瘦颧骨 (+ 左/右独立: pt 234/93 left, pt 454/323 right)
     {
-        const float cL = ClampF(p.cheekbone + p.cheekboneL, -1.5f, 1.5f) * wt;
-        const float cR = ClampF(p.cheekbone + p.cheekboneR, -1.5f, 1.5f) * wt;
+        const float cL = ClampF(SoftCurve(ClampF(p.cheekbone, -1.0f, 1.0f)) +
+                                    0.65f * SoftCurve(ClampF(p.cheekboneL, -1.0f, 1.0f)),
+                                -1.4f, 1.4f) *
+                         wt;
+        const float cR = ClampF(SoftCurve(ClampF(p.cheekbone, -1.0f, 1.0f)) +
+                                    0.65f * SoftCurve(ClampF(p.cheekboneR, -1.0f, 1.0f)),
+                                -1.4f, 1.4f) *
+                         wt;
         if (std::fabs(cL) > 0.002f) {
             const Vec2 pL = (pt(234) + pt(93)) * 0.5f;
             const Vec2 v = pNoseTip - pL;
             const float hw = std::max(0.02f, Len(v));
-            addPull(pL + v * 0.10f, v * (0.14f * cL), hw * 0.54f * gMul, hw * 0.48f * gMul);
+            addPull(pL + v * 0.10f, v * (0.052f * cL), hw * 0.54f * gMul, hw * 0.48f * gMul);
         }
         if (std::fabs(cR) > 0.002f) {
             const Vec2 pR = (pt(454) + pt(323)) * 0.5f;
             const Vec2 v = pNoseTip - pR;
             const float hw = std::max(0.02f, Len(v));
-            addPull(pR + v * 0.10f, v * (0.14f * cR), hw * 0.54f * gMul, hw * 0.48f * gMul);
+            addPull(pR + v * 0.10f, v * (0.052f * cR), hw * 0.54f * gMul, hw * 0.48f * gMul);
         }
     }
 
     // 瘦下颌骨 (+ 左/右独立: pt 172/136 left, pt 397/365 right)
     {
-        const float jL = ClampF(p.jawbone + p.jawboneL, -1.5f, 1.5f) * wt;
-        const float jR = ClampF(p.jawbone + p.jawboneR, -1.5f, 1.5f) * wt;
+        const float jL = ClampF(SoftCurve(ClampF(p.jawbone, -1.0f, 1.0f)) +
+                                    0.65f * SoftCurve(ClampF(p.jawboneL, -1.0f, 1.0f)),
+                                -1.4f, 1.4f) *
+                         wt;
+        const float jR = ClampF(SoftCurve(ClampF(p.jawbone, -1.0f, 1.0f)) +
+                                    0.65f * SoftCurve(ClampF(p.jawboneR, -1.0f, 1.0f)),
+                                -1.4f, 1.4f) *
+                         wt;
         if (std::fabs(jL) > 0.002f) {
             const Vec2 pL = (pt(172) + pt(136)) * 0.5f;
             const Vec2 v = pt(17) - pL;
             const float hw = std::max(0.02f, Len(v));
-            addPull(pL + v * 0.10f, v * (0.16f * jL), hw * 0.58f, hw * 0.52f);
+            addPull(pL + v * 0.10f, v * (0.058f * jL), hw * 0.58f, hw * 0.52f);
         }
         if (std::fabs(jR) > 0.002f) {
             const Vec2 pR = (pt(397) + pt(365)) * 0.5f;
             const Vec2 v = pt(17) - pR;
             const float hw = std::max(0.02f, Len(v));
-            addPull(pR + v * 0.10f, v * (0.16f * jR), hw * 0.58f, hw * 0.52f);
+            addPull(pR + v * 0.10f, v * (0.058f * jR), hw * 0.58f, hw * 0.52f);
         }
     }
 
     // 下巴长短 (-短 / +长)
     if (std::fabs(p.chin) > 0.002f) {
-        const float s = ClampF(p.chin, -1.0f, 1.0f) * wt;
-        addPull(pChin - axisD * (0.04f * faceH), axisD * (0.11f * faceH * s),
+        const float s = SoftCurve(ClampF(p.chin, -1.0f, 1.0f)) * wt;
+        addPull(pChin - axisD * (0.04f * faceH), axisD * (0.040f * faceH * s),
                 faceW * 0.36f, faceH * 0.28f);
     }
 
     // 发际线 (-低 / +高)
     if (std::fabs(p.forehead) > 0.002f) {
-        const float s = ClampF(p.forehead, -1.0f, 1.0f) * wt;
-        const Vec2 d = axisD * (-0.10f * faceH * s);
+        const float s = SoftCurve(ClampF(p.forehead, -1.0f, 1.0f)) * wt;
+        const Vec2 d = axisD * (-0.038f * faceH * s);
         addPull(pFhC, d, faceW * 0.44f, faceH * 0.26f);
         addPull(pt(109), d * 0.80f, faceW * 0.34f, faceH * 0.22f);
         addPull(pt(338), d * 0.80f, faceW * 0.34f, faceH * 0.22f);
@@ -469,14 +499,20 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
 
     // 大眼 + 眼高 + 眼宽 (anisotropic eye scaling per eye!)
     {
-        const float sL = ClampF(p.bigEye + p.bigEyeL * 0.5f, -0.5f, 1.3f) * wt;
-        const float sR = ClampF(p.bigEye + p.bigEyeR * 0.5f, -0.5f, 1.3f) * wt;
-        const float eH = ClampF(p.eyeHeight, -1.0f, 1.0f) * wt;
-        const float eW = ClampF(p.eyeWidth, -1.0f, 1.0f) * wt;
-        const float sxL = 0.24f * sL + 0.18f * eW;
-        const float syL = 0.28f * sL + 0.24f * eH;
-        const float sxR = 0.24f * sR + 0.18f * eW;
-        const float syR = 0.28f * sR + 0.24f * eH;
+        const float sL = ClampF(SoftCurve(ClampF(p.bigEye, 0.0f, 1.0f)) +
+                                    0.45f * SoftCurve(ClampF(p.bigEyeL, -1.0f, 1.0f)),
+                                -0.45f, 1.25f) *
+                         wt;
+        const float sR = ClampF(SoftCurve(ClampF(p.bigEye, 0.0f, 1.0f)) +
+                                    0.45f * SoftCurve(ClampF(p.bigEyeR, -1.0f, 1.0f)),
+                                -0.45f, 1.25f) *
+                         wt;
+        const float eH = SoftCurve(ClampF(p.eyeHeight, -1.0f, 1.0f)) * wt;
+        const float eW = SoftCurve(ClampF(p.eyeWidth, -1.0f, 1.0f)) * wt;
+        const float sxL = 0.095f * sL + 0.072f * eW;
+        const float syL = 0.115f * sL + 0.095f * eH;
+        const float sxR = 0.095f * sR + 0.072f * eW;
+        const float syR = 0.115f * sR + 0.095f * eH;
         if (std::fabs(sxL) > 0.002f || std::fabs(syL) > 0.002f) {
             addScale(eyeLC, sxL, syL, eyeLW * eyeRadMul, eyeLW * eyeRadMul * 0.88f);
         }
@@ -487,62 +523,80 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
 
     // 眼距 (positive widens spacing, negative narrows spacing)
     if (std::fabs(p.eyeDist) > 0.002f) {
-        const float s = ClampF(p.eyeDist, -1.0f, 1.0f) * wt;
-        addPull(eyeLC, axisR * (-0.18f * eyeLW * s), eyeLW * 1.15f * gMul, eyeLW * 0.95f * gMul);
-        addPull(eyeRC, axisR * (+0.18f * eyeRW * s), eyeRW * 1.15f * gMul, eyeRW * 0.95f * gMul);
+        const float s = SoftCurve(ClampF(p.eyeDist, -1.0f, 1.0f)) * wt;
+        addPull(eyeLC, axisR * (-0.068f * eyeLW * s), eyeLW * 1.15f * gMul, eyeLW * 0.95f * gMul);
+        addPull(eyeRC, axisR * (+0.068f * eyeRW * s), eyeRW * 1.15f * gMul, eyeRW * 0.95f * gMul);
     }
 
     // 眼位 (vertical position: positive lifts eyes up, negative lowers)
     if (std::fabs(p.eyePosY) > 0.002f) {
-        const float s = ClampF(p.eyePosY, -1.0f, 1.0f) * wt;
-        addPull(eyeLC, axisD * (-0.18f * eyeLW * s), eyeLW * 1.15f * gMul, eyeLW * 1.05f * gMul);
-        addPull(eyeRC, axisD * (-0.18f * eyeRW * s), eyeRW * 1.15f * gMul, eyeRW * 1.05f * gMul);
+        const float s = SoftCurve(ClampF(p.eyePosY, -1.0f, 1.0f)) * wt;
+        addPull(eyeLC, axisD * (-0.065f * eyeLW * s), eyeLW * 1.15f * gMul, eyeLW * 1.05f * gMul);
+        addPull(eyeRC, axisD * (-0.065f * eyeRW * s), eyeRW * 1.15f * gMul, eyeRW * 1.05f * gMul);
     }
 
     // 内眼角 (L/R: positive opens inner corner toward nose bridge)
     {
-        const float inL = ClampF(p.innerCorner + p.innerCornerL, -1.5f, 1.5f) * wt;
-        const float inR = ClampF(p.innerCorner + p.innerCornerR, -1.5f, 1.5f) * wt;
+        const float inL = ClampF(SoftCurve(ClampF(p.innerCorner, -1.0f, 1.0f)) +
+                                     0.65f * SoftCurve(ClampF(p.innerCornerL, -1.0f, 1.0f)),
+                                 -1.4f, 1.4f) *
+                          wt;
+        const float inR = ClampF(SoftCurve(ClampF(p.innerCorner, -1.0f, 1.0f)) +
+                                     0.65f * SoftCurve(ClampF(p.innerCornerR, -1.0f, 1.0f)),
+                                 -1.4f, 1.4f) *
+                          wt;
         if (std::fabs(inL) > 0.002f) {
-            addPull(eL_in, axisR * (+0.18f * eyeLW * inL), eyeLW * 0.48f, eyeLW * 0.44f);
+            addPull(eL_in, axisR * (+0.068f * eyeLW * inL), eyeLW * 0.48f, eyeLW * 0.44f);
         }
         if (std::fabs(inR) > 0.002f) {
-            addPull(eR_in, axisR * (-0.18f * eyeRW * inR), eyeRW * 0.48f, eyeRW * 0.44f);
+            addPull(eR_in, axisR * (-0.068f * eyeRW * inR), eyeRW * 0.48f, eyeRW * 0.44f);
         }
     }
 
     // 外眼角 (L/R: positive pulls outer corner outward & subtly up)
     {
-        const float outL = ClampF(p.outerCorner + p.outerCornerL, -1.5f, 1.5f) * wt;
-        const float outR = ClampF(p.outerCorner + p.outerCornerR, -1.5f, 1.5f) * wt;
+        const float outL = ClampF(SoftCurve(ClampF(p.outerCorner, -1.0f, 1.0f)) +
+                                      0.65f * SoftCurve(ClampF(p.outerCornerL, -1.0f, 1.0f)),
+                                  -1.4f, 1.4f) *
+                           wt;
+        const float outR = ClampF(SoftCurve(ClampF(p.outerCorner, -1.0f, 1.0f)) +
+                                      0.65f * SoftCurve(ClampF(p.outerCornerR, -1.0f, 1.0f)),
+                                  -1.4f, 1.4f) *
+                           wt;
         if (std::fabs(outL) > 0.002f) {
-            addPull(eL_out, axisR * (-0.20f * eyeLW * outL) - axisD * (0.04f * eyeLW * outL),
+            addPull(eL_out, axisR * (-0.076f * eyeLW * outL) - axisD * (0.016f * eyeLW * outL),
                     eyeLW * 0.56f * gMul, eyeLW * 0.50f * gMul);
         }
         if (std::fabs(outR) > 0.002f) {
-            addPull(eR_out, axisR * (+0.20f * eyeRW * outR) - axisD * (0.04f * eyeRW * outR),
+            addPull(eR_out, axisR * (+0.076f * eyeRW * outR) - axisD * (0.016f * eyeRW * outR),
                     eyeRW * 0.56f * gMul, eyeRW * 0.50f * gMul);
         }
     }
 
     // 眼倾斜 (positive tilts outer corners upward -> cat-eye; negative -> puppy-eye)
     if (std::fabs(p.eyeTilt) > 0.002f) {
-        const float s = ClampF(p.eyeTilt, -1.0f, 1.0f) * wt;
-        addRotate(eyeLC, +0.20f * s, eyeLW * 0.96f * gMul);
-        addRotate(eyeRC, -0.20f * s, eyeRW * 0.96f * gMul);
+        const float s = SoftCurve(ClampF(p.eyeTilt, -1.0f, 1.0f)) * wt;
+        addRotate(eyeLC, +0.075f * s, eyeLW * 0.96f * gMul);
+        addRotate(eyeRC, -0.075f * s, eyeRW * 0.96f * gMul);
     }
 
     // 眼睑下至 (L/R: positive gently lowers outer lower eyelid for bigger soft eyes)
     {
-        const float llL = ClampF(p.lowerLid + p.lowerLidL, -1.5f, 1.5f) * wt;
-        const float llR = ClampF(p.lowerLid + p.lowerLidR, -1.5f, 1.5f) * wt;
+        const float llL = ClampF(SoftCurve(ClampF(p.lowerLid, -1.0f, 1.0f)) +
+                                     0.65f * SoftCurve(ClampF(p.lowerLidL, -1.0f, 1.0f)),
+                                 -1.4f, 1.4f) *
+                          wt;
+        const float llR = ClampF(SoftCurve(ClampF(p.lowerLid, -1.0f, 1.0f)) +
+                                     0.65f * SoftCurve(ClampF(p.lowerLidR, -1.0f, 1.0f)),
+                                 -1.4f, 1.4f) *
+                          wt;
         if (std::fabs(llL) > 0.002f) {
             const Vec2 pLL = (pt(144) + pt(145)) * 0.5f;
-            addPull(pLL, axisD * (+0.16f * eyeLW * llL), eyeLW * 0.50f, eyeLW * 0.42f);
+            addPull(pLL, axisD * (+0.062f * eyeLW * llL), eyeLW * 0.50f, eyeLW * 0.42f);
         }
         if (std::fabs(llR) > 0.002f) {
             const Vec2 pLR = (pt(373) + pt(374)) * 0.5f;
-            addPull(pLR, axisD * (+0.16f * eyeRW * llR), eyeRW * 0.50f, eyeRW * 0.42f);
+            addPull(pLR, axisD * (+0.062f * eyeRW * llR), eyeRW * 0.50f, eyeRW * 0.42f);
         }
     }
 
@@ -555,43 +609,47 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
 
     // 瘦鼻 + 瘦鼻翼(L/R)
     {
-        const float wL = ClampF(p.noseSlim + p.noseWing + p.noseWingL, -1.2f, 1.8f) * wt;
-        const float wR = ClampF(p.noseSlim + p.noseWing + p.noseWingR, -1.2f, 1.8f) * wt;
+        const float baseN = SoftCurve(ClampF(p.noseSlim, 0.0f, 1.0f)) +
+                            SoftCurve(ClampF(p.noseWing, -1.0f, 1.0f));
+        const float wL =
+            ClampF(baseN + 0.65f * SoftCurve(ClampF(p.noseWingL, -1.0f, 1.0f)), -1.1f, 1.5f) * wt;
+        const float wR =
+            ClampF(baseN + 0.65f * SoftCurve(ClampF(p.noseWingR, -1.0f, 1.0f)), -1.1f, 1.5f) * wt;
         if (std::fabs(wL) > 0.002f) {
             const Vec2 v = pNoseBase - nWingL;
-            addPull(nWingL + v * 0.08f, v * (0.20f * wL), noseW * 0.65f, noseW * 0.58f);
+            addPull(nWingL + v * 0.08f, v * (0.075f * wL), noseW * 0.65f, noseW * 0.58f);
         }
         if (std::fabs(wR) > 0.002f) {
             const Vec2 v = pNoseBase - nWingR;
-            addPull(nWingR + v * 0.08f, v * (0.20f * wR), noseW * 0.65f, noseW * 0.58f);
+            addPull(nWingR + v * 0.08f, v * (0.075f * wR), noseW * 0.65f, noseW * 0.58f);
         }
     }
 
     // 窄鼻梁 (narrows bridge sides pt 198 / 420 toward pt 6 / 197)
     if (std::fabs(p.noseBridge) > 0.002f) {
-        const float s = ClampF(p.noseBridge, -1.0f, 1.0f) * wt;
+        const float s = SoftCurve(ClampF(p.noseBridge, -1.0f, 1.0f)) * wt;
         const Vec2 bL = pt(198), bR = pt(420), bC = pt(197);
-        addPull(bL, (bC - bL) * (0.22f * s), noseW * 0.52f, faceH * 0.16f);
-        addPull(bR, (bC - bR) * (0.22f * s), noseW * 0.52f, faceH * 0.16f);
+        addPull(bL, (bC - bL) * (0.082f * s), noseW * 0.52f, faceH * 0.16f);
+        addPull(bR, (bC - bR) * (0.082f * s), noseW * 0.52f, faceH * 0.16f);
     }
 
     // 鼻尖 (positive refines/sharpens tip slightly; negative widens)
     if (std::fabs(p.noseTip) > 0.002f) {
-        const float s = ClampF(p.noseTip, -1.0f, 1.0f) * wt;
-        addScale(pNoseTip, -0.22f * s, -0.14f * s, noseW * 0.56f, noseW * 0.52f);
+        const float s = SoftCurve(ClampF(p.noseTip, -1.0f, 1.0f)) * wt;
+        addScale(pNoseTip, -0.082f * s, -0.052f * s, noseW * 0.56f, noseW * 0.52f);
     }
 
     // 正鼻 (horizontal correction of nose center)
     if (std::fabs(p.noseShiftX) > 0.002f) {
-        const float s = ClampF(p.noseShiftX, -1.0f, 1.0f) * wt;
+        const float s = SoftCurve(ClampF(p.noseShiftX, -1.0f, 1.0f)) * wt;
         const Vec2 nMid = (nBridge + pNoseTip) * 0.5f;
-        addPull(nMid, axisR * (0.14f * noseW * s), noseW * 0.95f, faceH * 0.26f);
+        addPull(nMid, axisR * (0.052f * noseW * s), noseW * 0.95f, faceH * 0.26f);
     }
 
     // 鼻位 (vertical position: positive raises nose shorter; negative lowers longer)
     if (std::fabs(p.nosePosY) > 0.002f) {
-        const float s = ClampF(p.nosePosY, -1.0f, 1.0f) * wt;
-        addPull(pNoseTip, axisD * (-0.065f * faceH * s), noseW * 0.95f, faceH * 0.22f);
+        const float s = SoftCurve(ClampF(p.nosePosY, -1.0f, 1.0f)) * wt;
+        addPull(pNoseTip, axisD * (-0.025f * faceH * s), noseW * 0.95f, faceH * 0.22f);
     }
 
     // ===================================================================
@@ -604,49 +662,55 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
 
     // 嘴巴大小 (overall width & height)
     if (std::fabs(p.mouthSize) > 0.002f) {
-        const float s = ClampF(p.mouthSize, -1.0f, 1.0f) * wt;
-        addScale(mouthC, 0.22f * s, 0.16f * s, mouthW * 0.85f, mouthH * 1.45f);
+        const float s = SoftCurve(ClampF(p.mouthSize, -1.0f, 1.0f)) * wt;
+        addScale(mouthC, 0.082f * s, 0.062f * s, mouthW * 0.85f, mouthH * 1.45f);
     }
 
     // 丰唇 (+ 上唇 / 下唇独立)
     {
-        const float up = ClampF(p.lipPlump + p.lipPlumpUpper, -1.5f, 1.5f) * wt;
-        const float lo = ClampF(p.lipPlump + p.lipPlumpLower, -1.5f, 1.5f) * wt;
+        const float up = ClampF(SoftCurve(ClampF(p.lipPlump, -1.0f, 1.0f)) +
+                                    0.65f * SoftCurve(ClampF(p.lipPlumpUpper, -1.0f, 1.0f)),
+                                -1.4f, 1.4f) *
+                         wt;
+        const float lo = ClampF(SoftCurve(ClampF(p.lipPlump, -1.0f, 1.0f)) +
+                                    0.65f * SoftCurve(ClampF(p.lipPlumpLower, -1.0f, 1.0f)),
+                                -1.4f, 1.4f) *
+                         wt;
         if (std::fabs(up) > 0.002f) {
             const Vec2 uC = (mTop + pt(13)) * 0.5f;
-            addScale(uC, 0.0f, 0.28f * up, mouthW * 0.56f, mouthH * 0.72f);
+            addScale(uC, 0.0f, 0.105f * up, mouthW * 0.56f, mouthH * 0.72f);
         }
         if (std::fabs(lo) > 0.002f) {
             const Vec2 lC = (mBot + pt(14)) * 0.5f;
-            addScale(lC, 0.0f, 0.28f * lo, mouthW * 0.56f, mouthH * 0.76f);
+            addScale(lC, 0.0f, 0.105f * lo, mouthW * 0.56f, mouthH * 0.76f);
         }
     }
 
     // 微笑唇 (mouth corners lifted gently upward & slightly outward)
     if (p.smile > 0.002f) {
-        const float s = ClampF(p.smile, 0.0f, 1.0f) * wt;
-        addPull(mL, axisD * (-0.14f * mouthW * s) - axisR * (0.04f * mouthW * s),
+        const float s = SoftCurve(ClampF(p.smile, 0.0f, 1.0f)) * wt;
+        addPull(mL, axisD * (-0.055f * mouthW * s) - axisR * (0.016f * mouthW * s),
                 mouthW * 0.36f, mouthW * 0.34f);
-        addPull(mR, axisD * (-0.14f * mouthW * s) + axisR * (0.04f * mouthW * s),
+        addPull(mR, axisD * (-0.055f * mouthW * s) + axisR * (0.016f * mouthW * s),
                 mouthW * 0.36f, mouthW * 0.34f);
     }
 
     // 嘴倾斜
     if (std::fabs(p.mouthTilt) > 0.002f) {
-        const float s = ClampF(p.mouthTilt, -1.0f, 1.0f) * wt;
-        addRotate(mouthC, 0.16f * s, mouthW * 0.88f);
+        const float s = SoftCurve(ClampF(p.mouthTilt, -1.0f, 1.0f)) * wt;
+        addRotate(mouthC, 0.060f * s, mouthW * 0.88f);
     }
 
     // 嘴平移 (horizontal correction)
     if (std::fabs(p.mouthShiftX) > 0.002f) {
-        const float s = ClampF(p.mouthShiftX, -1.0f, 1.0f) * wt;
-        addPull(mouthC, axisR * (0.12f * mouthW * s), mouthW * 0.90f, mouthH * 1.45f);
+        const float s = SoftCurve(ClampF(p.mouthShiftX, -1.0f, 1.0f)) * wt;
+        addPull(mouthC, axisR * (0.045f * mouthW * s), mouthW * 0.90f, mouthH * 1.45f);
     }
 
     // 嘴位 (vertical position: positive raises mouth, negative lowers)
     if (std::fabs(p.mouthPosY) > 0.002f) {
-        const float s = ClampF(p.mouthPosY, -1.0f, 1.0f) * wt;
-        addPull(mouthC, axisD * (-0.055f * faceH * s), mouthW * 0.92f, mouthH * 1.50f);
+        const float s = SoftCurve(ClampF(p.mouthPosY, -1.0f, 1.0f)) * wt;
+        addPull(mouthC, axisD * (-0.022f * faceH * s), mouthW * 0.92f, mouthH * 1.50f);
     }
 
     // ===================================================================
@@ -659,53 +723,65 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
 
     // 眉粗 (vertical thickening/thinning along brow arch)
     if (std::fabs(p.browThick) > 0.002f) {
-        const float s = ClampF(p.browThick, -1.0f, 1.0f) * wt;
-        addScale(bL_mid, 0.0f, 0.28f * s, browLW * 0.70f, browLW * 0.30f);
-        addScale(bR_mid, 0.0f, 0.28f * s, browRW * 0.70f, browRW * 0.30f);
+        const float s = SoftCurve(ClampF(p.browThick, -1.0f, 1.0f)) * wt;
+        addScale(bL_mid, 0.0f, 0.105f * s, browLW * 0.70f, browLW * 0.30f);
+        addScale(bR_mid, 0.0f, 0.105f * s, browRW * 0.70f, browRW * 0.30f);
     }
 
     // 眉长 (+ 左/右独立: pulls outer brow tail outward/inward)
     {
-        const float blL = ClampF(p.browLength + p.browLengthL, -1.5f, 1.5f) * wt;
-        const float blR = ClampF(p.browLength + p.browLengthR, -1.5f, 1.5f) * wt;
+        const float blL = ClampF(SoftCurve(ClampF(p.browLength, -1.0f, 1.0f)) +
+                                     0.65f * SoftCurve(ClampF(p.browLengthL, -1.0f, 1.0f)),
+                                 -1.4f, 1.4f) *
+                          wt;
+        const float blR = ClampF(SoftCurve(ClampF(p.browLength, -1.0f, 1.0f)) +
+                                     0.65f * SoftCurve(ClampF(p.browLengthR, -1.0f, 1.0f)),
+                                 -1.4f, 1.4f) *
+                          wt;
         if (std::fabs(blL) > 0.002f) {
-            addPull(bL_out, axisR * (-0.18f * browLW * blL), browLW * 0.50f, browLW * 0.34f);
+            addPull(bL_out, axisR * (-0.068f * browLW * blL), browLW * 0.50f, browLW * 0.34f);
         }
         if (std::fabs(blR) > 0.002f) {
-            addPull(bR_out, axisR * (+0.18f * browRW * blR), browRW * 0.50f, browRW * 0.34f);
+            addPull(bR_out, axisR * (+0.068f * browRW * blR), browRW * 0.50f, browRW * 0.34f);
         }
     }
 
     // 眉距 (positive widens gap between inner brows, negative narrows)
     if (std::fabs(p.browDist) > 0.002f) {
-        const float s = ClampF(p.browDist, -1.0f, 1.0f) * wt;
-        addPull(bL_in, axisR * (-0.18f * browLW * s), browLW * 0.52f, browLW * 0.38f);
-        addPull(bR_in, axisR * (+0.18f * browRW * s), browRW * 0.52f, browRW * 0.38f);
+        const float s = SoftCurve(ClampF(p.browDist, -1.0f, 1.0f)) * wt;
+        addPull(bL_in, axisR * (-0.068f * browLW * s), browLW * 0.52f, browLW * 0.38f);
+        addPull(bR_in, axisR * (+0.068f * browRW * s), browRW * 0.52f, browRW * 0.38f);
     }
 
     // 眉倾斜 (positive raises brow tails, negative droops)
     if (std::fabs(p.browTilt) > 0.002f) {
-        const float s = ClampF(p.browTilt, -1.0f, 1.0f) * wt;
-        addRotate(bL_mid, +0.18f * s, browLW * 0.76f);
-        addRotate(bR_mid, -0.18f * s, browRW * 0.76f);
+        const float s = SoftCurve(ClampF(p.browTilt, -1.0f, 1.0f)) * wt;
+        addRotate(bL_mid, +0.068f * s, browLW * 0.76f);
+        addRotate(bR_mid, -0.068f * s, browRW * 0.76f);
     }
 
     // 眉位 (vertical height of whole eyebrows)
     if (std::fabs(p.browPosY) > 0.002f) {
-        const float s = ClampF(p.browPosY, -1.0f, 1.0f) * wt;
-        addPull(bL_mid, axisD * (-0.16f * browLW * s), browLW * 0.76f, browLW * 0.42f);
-        addPull(bR_mid, axisD * (-0.16f * browRW * s), browRW * 0.76f, browRW * 0.42f);
+        const float s = SoftCurve(ClampF(p.browPosY, -1.0f, 1.0f)) * wt;
+        addPull(bL_mid, axisD * (-0.060f * browLW * s), browLW * 0.76f, browLW * 0.42f);
+        addPull(bR_mid, axisD * (-0.060f * browRW * s), browRW * 0.76f, browRW * 0.42f);
     }
 
     // 眉峰 (+ 左/右独立: lifts/flattens arch peak)
     {
-        const float baL = ClampF(p.browArch + p.browArchL, -1.5f, 1.5f) * wt;
-        const float baR = ClampF(p.browArch + p.browArchR, -1.5f, 1.5f) * wt;
+        const float baL = ClampF(SoftCurve(ClampF(p.browArch, -1.0f, 1.0f)) +
+                                     0.65f * SoftCurve(ClampF(p.browArchL, -1.0f, 1.0f)),
+                                 -1.4f, 1.4f) *
+                          wt;
+        const float baR = ClampF(SoftCurve(ClampF(p.browArch, -1.0f, 1.0f)) +
+                                     0.65f * SoftCurve(ClampF(p.browArchR, -1.0f, 1.0f)),
+                                 -1.4f, 1.4f) *
+                          wt;
         if (std::fabs(baL) > 0.002f) {
-            addPull(bL_mid, axisD * (-0.18f * browLW * baL), browLW * 0.44f, browLW * 0.34f);
+            addPull(bL_mid, axisD * (-0.068f * browLW * baL), browLW * 0.44f, browLW * 0.34f);
         }
         if (std::fabs(baR) > 0.002f) {
-            addPull(bR_mid, axisD * (-0.18f * browRW * baR), browRW * 0.44f, browRW * 0.34f);
+            addPull(bR_mid, axisD * (-0.068f * browRW * baR), browRW * 0.44f, browRW * 0.34f);
         }
     }
 

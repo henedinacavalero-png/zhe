@@ -791,6 +791,15 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         d->AddLine(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), col, thick * S);
         d->AddLine(ImVec2(c.x + r, c.y - r), ImVec2(c.x - r, c.y + r), col, thick * S);
     };
+    // Crisp vector circular undo/reset icon (zero font-glyph dependency)
+    auto drawResetIcon = [&](ImDrawList* d, ImVec2 c, float r, ImU32 col) {
+        d->PathArcTo(c, r, -0.45f, 3.90f, 12);
+        d->PathStroke(col, 0, 1.35f * S);
+        // Tiny arrowhead at the counter-clockwise tip (~3.90 rad, upper-left)
+        const ImVec2 tip(c.x + std::cos(3.90f) * r, c.y + std::sin(3.90f) * r);
+        d->AddLine(tip, ImVec2(tip.x + r * 0.65f, tip.y - r * 0.08f), col, 1.35f * S);
+        d->AddLine(tip, ImVec2(tip.x + r * 0.05f, tip.y + r * 0.62f), col, 1.35f * S);
+    };
     auto drawPlus = [&](ImDrawList* d, ImVec2 c, float r, ImU32 col, float thick = 1.5f) {
         d->AddLine(ImVec2(c.x - r, c.y), ImVec2(c.x + r, c.y), col, thick * S);
         d->AddLine(ImVec2(c.x, c.y - r), ImVec2(c.x, c.y + r), col, thick * S);
@@ -1813,9 +1822,10 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         const int tIdx = (ui.drawer >= 0 && ui.drawer < 10) ? ui.drawer : 0;
         textBold(ImVec2(dx, dy), colInk, 15.5f * S, titles[tIdx]);
 
-        // Per-page reset pill for all creative drawers (1..7)
+        // Per-page (or per-category in 五官整形) reset pill for all creative drawers (1..7)
         if (ui.drawer >= 1 && ui.drawer <= 7) {
-            const char* rstLbl = "重置本页";
+            const bool isSculptPage = (ui.drawer == 1 && ui.beautySubTab == 1);
+            const char* rstLbl = isSculptPage ? "重置本类" : "重置本页";
             const float rw = measureSize(fontSmall_, 11.5f * S, rstLbl).x + 18.0f * S;
             const ImVec2 rMin(dx + dw - rw, dy - 2.0f * S);
             const ImVec2 rMax(dx + dw, dy + 22.0f * S);
@@ -1823,18 +1833,47 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             dl->AddRectFilled(rMin, rMax, rhit.first ? JellyU32(theme_.tagBg) : colWhite, 6.0f * S);
             dl->AddRect(rMin, rMax, rhit.first ? colInkDim : colLine, 6.0f * S, 0, 1.0f);
             drawCentered(dl, fontSmall_, 11.5f * S, rMin, rMax, colInkDim, rstLbl);
+            if (isSculptPage && rhit.first) {
+                ImGui::SetTooltip("仅重置当前分类，不影响其他分类的精修参数");
+            }
             if (rhit.second) {
                 if (ui.drawer == 1 && ui.beautySubTab == 0) {
                     ui.params.smooth = ui.params.white = ui.params.sharpen = ui.params.ruddy =
                         ui.params.darkCircle = ui.params.nasolabial = 0.0f;
                     ui.params.skinTexture = 6.0f;
                     ui.params.muteSkin = false;
-                } else if (ui.drawer == 1 && ui.beautySubTab == 1) {
-                    ui.params.slimFace = ui.params.bigEye = ui.params.noseSlim = ui.params.chin =
-                        ui.params.smile = ui.params.forehead = 0.0f;
-                    const bool keepG = ui.params.sculpt.glassesProtect;
-                    ui.params.sculpt = FaceWarpParams{};
-                    ui.params.sculpt.glassesProtect = keepG;
+                } else if (isSculptPage) {
+                    FaceWarpParams& sc = ui.params.sculpt;
+                    if (ui.sculptTab == 0) {
+                        sc.headShrink = sc.crownHeight = sc.crownWidth = sc.crownWidthL =
+                            sc.crownWidthR = sc.midFace = sc.philtrum = sc.lowerFace = 0.0f;
+                    } else if (ui.sculptTab == 1) {
+                        ui.params.slimFace = ui.params.chin = ui.params.forehead = 0.0f;
+                        sc.slimFace = sc.chin = sc.forehead = 0.0f;
+                        sc.vFace = sc.narrowFace = sc.cheekbone = sc.cheekboneL = sc.cheekboneR =
+                            sc.jawbone = sc.jawboneL = sc.jawboneR = 0.0f;
+                    } else if (ui.sculptTab == 2) {
+                        ui.params.bigEye = 0.0f;
+                        sc.bigEye = sc.bigEyeL = sc.bigEyeR = sc.eyeHeight = sc.eyeWidth =
+                            sc.eyeDist = sc.eyePosY = sc.innerCorner = sc.innerCornerL =
+                                sc.innerCornerR = sc.outerCorner = sc.outerCornerL =
+                                    sc.outerCornerR = sc.eyeTilt = sc.lowerLid = sc.lowerLidL =
+                                        sc.lowerLidR = 0.0f;
+                    } else if (ui.sculptTab == 3) {
+                        ui.params.noseSlim = 0.0f;
+                        sc.noseSlim = sc.noseWing = sc.noseWingL = sc.noseWingR = sc.noseBridge =
+                            sc.noseTip = sc.noseShiftX = sc.nosePosY = 0.0f;
+                    } else if (ui.sculptTab == 4) {
+                        ui.params.smile = 0.0f;
+                        sc.smile = sc.mouthSize = sc.lipPlump = sc.lipPlumpUpper =
+                            sc.lipPlumpLower = sc.mouthTilt = sc.mouthShiftX = sc.mouthPosY = 0.0f;
+                    } else if (ui.sculptTab == 5) {
+                        sc.browThick = sc.browLength = sc.browLengthL = sc.browLengthR =
+                            sc.browDist = sc.browTilt = sc.browPosY = sc.browArch = sc.browArchL =
+                                sc.browArchR = 0.0f;
+                    } else {
+                        ui.params.brightEye = ui.params.whitenTeeth = 0.0f;
+                    }
                     ui.params.muteWarp = false;
                 } else if (ui.drawer == 2) {
                     ApplyMakeupPreset(0, ui.params);
@@ -1958,30 +1997,61 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             return std::make_pair(ImGui::IsItemHovered(), ImGui::IsItemClicked());
         };
 
+        static ImGuiID sliderResetHoldId = 0;
+        if (!ImGui::IsMouseDown(0)) sliderResetHoldId = 0;
+
         auto slider = [&](const char* id, const char* label, float* v, float lo, float hi,
                           const char* fmt, bool dimHint, float defaultVal = 0.0f) {
             const float rowH = 44.0f * S;
+            const float defClamped = bwclamp(defaultVal, lo, hi);
+            const bool isMod = !dimHint && std::fabs(*v - defClamped) > 0.004f;
             char val[32];
             std::snprintf(val, sizeof(val), fmt, *v);
             cdl->AddText(fontBody_, 12.5f * S, ImVec2(cdx, cy), dimHint ? colInkDim : colInk, label);
             const float vw = measureSize(fontSmall_, 11.5f * S, val).x;
-            cdl->AddText(fontSmall_, 11.5f * S, ImVec2(cdx + cdw - vw, cy + 1.0f * S), colInkDim,
-                         val);
+            cdl->AddText(fontSmall_, 11.5f * S, ImVec2(cdx + cdw - vw, cy + 1.0f * S),
+                         isMod ? colInk : colInkDim, val);
+
+            // Inline single-item reset icon button (only shown when modified — 1 click, zero misclick)
+            if (isMod) {
+                const float rbSz = 16.0f * S;
+                const ImVec2 rbMax(cdx + cdw - vw - 6.0f * S, cy + rbSz);
+                const ImVec2 rbMin(rbMax.x - rbSz, cy);
+                char rid[48];
+                std::snprintf(rid, sizeof(rid), "%s_rst", id);
+                auto rhit = cprobe(rid, rbMin, rbMax);
+                cdl->AddRectFilled(rbMin, rbMax,
+                                   rhit.first ? colSelBg : JellyU32(theme_.pillBg), 4.0f * S);
+                if (rhit.first) {
+                    cdl->AddRect(rbMin, rbMax, colSelBorder, 4.0f * S, 0, 1.0f);
+                    ImGui::SetTooltip("点击单项恢复默认（右键滑块也可归零）");
+                }
+                drawResetIcon(cdl,
+                              ImVec2((rbMin.x + rbMax.x) * 0.5f, (rbMin.y + rbMax.y) * 0.5f),
+                              4.1f * S, rhit.first ? colInk : colInkDim);
+                if (rhit.second) {
+                    *v = defClamped;
+                }
+            }
 
             const float trackY = cy + 24.0f * S;
             const float trackX0 = cdx;
             const float trackX1 = cdx + cdw;
             ImGui::SetCursorScreenPos(ImVec2(trackX0, trackY - 8.0f * S));
             ImGui::InvisibleButton(id, ImVec2(trackX1 - trackX0, 18.0f * S));
+            const ImGuiID curId = ImGui::GetItemID();
             const bool sHov = ImGui::IsItemHovered();
             const bool sAct = ImGui::IsItemActive();
-            if (!dimHint && sHov && ImGui::IsMouseDoubleClicked(0)) {
-                *v = bwclamp(defaultVal, lo, hi);
+            if (!dimHint && sHov && ImGui::IsMouseClicked(1)) {
+                *v = defClamped;
+            } else if (!dimHint && sHov && ImGui::IsMouseDoubleClicked(0)) {
+                *v = defClamped;
+                sliderResetHoldId = curId;
             } else if (!dimHint && sHov && ImGui::GetIO().KeyCtrl &&
                        std::fabs(ImGui::GetIO().MouseWheel) > 0.01f) {
                 const float step = (hi - lo) * 0.02f * ImGui::GetIO().MouseWheel;
                 *v = bwclamp(*v + step, lo, hi);
-            } else if (sAct && !dimHint) {
+            } else if (sAct && !dimHint && sliderResetHoldId != curId) {
                 const float mxp = ImGui::GetIO().MousePos.x;
                 float t = (mxp - trackX0) / bwmax(1.0f, trackX1 - trackX0);
                 t = bwclamp(t, 0.0f, 1.0f);
@@ -2116,7 +2186,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
 
             const bool baseOn = ui.params.smooth > 0.01f || ui.params.white > 0.01f ||
                                 ui.params.sharpen > 0.01f || ui.params.ruddy > 0.01f;
-            if (accordion("##acc_skin_b", "② 基础美肤（高低频分离 · 双击复位）", &accSkinBase, baseOn)) {
+            if (accordion("##acc_skin_b", "② 基础美肤（高低频分离）", &accSkinBase, baseOn)) {
                 slider("##s_smooth", "磨皮（高低频匀肤）", &ui.params.smooth, 0.0f, 10.0f, "%.1f",
                        false, 0.0f);
                 slider("##s_skintex", "质感保留（防塑料假面）", &ui.params.skinTexture, 0.0f, 10.0f,
@@ -2193,7 +2263,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cy += tabH + 10.0f * S;
             }
 
-            // YY-style slider row with crisp numeric capsule + optional collapsible unilateral sub-card
+            // YY-style slider row with crisp numeric capsule, inline 1-click reset button,
+            // and optional collapsible unilateral sub-card
             auto yySliderRow = [&](const char* id, const char* label, float* v, float lo, float hi,
                                    float dispScale, bool subIndent, bool* expFlag = nullptr) {
                 const float x0 = subIndent ? (cdx + 10.0f * S) : cdx;
@@ -2207,6 +2278,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                              subIndent ? colInkDim : colInk, label);
 
                 // Value capsule pill (0..100 or -50..+50 integer readout)
+                const bool isMod = std::fabs(*v) > 0.004f;
                 const int dispVal = (int)std::lround((*v) * dispScale);
                 char vbuf[16];
                 if (lo < 0.0f && dispVal > 0)
@@ -2215,6 +2287,29 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     std::snprintf(vbuf, sizeof(vbuf), "%d", dispVal);
                 const ImVec2 vbMin(x0 + w0 - rightArea, cy - 1.0f * S);
                 const ImVec2 vbMax(vbMin.x + valBoxW, cy + 16.0f * S);
+
+                // Inline 1-click single-slider reset button (appears only when modified!)
+                if (isMod) {
+                    const float rbSz = 17.0f * S;
+                    const ImVec2 rbMax(vbMin.x - 4.0f * S, cy + 16.0f * S);
+                    const ImVec2 rbMin(rbMax.x - rbSz, cy - 1.0f * S);
+                    char rid[48];
+                    std::snprintf(rid, sizeof(rid), "%s_rst", id);
+                    auto rhit = cprobe(rid, rbMin, rbMax);
+                    cdl->AddRectFilled(rbMin, rbMax,
+                                       rhit.first ? colSelBg : JellyU32(theme_.pillBg), 4.0f * S);
+                    if (rhit.first) {
+                        cdl->AddRect(rbMin, rbMax, colSelBorder, 4.0f * S, 0, 1.0f);
+                        ImGui::SetTooltip("点击单项归零（右键滑块也可归零）");
+                    }
+                    drawResetIcon(cdl,
+                                  ImVec2((rbMin.x + rbMax.x) * 0.5f, (rbMin.y + rbMax.y) * 0.5f),
+                                  4.1f * S, rhit.first ? colInk : colInkDim);
+                    if (rhit.second) {
+                        *v = 0.0f;
+                    }
+                }
+
                 cdl->AddRectFilled(vbMin, vbMax,
                                    dispVal != 0 ? colSelBg : JellyU32(theme_.pillBg), 4.0f * S);
                 drawCentered(cdl, fontSmall_, 10.8f * S, vbMin, vbMax,
@@ -2244,15 +2339,19 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 const float tx1 = x0 + w0;
                 ImGui::SetCursorScreenPos(ImVec2(tx0, trackY - 8.0f * S));
                 ImGui::InvisibleButton(id, ImVec2(bwmax(1.0f, tx1 - tx0), 17.0f * S));
+                const ImGuiID curId = ImGui::GetItemID();
                 const bool sHov = ImGui::IsItemHovered();
                 const bool sAct = ImGui::IsItemActive();
-                if (sHov && ImGui::IsMouseDoubleClicked(0)) {
+                if (sHov && ImGui::IsMouseClicked(1)) {
                     *v = 0.0f;
+                } else if (sHov && ImGui::IsMouseDoubleClicked(0)) {
+                    *v = 0.0f;
+                    sliderResetHoldId = curId;
                 } else if (sHov && ImGui::GetIO().KeyCtrl &&
                            std::fabs(ImGui::GetIO().MouseWheel) > 0.01f) {
                     *v = bwclamp(*v + (hi - lo) * 0.02f * ImGui::GetIO().MouseWheel, lo, hi);
                     ui.params.muteWarp = false;
-                } else if (sAct) {
+                } else if (sAct && sliderResetHoldId != curId) {
                     const float t = bwclamp((ImGui::GetIO().MousePos.x - tx0) / bwmax(1.0f, tx1 - tx0),
                                             0.0f, 1.0f);
                     *v = lo + (hi - lo) * t;
@@ -2406,9 +2505,31 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 if (ghit.second) sc.glassesProtect = !sc.glassesProtect;
                 cy += 52.0f * S;
             }
-            cdl->AddText(fontSmall_, 10.8f * S, ImVec2(cdx, cy + 2.0f * S), colInkDim,
-                         "提示：双击滑块快速归零 · Ctrl+滚轮精细微调");
+            cdl->AddText(fontSmall_, 10.6f * S, ImVec2(cdx, cy + 2.0f * S), colInkDim,
+                         "点数值旁复位图标或右键滑块单项归零 · Ctrl+滚轮微调");
             cy += 20.0f * S;
+            const bool anySculptOn =
+                catActive[0] || catActive[1] || catActive[2] || catActive[3] || catActive[4] ||
+                catActive[5];
+            if (anySculptOn) {
+                const ImVec2 aMin(cdx, cy + 2.0f * S);
+                const ImVec2 aMax(cdx + cdw, cy + 28.0f * S);
+                auto ahit = cprobe("##sc_reset_all", aMin, aMax);
+                cdl->AddRectFilled(aMin, aMax, ahit.first ? JellyU32(theme_.tagBg) : colWhite,
+                                   6.0f * S);
+                cdl->AddRect(aMin, aMax, ahit.first ? colInkDim : colLine, 6.0f * S, 0, 1.0f);
+                drawCentered(cdl, fontSmall_, 11.5f * S, aMin, aMax, colInkDim,
+                             "全部五官整形归零");
+                if (ahit.second) {
+                    ui.params.slimFace = ui.params.bigEye = ui.params.noseSlim = ui.params.chin =
+                        ui.params.smile = ui.params.forehead = 0.0f;
+                    const bool keepG = ui.params.sculpt.glassesProtect;
+                    ui.params.sculpt = FaceWarpParams{};
+                    ui.params.sculpt.glassesProtect = keepG;
+                    ui.params.muteWarp = false;
+                }
+                cy += 34.0f * S;
+            }
         } else if (ui.drawer == 2) {
             // ---- 美妆 (Dedicated 1st-level drawer: 一键风格妆容 + 唇颊 + 眼眉与美牙) ----
             faceStatusPill("选择妆容或拖动滑块自动启用人脸追踪",
@@ -2658,7 +2779,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             const bool ltOn = ui.params.shadowLift > 0.01f || ui.params.highlightRoll > 0.01f ||
                               ui.params.faceLight > 0.01f || ui.params.softGlow > 0.01f ||
                               std::fabs(ui.params.brightness) > 0.01f;
-            if (accordion("##acc_clt", "① 光影补光（双击滑块归零）", &accColLight, ltOn)) {
+            if (accordion("##acc_clt", "① 光影补光", &accColLight, ltOn)) {
                 slider("##s_shadow", "阴影补光", &ui.params.shadowLift, 0.0f, 10.0f, "%.1f", false);
                 slider("##s_hiroll", "高光抑制（压白板）", &ui.params.highlightRoll, 0.0f, 10.0f,
                        "%.1f", false);
@@ -2678,7 +2799,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             }
         } else if (ui.drawer == 7 && ui.frameSubTab == 0) {
             // ---- 画面 -> 构图: zoom / pan / flip / rotate / 4:3 / 9:16 / preview grid ----
-            sectionHdr("数字变焦与移位（双击滑块复位）");
+            sectionHdr("数字变焦与移位");
             slider("##s_zoom", "画面缩放", &ui.params.zoom, 1.0f, 2.0f, "%.2fx", false, 1.0f);
             const bool canPan = ui.params.zoom > 1.01f;
             slider("##s_panx", "左右移位", &ui.params.panX, -1.0f, 1.0f, "%.2f", !canPan, 0.0f);
@@ -3780,8 +3901,32 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     char vbuf[24];
                     std::snprintf(vbuf, sizeof(vbuf), "%ld", info.currentValue);
                     const float vw = measureSize(fontSmall_, 11.0f * S, vbuf).x;
+                    const bool hwMod = (info.currentValue != info.defaultValue) ||
+                                       (info.canAuto && !info.autoMode);
+                    if (hwMod) {
+                        const float rbSz = 16.0f * S;
+                        const ImVec2 rbMax(rxEnd - vw - 6.0f * S, cy + rbSz);
+                        const ImVec2 rbMin(rbMax.x - rbSz, cy);
+                        char rid[32];
+                        std::snprintf(rid, sizeof(rid), "##hw_rst_%d", (int)prop);
+                        auto rhit = cprobe(rid, rbMin, rbMax);
+                        cdl->AddRectFilled(rbMin, rbMax,
+                                           rhit.first ? colSelBg : JellyU32(theme_.pillBg),
+                                           4.0f * S);
+                        if (rhit.first) {
+                            cdl->AddRect(rbMin, rbMax, colSelBorder, 4.0f * S, 0, 1.0f);
+                            ImGui::SetTooltip("点击恢复出厂默认（右键滑块也可恢复）");
+                        }
+                        drawResetIcon(cdl,
+                                      ImVec2((rbMin.x + rbMax.x) * 0.5f,
+                                             (rbMin.y + rbMax.y) * 0.5f),
+                                      4.0f * S, rhit.first ? colInk : colInkDim);
+                        if (rhit.second) {
+                            ui.props->ResetToDefault(prop);
+                        }
+                    }
                     cdl->AddText(fontSmall_, 11.0f * S, ImVec2(rxEnd - vw, cy + 1.0f * S),
-                                 colInkDim, vbuf);
+                                 hwMod ? colInk : colInkDim, vbuf);
 
                     const float trackY = cy + 25.0f * S;
                     const float tx0 = cdx, tx1 = cdx + cdw;
@@ -3789,15 +3934,19 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     std::snprintf(sid, sizeof(sid), "##hw_sl_%d", (int)prop);
                     ImGui::SetCursorScreenPos(ImVec2(tx0, trackY - 8.0f * S));
                     ImGui::InvisibleButton(sid, ImVec2(bwmax(1.0f, tx1 - tx0), 17.0f * S));
+                    const ImGuiID curId = ImGui::GetItemID();
                     const bool sHov = ImGui::IsItemHovered();
                     const bool sAct = ImGui::IsItemActive();
                     const long lo = info.minValue;
                     const long hi = (info.maxValue > lo) ? info.maxValue : (lo + 1);
                     const long step = info.step > 0 ? info.step : 1;
 
-                    if (sHov && ImGui::IsMouseDoubleClicked(0)) {
+                    if (sHov && ImGui::IsMouseClicked(1)) {
                         ui.props->ResetToDefault(prop);
-                    } else if (sAct) {
+                    } else if (sHov && ImGui::IsMouseDoubleClicked(0)) {
+                        ui.props->ResetToDefault(prop);
+                        sliderResetHoldId = curId;
+                    } else if (sAct && sliderResetHoldId != curId) {
                         const float t = bwclamp((ImGui::GetIO().MousePos.x - tx0) /
                                                     bwmax(1.0f, tx1 - tx0),
                                                 0.0f, 1.0f);
@@ -4264,7 +4413,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             {"P", "一键保存 1080p 高清 PNG 截图"},
             {"V", "一键切换 16:9 横屏 / 9:16 竖屏"},
             {"Alt + 1~5", "一键快捷切换 1~5 号场景"},
-            {"Ctrl + 滚轮", "悬停滑块时精细微调（双击复位）"},
+            {"Ctrl + 滚轮", "悬停滑块微调（点复位图标或右键单项归零）"},
             {"Ctrl + S", "保存当前场景与系统偏好"},
         };
         float hy = mMin.y + 62.0f * S;
