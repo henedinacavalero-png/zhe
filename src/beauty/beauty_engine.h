@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "beauty/animated_fx_filter.h"
+#include "beauty/ar_face_mesh_filter.h"
 #include "beauty/chroma_key_filter.h"
 #include "beauty/color_effect_filter.h"
 #include "beauty/face_warp_filter.h"
@@ -109,6 +110,9 @@ struct BeautyParams {
     bool crop43 = false;         // 4:3 直播画幅
     bool portrait916 = false;    // 9:16 竖屏直播画幅
     bool portraitNative = true;  // true=原生竖屏流(1080x1920), false=16:9画布加黑边兼容
+
+    // OpenGL 468-Vertex 3D AR Face Mesh UV Makeup / Face-Art PNG (fixed look on click)
+    std::string arEffectPath;    // transparent MediaPipe-468 UV PNG path in ar_effects\
 
     // Pure GPU Douyin Creative Effects, Ambient Animations & Face Stickers.
     int videoFxStyle = 0;        // 0=无, 1..12 见 VideoFxNameZh (漫画/油画/CCD/VHS/故障/分屏等)
@@ -220,6 +224,7 @@ private:
     FaceWarpFilter warp_;             // restrained local reshape (slim/eye/nose/chin)
     FreqSkinFilter freqSkin_;         // single-pass GPU Frequency Separation skin retouching
     NaturalMakeupFilter makeup_;      // exact-polygon lips / blush / eyeshadow / brightEye / teeth
+    ArFaceMeshFilter arMesh_;         // true OpenGL 468-vertex 3D AR face mesh UV renderer
     ColorEffectFilter color_;         // portrait light / colour / 3D LUT pass
     AnimatedFxFilter animFx_;         // GPU ambient animations / expression bursts / face stickers
     OverlayFilter overlay_;           // tail PNG frame / glow mask / logo pass

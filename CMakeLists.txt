@@ -48,6 +48,7 @@ add_executable(beauty_vcam
   src/beauty/transform_filter.cc
   src/beauty/chroma_key_filter.cc
   src/beauty/animated_fx_filter.cc
+  src/beauty/ar_face_mesh_filter.cc
   src/beauty/overlay_filter.cc
   src/beauty/natural_makeup_filter.cc
   src/beauty/face_warp_filter.cc
@@ -90,7 +91,7 @@ target_link_libraries(beauty_vcam PRIVATE
   "${GP_OUT}/lib/gpupixel.lib"
   "${CMAKE_SOURCE_DIR}/build/softcam/lib/x64/softcam.lib"
   "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/lib/onnxruntime.lib"
-  d3d11 dxgi d3dcompiler quartz strmiids
+  d3d11 dxgi d3dcompiler opengl32 quartz strmiids
   mfplat mfreadwrite mfuuid mf psapi strmiids
   ole32 oleaut32 shlwapi user32 gdi32 comdlg32 windowscodecs delayimp dbghelp)
 
@@ -113,12 +114,12 @@ add_custom_command(TARGET beauty_vcam POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory
           "${CMAKE_SOURCE_DIR}/luts" "$<TARGET_FILE_DIR:beauty_vcam>/luts"
   COMMAND ${CMAKE_COMMAND} -E copy_directory
-          "${CMAKE_SOURCE_DIR}/effects" "$<TARGET_FILE_DIR:beauty_vcam>/effects"
+          "${CMAKE_SOURCE_DIR}/ar_effects" "$<TARGET_FILE_DIR:beauty_vcam>/ar_effects"
   COMMAND ${CMAKE_COMMAND} -E copy_directory
           "${CMAKE_SOURCE_DIR}/backgrounds" "$<TARGET_FILE_DIR:beauty_vcam>/backgrounds"
   COMMAND ${CMAKE_COMMAND} -E copy_directory
           "${CMAKE_SOURCE_DIR}/stickers" "$<TARGET_FILE_DIR:beauty_vcam>/stickers"
-  COMMENT "Copying runtime DLLs, res/, models/, luts/, effects/, backgrounds/ and stickers/ next to beauty_vcam.exe")
+  COMMENT "Copying runtime DLLs, res/, models/, luts/, ar_effects/, backgrounds/ and stickers/ next to beauty_vcam.exe")
 
 # Standalone camera driver property-sheet helper. Linked with static CRT (/MT)
 # and GUI subsystem so it lives in dist\tools\ with zero VC redist dependency

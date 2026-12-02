@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "beauty/beauty_engine.h"
+#include "beauty/mediapipe_face_uv.h"
 #include "beauty/cube_lut.h"
 #include "beauty/overlay_filter.h"
 #include "capture/dshow_capture.h"
@@ -2155,36 +2156,12 @@ int RunBeautyProbe(const std::string& root) {
         FaceLandmarks flm;
         flm.valid = true;
         flm.weight = 1.0f;
+        // Initialize all 468 synthetic frontal landmarks from official canonical face UV
+        // so all 852 AR Face Mesh triangles rasterize across the center face box.
         for (int i = 0; i < FaceLandmarks::kCount; ++i) {
-            flm.pts[(size_t)i * 2 + 0] = 0.50f;
-            flm.pts[(size_t)i * 2 + 1] = 0.50f;
+            flm.pts[(size_t)i * 2 + 0] = 0.30f + kMpFaceUV[i][0] * 0.40f;
+            flm.pts[(size_t)i * 2 + 1] = 0.18f + kMpFaceUV[i][1] * 0.64f;
         }
-        auto setPt = [&](int id, float x, float y) {
-            flm.pts[(size_t)id * 2 + 0] = x;
-            flm.pts[(size_t)id * 2 + 1] = y;
-        };
-        setPt(10, 0.50f, 0.22f); setPt(109, 0.43f, 0.24f); setPt(338, 0.57f, 0.24f);
-        setPt(168, 0.50f, 0.40f); setPt(6, 0.50f, 0.45f); setPt(197, 0.50f, 0.48f);
-        setPt(1, 0.50f, 0.54f); setPt(2, 0.50f, 0.58f); setPt(152, 0.50f, 0.78f);
-        setPt(175, 0.50f, 0.75f);
-        setPt(234, 0.34f, 0.50f); setPt(454, 0.66f, 0.50f);
-        setPt(93, 0.35f, 0.53f); setPt(323, 0.65f, 0.53f);
-        setPt(127, 0.34f, 0.42f); setPt(356, 0.66f, 0.42f);
-        setPt(58, 0.36f, 0.60f); setPt(288, 0.64f, 0.60f);
-        setPt(172, 0.38f, 0.66f); setPt(397, 0.62f, 0.66f);
-        setPt(136, 0.41f, 0.71f); setPt(365, 0.59f, 0.71f);
-        setPt(150, 0.45f, 0.75f); setPt(379, 0.55f, 0.75f);
-        setPt(33, 0.39f, 0.44f); setPt(133, 0.46f, 0.44f); setPt(159, 0.425f, 0.42f);
-        setPt(145, 0.425f, 0.46f); setPt(144, 0.41f, 0.46f);
-        setPt(362, 0.54f, 0.44f); setPt(263, 0.61f, 0.44f); setPt(386, 0.575f, 0.42f);
-        setPt(374, 0.575f, 0.46f); setPt(373, 0.59f, 0.46f);
-        setPt(129, 0.46f, 0.56f); setPt(358, 0.54f, 0.56f);
-        setPt(198, 0.47f, 0.48f); setPt(420, 0.53f, 0.48f);
-        setPt(61, 0.44f, 0.66f); setPt(291, 0.56f, 0.66f);
-        setPt(0, 0.50f, 0.63f); setPt(13, 0.50f, 0.65f); setPt(14, 0.50f, 0.67f);
-        setPt(17, 0.50f, 0.69f);
-        setPt(107, 0.46f, 0.37f); setPt(105, 0.42f, 0.35f); setPt(70, 0.38f, 0.37f);
-        setPt(336, 0.54f, 0.37f); setPt(334, 0.58f, 0.35f); setPt(300, 0.62f, 0.37f);
 
         engine.SetLandmarks(flm);
         // Also smoke-test v5.2 Makeup Engine v2 (9-layer GPU shader) with the same frontal face.
@@ -2199,6 +2176,27 @@ int RunBeautyProbe(const std::string& root) {
                 makeupV2Ok = (dMk > 0.0 && fabs(dMk - detailOrig) > 0.01);
                 printf("makeup v2 gpu    : detail %.3f vs orig %.3f -> %s\n", dMk, detailOrig,
                        makeupV2Ok ? "OK" : "FAIL");
+            }
+        }
+        // Smoke-test v5.3 True OpenGL 468-Vertex 3D AR Face Mesh UV renderer:
+        // confirms UV PNG renders onto inner face while background border stays 100% untouched!
+        bool arMeshOk = false;
+        {
+            BeautyParams arp;
+            arp.autoColorAlign = false;
+            arp.arEffectPath = root + "\\ar_effects\\06_cute cat萌猫妆.png";
+            if (engine.Process(in, arp) && engine.Output()) {
+                const uint8_t* ao = engine.Output();
+                const int ow = engine.OutputWidth(), oh = engine.OutputHeight();
+                const double dAr = DetailEnergy(ao, ow, oh, ow * 4);
+                const uint8_t origTlR = in.data[2];
+                const uint8_t origBrR = in.data[((size_t)(H - 1) * W + (W - 1)) * 4 + 2];
+                const uint8_t* pBr = ao + ((size_t)(oh - 1) * ow + (ow - 1)) * 4;
+                const bool bgClean =
+                    (abs((int)ao[0] - (int)origTlR) <= 1 && abs((int)pBr[0] - (int)origBrR) <= 1);
+                arMeshOk = (dAr > 0.0 && fabs(dAr - detailOrig) > 0.01) && bgClean;
+                printf("ar face mesh UV  : detail %.3f vs orig %.3f  bgClean=%s -> %s\n", dAr,
+                       detailOrig, bgClean ? "OK" : "FAIL", arMeshOk ? "OK" : "FAIL");
             }
         }
         BeautyParams wp;
@@ -2222,7 +2220,8 @@ int RunBeautyProbe(const std::string& root) {
             const uint8_t origBrR = in.data[((size_t)(H - 1) * W + (W - 1)) * 4 + 2];
             const bool borderClean = (abs((int)p0[0] - (int)origTlR) <= 1 &&
                                       abs((int)pBr[0] - (int)origBrR) <= 1);
-            denseWarpOk = (fabs(dWarp - detailOrig) > 0.05) && borderClean && makeupV2Ok;
+            denseWarpOk =
+                (fabs(dWarp - detailOrig) > 0.05) && borderClean && makeupV2Ok && arMeshOk;
             printf("dense warp v5    : detail %.3f vs orig %.3f  borderLock=%s -> %s\n", dWarp,
                    detailOrig, borderClean ? "OK" : "FAIL", denseWarpOk ? "OK" : "FAIL");
         }
@@ -2466,6 +2465,7 @@ int RunConfigProbe(const std::string& root) {
     a.beauty.animStyle = 3;
     a.beauty.animStrength = 7.5f;
     a.beauty.animSpeed = 6.0f;
+    a.beauty.arEffectPath = "ar_effects\\06_cute cat萌猫妆.png";
     a.beauty.videoFxStyle = 5;
     a.beauty.videoFxStrength = 7.5f;
     a.beauty.exprSmile = true;
@@ -2591,6 +2591,7 @@ int RunConfigProbe(const std::string& root) {
           b.beauty.animStyle == a.beauty.animStyle &&
               fabs(b.beauty.animStrength - a.beauty.animStrength) < 0.01f &&
               fabs(b.beauty.animSpeed - a.beauty.animSpeed) < 0.01f &&
+              b.beauty.arEffectPath == a.beauty.arEffectPath &&
               b.beauty.videoFxStyle == a.beauty.videoFxStyle &&
               fabs(b.beauty.videoFxStrength - a.beauty.videoFxStrength) < 0.01f &&
               b.beauty.exprSmile == a.beauty.exprSmile &&
@@ -2724,6 +2725,25 @@ bool SampleFramePatchRgb(const Frame& f, const BeautyParams& bp, float u, float 
     outG = (float)(sg / (cnt * 255.0));
     outB = (float)(sb / (cnt * 255.0));
     return true;
+}
+
+// Native Windows file picker for importing a MediaPipe / Spark AR transparent UV makeup PNG.
+std::string PickArEffectFile(HWND owner) {
+    wchar_t fileBuf[MAX_PATH * 2] = {};
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = L"透明人脸 UV 贴图 (*.png;*.jpg;*.jpeg)\0*.png;*.jpg;*.jpeg\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = (DWORD)(sizeof(fileBuf) / sizeof(fileBuf[0]));
+    ofn.lpstrTitle = L"导入标准人脸 UV 妆容贴图 (MediaPipe / Spark AR PNG)";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, fileBuf, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string utf8((size_t)n - 1, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, fileBuf, -1, utf8.data(), n, nullptr, nullptr);
+    return utf8;
 }
 
 // Copies a user-picked image into the app's local library folder (e.g. backgrounds\ or stickers\)
@@ -3464,7 +3484,8 @@ int main(int argc, char** argv) {
     ui.props = autoOpenForSnapshot ? capture.Props() : nullptr;
     const std::string lutDir = rootUtf8 + "\\luts";
     ui.luts = ScanCubeLutDir(lutDir);
-    ui.effectsDir = rootUtf8 + "\\effects";
+    const std::string arEffectsDir = rootUtf8 + "\\ar_effects";
+    ui.arEffects = ScanArEffectsDir(arEffectsDir);
     const std::string bgDir = rootUtf8 + "\\backgrounds";
     ui.backgrounds = ScanBackgroundDir(bgDir);
     const std::string stickerDir = rootUtf8 + "\\stickers";
@@ -3808,6 +3829,37 @@ int main(int argc, char** argv) {
             if (!picked.empty()) {
                 ui.params.lutPath = picked;
                 if (ui.params.lutStrength < 1.0f) ui.params.lutStrength = 6.0f;
+            }
+        }
+
+        // ---- AR 468-Vertex Face Mesh UV Effects scan / import / delete ----
+        if (ui.arEffectRefreshRequested) {
+            ui.arEffectRefreshRequested = false;
+            ui.arEffects = ScanArEffectsDir(arEffectsDir);
+        }
+        if (ui.arEffectImportRequested) {
+            ui.arEffectImportRequested = false;
+            const std::string picked = PickArEffectFile(window.Handle());
+            if (!picked.empty()) {
+                const std::string saved = CopyAssetToLibraryUtf8(picked, arEffectsDir);
+                ui.arEffects = ScanArEffectsDir(arEffectsDir);
+                ui.params.arEffectPath = saved;
+                ui.params.muteAnim = false;
+                ui.toastText = "AR UV 妆容贴图已导入并永久保存到 ar_effects\\";
+                ui.toastUntilMs = NowMs() + 2600.0;
+            }
+        }
+        if (!ui.arEffectDeletePath.empty()) {
+            const std::string delPath = ui.arEffectDeletePath;
+            ui.arEffectDeletePath.clear();
+            const std::wstring delW = Utf8ToWideLocal(delPath);
+            if (!delW.empty() && DeleteFileW(delW.c_str())) {
+                if (ui.params.arEffectPath == delPath) {
+                    ui.params.arEffectPath.clear();
+                }
+                ui.arEffects = ScanArEffectsDir(arEffectsDir);
+                ui.toastText = "已从 AR 贴图库删除此妆容";
+                ui.toastUntilMs = NowMs() + 2200.0;
             }
         }
 
@@ -4253,13 +4305,15 @@ int main(int argc, char** argv) {
 
         if (gotFrame) {
             lastLagMs = NowMs() - (double)work.captureTickMs;
-            // Expression trigger bursts (v5.0.2) and border/watermark overlays (v5.2.0) were removed;
-            // sanitize any legacy config flags cleanly.
+            // Expression trigger bursts (v5.0.2), border overlays (v5.2.0) and whole-frame
+            // comic/glitch filters (retired in v5.3.0 in favor of true 468-pt AR Face Mesh UV)
+            // are sanitized cleanly so legacy configs never activate them.
             ui.params.exprSmile = ui.params.exprMouth = ui.params.exprWink = ui.params.exprBrow =
                 false;
             ui.params.overlayPath.clear();
             ui.params.overlayOpacity = 0.0f;
-            // Only load & run FaceTracker while a face-driven slider is active.
+            ui.params.videoFxStyle = 0;
+            // Only load & run FaceTracker while a face-driven slider or AR mesh effect is active.
             const BeautyParams& bp0 = ui.params;
             const bool needWarp = !bp0.muteWarp &&
                                   (bp0.slimFace > 0.01f || bp0.bigEye > 0.01f ||
@@ -4274,8 +4328,9 @@ int main(int argc, char** argv) {
                                      bp0.eyeshadow > 0.01f || bp0.eyeliner > 0.01f ||
                                      bp0.aegyoSal > 0.01f || bp0.contactLens > 0.01f ||
                                      bp0.brightEye > 0.01f || bp0.whitenTeeth > 0.01f);
+            const bool needArMesh = !bp0.muteAnim && !bp0.arEffectPath.empty();
             const bool needExpr = !bp0.muteExpr && !bp0.stickerPath.empty();
-            const bool needFace = needWarp || needSkinFace || needMakeup || needExpr;
+            const bool needFace = needWarp || needSkinFace || needMakeup || needArMesh || needExpr;
             if (needFace) {
                 int expected = 0;
                 if (trackerState.compare_exchange_strong(expected, 1)) {

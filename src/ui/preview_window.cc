@@ -1463,8 +1463,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                                std::fabs(p.tint) > 0.01f;
         const bool hasChroma = p.chromaEnabled;
         const bool hasSticker = !p.stickerPath.empty();
-        const bool hasVideoFx = p.videoFxStyle > 0 && p.videoFxStrength > 0.01f;
-        const bool hasAnim = hasVideoFx || (p.animStyle > 0 && p.animStrength > 0.01f);
+        const bool hasArEffect = !p.arEffectPath.empty();
+        const bool hasAnim = hasArEffect || (p.animStyle > 0 && p.animStrength > 0.01f);
 
         struct LayerRow {
             const char* id;
@@ -1495,10 +1495,22 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             layers.push_back({"l_ex", "贴纸 - 面部贴纸", 5, 0, &ui.params.muteExpr, 5});
         }
         if (hasAnim) {
-            std::string fxTitle = hasVideoFx
-                                      ? (std::string("特效 - ") + VideoFxNameZh(p.videoFxStyle))
-                                      : (std::string("特效 - ") + AnimStyleNameZh(p.animStyle));
-            layers.push_back({"l_an", fxTitle, 6, hasVideoFx ? 0 : 1, &ui.params.muteAnim, 6});
+            std::string fxTitle;
+            if (hasArEffect) {
+                std::string nm = p.arEffectPath;
+                const size_t sl = nm.find_last_of("\\/");
+                if (sl != std::string::npos) nm = nm.substr(sl + 1);
+                const size_t dt = nm.rfind('.');
+                if (dt != std::string::npos) nm = nm.substr(0, dt);
+                if (nm.size() > 3 && nm[0] >= '0' && nm[0] <= '9' && nm[1] >= '0' &&
+                    nm[1] <= '9' && (nm[2] == '_' || nm[2] == '-')) {
+                    nm = nm.substr(3);
+                }
+                fxTitle = "AR特效 - " + nm;
+            } else {
+                fxTitle = std::string("特效 - ") + AnimStyleNameZh(p.animStyle);
+            }
+            layers.push_back({"l_an", fxTitle, 6, hasArEffect ? 0 : 1, &ui.params.muteAnim, 6});
         }
 
         const float treeH = bwmax(30.0f * S, saveBtnY - sy - 10.0f * S);
@@ -1630,6 +1642,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                             ui.params.exprBrow = false;
                         ui.params.stickerPath.clear();
                     } else if (lr.clearKind == 6) {
+                        ui.params.arEffectPath.clear();
                         ui.params.videoFxStyle = 0;
                         ui.params.animStyle = 0;
                     }
@@ -1824,7 +1837,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         const float dw = drawerW - 36.0f * S;
         float dy = topH + 14.0f * S;
         const char* titles[9] = {"", "美颜", "精致美妆", "滤镜与调色", "智能抠图",
-                                 "面部贴纸", "创意特效", "画面构图", "系统设置"};
+                                 "面部贴纸", "AR 人像特效", "画面构图", "系统设置"};
         const int tIdx = (ui.drawer >= 0 && ui.drawer < 9) ? ui.drawer : 0;
         textBold(ImVec2(dx, dy), colInk, 15.5f * S, titles[tIdx]);
 
@@ -1916,8 +1929,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     ui.params.muteExpr = false;
                 } else if (ui.drawer == 6) {
                     if (ui.fxSubTab == 0) {
+                        ui.params.arEffectPath.clear();
                         ui.params.videoFxStyle = 0;
-                        ui.params.videoFxStrength = 8.0f;
                     } else {
                         ui.params.animStyle = 0;
                         ui.params.animStrength = 6.0f;
@@ -1948,7 +1961,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         int curSubTab = 0;
         if (ui.drawer == 1 || ui.drawer == 3 || ui.drawer == 6) {
             const char* subLabels[2] = {
-                ui.drawer == 1 ? "美肤" : (ui.drawer == 3 ? "风格与 LUT" : "抖音特效"),
+                ui.drawer == 1 ? "美肤" : (ui.drawer == 3 ? "风格与 LUT" : "AR 妆容贴图"),
                 ui.drawer == 1 ? "五官整形" : (ui.drawer == 3 ? "专业调色" : "氛围粒子")};
             int* tabPtr = (ui.drawer == 1)
                               ? &ui.beautySubTab
@@ -3558,127 +3571,167 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                          "提示：将透明 PNG 放入 stickers\\ 自动识别。");
             cy += 22.0f * S;
         } else if (ui.drawer == 6 && ui.fxSubTab == 0) {
-            // ---- 创意特效 -> 抖音特效 (12 real-time GPU camera effects + 4 one-click templates) ----
-            sectionHdr("热门一键同款");
+            // ---- AR 人像特效 -> AR 妆容贴图 (True OpenGL 468-Vertex 3D Face Mesh UV PNG Renderer) ----
+            // Fixed look on click (zero strength slider clutter) + open ar_effects\ UV PNG import!
+            faceStatusPill("点击任意 AR 妆容自动启用 468 点 3D 网格贴合",
+                           "468 点 3D 三角网格已锁定 · AR UV 贴图实时贴合中");
+
+            cdl->AddText(fontSmall_, 11.5f * S, ImVec2(cdx, cy + 3.0f * S), colInkDim,
+                         "AR 人脸 UV 贴图库（点选即生效）");
             {
-                struct ComboFx {
-                    const char* name;
-                    int videoFx;
-                    float videoStr;
-                    int anim;
-                    float animStr;
-                    ImU32 dot;
-                };
-                const ComboFx combos[4] = {
-                    {"千禧 CCD 氛围", 3, 7.5f, 0, 6.0f, IM_COL32(56, 189, 248, 255)},
-                    {"次元漫画主角",  1, 8.5f, 0, 6.0f, IM_COL32(244, 114, 182, 255)},
-                    {"纯欲仙女闪光",  6, 7.5f, 1, 4.5f, IM_COL32(250, 204, 21, 255)},
-                    {"复古港风胶片",  7, 7.5f, 0, 6.0f, IM_COL32(251, 146, 60, 255)},
-                };
-                const float gGap = 6.0f * S;
-                const float cW = (cdw - gGap) * 0.5f;
-                const float cH = 30.0f * S;
-                for (int c = 0; c < 4; ++c) {
-                    const int col = c % 2, row = c / 2;
-                    const ImVec2 mn(cdx + col * (cW + gGap), cy + row * (cH + gGap));
-                    const ImVec2 mx(mn.x + cW, mn.y + cH);
-                    char cid[24];
-                    std::snprintf(cid, sizeof(cid), "##vfx_cmb%d", c);
-                    auto hit = cprobe(cid, mn, mx);
-                    const bool active = (ui.params.videoFxStyle == combos[c].videoFx &&
-                                         ui.params.animStyle == combos[c].anim);
-                    cdl->AddRectFilled(mn, mx, active ? colSelBg : colWhite, 7.0f * S);
-                    cdl->AddRect(mn, mx, active ? colSelBorder : (hit.first ? colInkDim : colLine),
-                                 7.0f * S, 0, active ? 1.5f : 1.0f);
-                    cdl->AddCircleFilled(ImVec2(mn.x + 12.0f * S, (mn.y + mx.y) * 0.5f), 4.2f * S,
-                                         combos[c].dot);
-                    drawLeftMid(cdl, fontSmall_, 11.8f * S, mn.x + 22.0f * S, mn, mx,
-                                active ? colInk : colInkDim, combos[c].name);
-                    if (hit.second) {
-                        ui.params.videoFxStyle = combos[c].videoFx;
-                        ui.params.videoFxStrength = combos[c].videoStr;
-                        ui.params.animStyle = combos[c].anim;
-                        if (combos[c].anim > 0) ui.params.animStrength = combos[c].animStr;
-                        ui.params.muteAnim = false;
-                    }
+                const float impW = 54.0f * S;
+                const float refW = 40.0f * S;
+                const ImVec2 impMin(cdx + cdw - impW, cy);
+                const ImVec2 impMax(cdx + cdw, cy + 22.0f * S);
+                auto ihit = cprobe("##ar_imp", impMin, impMax);
+                cdl->AddRectFilled(impMin, impMax, ihit.first ? JellyU32(theme_.tagBg) : colWhite,
+                                   5.0f * S);
+                cdl->AddRect(impMin, impMax, ihit.first ? colInkDim : colLine, 5.0f * S, 0, 1.0f);
+                drawCentered(cdl, fontSmall_, 11.5f * S, impMin, impMax, colInk, "导入…");
+                if (ihit.first)
+                    ImGui::SetTooltip("导入标准 MediaPipe / Spark AR / Effect House 透明人脸 UV PNG");
+                if (ihit.second) ui.arEffectImportRequested = true;
+
+                const ImVec2 refMin(impMin.x - refW - 6.0f * S, cy);
+                const ImVec2 refMax(impMin.x - 6.0f * S, cy + 22.0f * S);
+                auto rhit = cprobe("##ar_ref", refMin, refMax);
+                cdl->AddRectFilled(refMin, refMax, rhit.first ? JellyU32(theme_.tagBg) : colWhite,
+                                   5.0f * S);
+                cdl->AddRect(refMin, refMax, rhit.first ? colInkDim : colLine, 5.0f * S, 0, 1.0f);
+                drawCentered(cdl, fontSmall_, 11.5f * S, refMin, refMax, colInkDim, "刷新");
+                if (rhit.second) {
+                    ReleaseStickerThumbs();
+                    ui.arEffectRefreshRequested = true;
                 }
-                cy += 2 * (cH + gGap) + 8.0f * S;
             }
+            cy += 28.0f * S;
 
-            slider("##s_vfxstr", "特效强度", &ui.params.videoFxStrength, 0.0f, 10.0f, "%.1f",
-                   ui.params.videoFxStyle == 0, 8.0f);
-
-            // Clear button
+            // 1-click clear button
             {
                 const ImVec2 mn(cdx, cy);
                 const ImVec2 mx(cdx + cdw, cy + 28.0f * S);
-                auto hit = cprobe("##vfx_none", mn, mx);
-                const bool sel = (ui.params.videoFxStyle == 0);
+                auto hit = cprobe("##ar_none", mn, mx);
+                const bool sel = ui.params.arEffectPath.empty();
                 cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
                 cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
                              6.0f * S, 0, sel ? 1.5f : 1.0f);
                 drawCentered(cdl, fontSmall_, 12.0f * S, mn, mx, sel ? colInk : colInkDim,
-                             "关闭创意特效（原画面）");
-                if (hit.second) ui.params.videoFxStyle = 0;
+                             "关闭 AR 妆容特效（原画）");
+                if (hit.second) ui.params.arEffectPath.clear();
                 cy += 36.0f * S;
             }
 
-            sectionHdr("12 款实时镜头特效（可与氛围粒子叠加）");
-            {
-                const float gGap = 8.0f * S;
-                const float cardW = (cdw - gGap) * 0.5f;
-                const float imgH = cardW * (9.0f / 16.0f);
-                const float cardH = imgH + 26.0f * S;
-                for (int i = 1; i < kVideoFxCount; ++i) {
-                    const int idx = i - 1;
-                    const int col = idx % 2, row = idx / 2;
-                    const ImVec2 mn(cdx + col * (cardW + gGap), cy + row * (cardH + gGap));
-                    const ImVec2 mx(mn.x + cardW, mn.y + cardH);
-                    char fid[24];
-                    std::snprintf(fid, sizeof(fid), "##vfx_%d", i);
-                    auto hit = cprobe(fid, mn, mx);
-                    const bool sel = (ui.params.videoFxStyle == i);
-                    cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 8.0f * S);
-                    cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
-                                 8.0f * S, 0, sel ? 1.6f : 1.0f);
+            // 2-column square studio preview cards displaying each transparent AR UV PNG
+            // directly over a clean warm-ivory face silhouette so eyelashes, blush, freckles,
+            // cat whiskers and star gems are immediately visible (works for user imports too!).
+            auto isBuiltinAr = [](const std::string& sk) {
+                return sk.size() >= 3 && sk[0] >= '0' && sk[0] <= '9' && sk[1] >= '0' &&
+                       sk[1] <= '9' && sk[2] == '_' &&
+                       (sk.compare(0, 3, "01_") == 0 || sk.compare(0, 3, "02_") == 0 ||
+                        sk.compare(0, 3, "03_") == 0 || sk.compare(0, 3, "04_") == 0 ||
+                        sk.compare(0, 3, "05_") == 0 || sk.compare(0, 3, "06_") == 0 ||
+                        sk.compare(0, 3, "07_") == 0 || sk.compare(0, 3, "08_") == 0 ||
+                        sk.compare(0, 3, "09_") == 0 || sk.compare(0, 3, "10_") == 0 ||
+                        sk.compare(0, 3, "11_") == 0 || sk.compare(0, 3, "12_") == 0);
+            };
+            const float gGap = 8.0f * S;
+            const float cardW = (cdw - gGap) * 0.5f;
+            const float boxH = cardW * 0.86f;
+            const float cardH = boxH + 26.0f * S;
+            for (size_t i = 0; i < ui.arEffects.size(); ++i) {
+                const ArEffectEntry& e = ui.arEffects[i];
+                const int col = (int)(i % 2), row = (int)(i / 2);
+                const ImVec2 mn(cdx + col * (cardW + gGap), cy + row * (cardH + gGap));
+                const ImVec2 mx(mn.x + cardW, mn.y + cardH);
+                const bool sel = (ui.params.arEffectPath == e.fullPath);
+                const bool canDel = !isBuiltinAr(e.sortKey);
 
-                    const float pad = 4.0f * S;
-                    const ImVec2 pMin(mn.x + pad, mn.y + pad);
-                    const ImVec2 pMax(mx.x - pad, mn.y + pad + imgH - pad);
-                    cdl->AddRectFilled(pMin, pMax, IM_COL32(26, 30, 42, 255), 5.0f * S);
-                    const char* tf = VideoFxThumbFile(i);
-                    if (tf && tf[0] != '\0' && !ui.effectsDir.empty()) {
-                        const StickerThumb* th =
-                            GetOrLoadStickerThumb(ui.effectsDir + "\\" + tf);
-                        if (th && th->srv && th->w > 0 && th->h > 0) {
-                            cdl->AddImageRounded((ImTextureID)(intptr_t)th->srv, pMin, pMax,
-                                                 ImVec2(0, 0), ImVec2(1, 1),
-                                                 IM_COL32(255, 255, 255, 255), 5.0f * S);
-                        }
-                    }
-                    if (sel) {
-                        const ImVec2 ck(pMax.x - 9.0f * S, pMin.y + 9.0f * S);
-                        cdl->AddCircleFilled(ck, 7.0f * S, JellyU32(theme_.mintB), 16);
-                        drawCheckmark(cdl, ck, 3.6f * S, colWhite);
-                    }
-                    const ImVec2 lMin(mn.x + 4.0f * S, pMax.y + 1.0f * S);
-                    const ImVec2 lMax(mx.x - 4.0f * S, mx.y - 2.0f * S);
-                    drawCentered(cdl, fontSmall_, 11.5f * S, lMin, lMax, sel ? colInk : colInkDim,
-                                 VideoFxNameZh(i));
-                    if (hit.second) {
-                        ui.params.videoFxStyle = sel ? 0 : i;
-                        ui.params.muteAnim = false;
-                        if (ui.params.videoFxStyle > 0 && ui.params.videoFxStrength < 1.0f) {
-                            ui.params.videoFxStrength = 8.0f;
-                        }
-                    }
+                // Delete button for user-imported AR UV PNGs (placed before card hit test!)
+                bool delClicked = false;
+                const float pad = 4.0f * S;
+                const ImVec2 pMin(mn.x + pad, mn.y + pad);
+                const ImVec2 pMax(mx.x - pad, mn.y + pad + boxH - pad);
+                const ImVec2 dMin(pMin.x + 3.0f * S, pMin.y + 3.0f * S);
+                const ImVec2 dMax(dMin.x + 17.0f * S, dMin.y + 17.0f * S);
+                bool delHov = false;
+                if (canDel) {
+                    char did[32];
+                    std::snprintf(did, sizeof(did), "##ardel_%zu", i);
+                    auto dhit = cprobe(did, dMin, dMax);
+                    delHov = dhit.first;
+                    delClicked = dhit.second;
+                    if (delClicked) ui.arEffectDeletePath = e.fullPath;
                 }
-                const int rows = (kVideoFxCount - 1 + 1) / 2;
+
+                char aid[32];
+                std::snprintf(aid, sizeof(aid), "##ar_%zu", i);
+                auto hit = cprobe(aid, mn, mx);
+                cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 8.0f * S);
+                cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
+                             8.0f * S, 0, sel ? 1.6f : 1.0f);
+
+                // Studio portrait preview backdrop + subtle face-oval silhouette
+                cdl->AddRectFilled(pMin, pMax, IM_COL32(34, 38, 48, 255), 5.0f * S);
+                const float bw = bwmax(1.0f, pMax.x - pMin.x);
+                const float bh = bwmax(1.0f, pMax.y - pMin.y);
+                const float sz = bwmin(bw, bh);
+                const ImVec2 iMin((pMin.x + pMax.x - sz) * 0.5f, (pMin.y + pMax.y - sz) * 0.5f);
+                const ImVec2 iMax(iMin.x + sz, iMin.y + sz);
+                const ImVec2 fc(iMin.x + sz * 0.5f, iMin.y + sz * 0.52f);
+                cdl->AddCircleFilled(fc, sz * 0.40f, IM_COL32(226, 192, 174, 255), 28);
+                // Minimal subtle eyes & mouth under the UV PNG so alignment reads instantly
+                const ImVec2 eL(iMin.x + sz * 0.35f, iMin.y + sz * 0.38f);
+                const ImVec2 eR(iMin.x + sz * 0.65f, iMin.y + sz * 0.38f);
+                cdl->AddCircleFilled(eL, sz * 0.036f, IM_COL32(246, 244, 242, 255), 14);
+                cdl->AddCircleFilled(eR, sz * 0.036f, IM_COL32(246, 244, 242, 255), 14);
+                cdl->AddCircleFilled(eL, sz * 0.018f, IM_COL32(48, 36, 32, 255), 12);
+                cdl->AddCircleFilled(eR, sz * 0.018f, IM_COL32(48, 36, 32, 255), 12);
+
+                const StickerThumb* th = GetOrLoadStickerThumb(e.fullPath);
+                if (th && th->srv && th->w > 0 && th->h > 0) {
+                    cdl->AddImage((ImTextureID)(intptr_t)th->srv, iMin, iMax);
+                }
+
+                if (canDel) {
+                    cdl->AddRectFilled(dMin, dMax,
+                                       delHov ? IM_COL32(220, 68, 68, 240)
+                                              : IM_COL32(18, 20, 26, 175),
+                                       4.0f * S);
+                    drawCross(cdl, ImVec2((dMin.x + dMax.x) * 0.5f, (dMin.y + dMax.y) * 0.5f),
+                              3.2f * S, colWhite, 1.3f);
+                    if (delHov) ImGui::SetTooltip("从 AR 贴图库永久删除此妆容");
+                }
+                if (sel) {
+                    const ImVec2 ck(pMax.x - 9.0f * S, pMin.y + 9.0f * S);
+                    cdl->AddCircleFilled(ck, 7.0f * S, JellyU32(theme_.mintB), 16);
+                    drawCheckmark(cdl, ck, 3.6f * S, colWhite);
+                }
+                const ImVec2 lMin(mn.x + 4.0f * S, pMax.y + 1.0f * S);
+                const ImVec2 lMax(mx.x - 4.0f * S, mx.y - 2.0f * S);
+                cdl->PushClipRect(lMin, lMax, true);
+                drawCentered(cdl, fontSmall_, 11.5f * S, lMin, lMax, sel ? colInk : colInkDim,
+                             e.name.c_str());
+                cdl->PopClipRect();
+
+                if (hit.first && !delHov) ImGui::SetTooltip("%s（点选固定生效，再点关闭）", e.name.c_str());
+                if (hit.second && !delClicked) {
+                    ui.params.arEffectPath = sel ? std::string{} : e.fullPath;
+                    ui.params.muteAnim = false;
+                }
+            }
+            if (!ui.arEffects.empty()) {
+                const int rows = (int)((ui.arEffects.size() + 1) / 2);
                 cy += rows * (cardH + gGap) + 6.0f * S;
             }
+            cdl->AddText(fontSmall_, 10.8f * S, ImVec2(cdx, cy), colInkDim,
+                         "支持导入 MediaPipe / Spark AR 透明人脸 UV PNG。");
+            cy += 16.0f * S;
+            cdl->AddText(fontSmall_, 10.8f * S, ImVec2(cdx, cy), colInkDim,
+                         "UV 绘制参考模板：docs\\MediaPipe_468_UV_Template.png");
+            cy += 20.0f * S;
         } else if (ui.drawer == 6 && ui.fxSubTab == 1) {
-            // ---- 创意特效 -> 氛围粒子 (6 pure-GPU real-time ambient animations, stackable) ----
-            sectionHdr("纯 GPU 氛围粒子（可与抖音特效叠加）");
+            // ---- AR 人像特效 -> 氛围粒子 (6 pure-GPU real-time ambient animations, stackable) ----
+            sectionHdr("纯 GPU 氛围粒子（可与 AR 妆容特效叠加）");
             static const ImU32 kAnimDots[kAnimStyleCount] = {
                 IM_COL32(209, 213, 219, 255),  // 0 关闭
                 IM_COL32(250, 204, 21, 255),   // 1 星光

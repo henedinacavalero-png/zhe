@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "beauty/animated_fx_filter.h"
+#include "beauty/ar_face_mesh_filter.h"
 #include "beauty/beauty_engine.h"
 #include "beauty/chroma_key_filter.h"
 #include "beauty/cube_lut.h"
@@ -80,6 +81,10 @@ struct UiState {
     bool bgImportRequested = false;
     std::string bgDeletePath;
     std::string effectsDir;
+    std::vector<ArEffectEntry> arEffects;
+    bool arEffectRefreshRequested = false;
+    bool arEffectImportRequested = false;
+    std::string arEffectDeletePath;
     // Stage 6: custom scene presets + boot-restore Softcam check
     std::vector<UserPreset> userPresets;
     std::string activeUserPreset;
