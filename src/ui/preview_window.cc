@@ -1452,7 +1452,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                              std::fabs(p.chin) > 0.01f || p.smile > 0.01f ||
                              std::fabs(p.forehead) > 0.01f || p.sculpt.AnyActive();
         const bool hasMakeup = p.lipstick > 0.01f || p.blusher > 0.01f || p.contour > 0.01f ||
-                               p.eyeshadow > 0.01f || p.eyeliner > 0.01f || p.aegyoSal > 0.01f ||
+                               p.eyeshadow > 0.01f || p.aegyoSal > 0.01f ||
                                p.contactLens > 0.01f || p.eyebrow > 0.01f ||
                                p.brightEye > 0.01f || p.whitenTeeth > 0.01f;
         const bool hasFilter = p.toneStyle > 0 || (p.lutStrength > 0.01f && !p.lutPath.empty()) ||
@@ -2592,10 +2592,9 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cy += ((kLipShadeCount + 1) / 2) * (cH + gGap) + 6.0f * S;
             }
 
-            const bool eyeOn = ui.params.eyeshadow > 0.01f || ui.params.eyeliner > 0.01f ||
-                               ui.params.aegyoSal > 0.01f || ui.params.contactLens > 0.01f ||
-                               ui.params.brightEye > 0.01f;
-            if (accordion("##acc_mkeye", "③ 立体眼妆（眼影/眼线/卧蚕/美瞳）", &accMkEyeTeeth,
+            const bool eyeOn = ui.params.eyeshadow > 0.01f || ui.params.aegyoSal > 0.01f ||
+                               ui.params.contactLens > 0.01f || ui.params.brightEye > 0.01f;
+            if (accordion("##acc_mkeye", "③ 立体眼妆（眼影/卧蚕/美瞳）", &accMkEyeTeeth,
                           eyeOn)) {
                 slider("##s_eshadow", "双层渐变眼影", &ui.params.eyeshadow, 0.0f, 10.0f, "%.1f",
                        false);
@@ -2625,36 +2624,6 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     }
                 }
                 cy += ((kEyeshadowShadeCount + 1) / 2) * (eH + eGap) + 8.0f * S;
-
-                slider("##s_eliner", "精准上眼线（睫毛根部贴合）", &ui.params.eyeliner, 0.0f, 10.0f,
-                       "%.1f", false);
-                {
-                    const char* lnNames[2] = {"自然黑", "柔雾棕"};
-                    const ImU32 lnDots[2] = {IM_COL32(34, 34, 38, 255), IM_COL32(96, 66, 52, 255)};
-                    const float lGap = 7.0f * S;
-                    const float lW = (cdw - lGap) * 0.5f;
-                    const float lH = 26.0f * S;
-                    for (int c = 0; c < 2; ++c) {
-                        const ImVec2 mn(cdx + c * (lW + lGap), cy);
-                        const ImVec2 mx(mn.x + lW, mn.y + lH);
-                        char lid[24];
-                        std::snprintf(lid, sizeof(lid), "##elnc%d", c);
-                        auto hit = cprobe(lid, mn, mx);
-                        const bool sel = (ui.params.eyelinerColor == c);
-                        cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
-                        cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
-                                     6.0f * S, 0, sel ? 1.4f : 1.0f);
-                        cdl->AddCircleFilled(ImVec2(mn.x + 13.0f * S, (mn.y + mx.y) * 0.5f),
-                                             4.2f * S, lnDots[c]);
-                        drawLeftMid(cdl, fontSmall_, 11.8f * S, mn.x + 24.0f * S, mn, mx,
-                                    sel ? colInk : colInkDim, lnNames[c]);
-                        if (hit.second) {
-                            ui.params.eyelinerColor = c;
-                            if (ui.params.eyeliner < 0.5f) ui.params.eyeliner = 4.0f;
-                        }
-                    }
-                    cy += lH + 8.0f * S;
-                }
 
                 slider("##s_aegyo", "立体卧蚕（下睑珠光提亮）", &ui.params.aegyoSal, 0.0f, 10.0f,
                        "%.1f", false);

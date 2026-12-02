@@ -4260,7 +4260,8 @@ int main(int argc, char** argv) {
             ui.params.overlayOpacity = 0.0f;
             ui.params.videoFxStyle = 0;
             ui.params.animStyle = 0;
-            // Only load & run FaceTracker while a face-driven slider or AR mesh effect is active.
+            ui.params.eyeliner = 0.0f;
+            // Only load & run FaceTracker while a face-driven slider is active.
             const BeautyParams& bp0 = ui.params;
             const bool needWarp = !bp0.muteWarp &&
                                   (bp0.slimFace > 0.01f || bp0.bigEye > 0.01f ||
@@ -4272,9 +4273,9 @@ int main(int argc, char** argv) {
             const bool needMakeup = !bp0.muteMakeup &&
                                     (bp0.eyebrow > 0.01f || bp0.lipstick > 0.01f ||
                                      bp0.blusher > 0.01f || bp0.contour > 0.01f ||
-                                     bp0.eyeshadow > 0.01f || bp0.eyeliner > 0.01f ||
-                                     bp0.aegyoSal > 0.01f || bp0.contactLens > 0.01f ||
-                                     bp0.brightEye > 0.01f || bp0.whitenTeeth > 0.01f);
+                                     bp0.eyeshadow > 0.01f || bp0.aegyoSal > 0.01f ||
+                                     bp0.contactLens > 0.01f || bp0.brightEye > 0.01f ||
+                                     bp0.whitenTeeth > 0.01f);
             const bool needExpr = !bp0.muteExpr && !bp0.stickerPath.empty();
             const bool needFace = needWarp || needSkinFace || needMakeup || needExpr;
             if (needFace) {

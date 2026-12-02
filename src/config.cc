@@ -321,7 +321,6 @@ void ApplyMakeupPreset(int index, BeautyParams& p) {
             p.blusher = 2.4f;  p.blusherStyle = 0;
             p.contour = 2.0f;
             p.eyeshadow = 1.8f; p.eyeshadowColor = 0;
-            p.eyeliner = 2.0f;  p.eyelinerColor = 1;
             p.aegyoSal = 2.8f;
             p.eyebrow = 2.5f;  p.browColor = 1;
             p.brightEye = 3.0f;
@@ -332,31 +331,28 @@ void ApplyMakeupPreset(int index, BeautyParams& p) {
             p.blusher = 4.6f;  p.blusherStyle = 1;
             p.contour = 2.5f;
             p.eyeshadow = 4.2f; p.eyeshadowColor = 1;
-            p.eyeliner = 3.2f;  p.eyelinerColor = 1;
             p.aegyoSal = 4.8f;
             p.contactLens = 3.8f; p.contactShade = 0;
             p.eyebrow = 2.8f;  p.browColor = 2;
             p.brightEye = 4.0f;
             p.whitenTeeth = 3.0f;
             break;
-        case 3:  // 元气直播妆: grapefruit gloss + apple blush + rose-gold lid + crisp brown liner + 3D nose contour
+        case 3:  // 元气直播妆: grapefruit gloss + apple blush + rose-gold lid + 3D nose contour
             p.lipstick = 4.8f; p.lipstickColor = 6; p.lipFinish = 1;
             p.blusher = 3.8f;  p.blusherStyle = 0;
             p.contour = 4.0f;
             p.eyeshadow = 3.6f; p.eyeshadowColor = 2;
-            p.eyeliner = 4.2f;  p.eyelinerColor = 0;
             p.aegyoSal = 3.8f;
             p.contactLens = 3.2f; p.contactShade = 3;
             p.eyebrow = 3.6f;  p.browColor = 0;
             p.brightEye = 4.2f;
             p.whitenTeeth = 3.5f;
             break;
-        case 4:  // 复古港风妆: velvet crimson red + sculpted blush + strong 3D contour + crisp black winged liner + dark brows
+        case 4:  // 复古港风妆: velvet crimson red + sculpted blush + strong 3D contour + dark brows
             p.lipstick = 6.2f; p.lipstickColor = 3; p.lipFinish = 0;
             p.blusher = 3.5f;  p.blusherStyle = 3;
             p.contour = 5.2f;
             p.eyeshadow = 4.2f; p.eyeshadowColor = 0;
-            p.eyeliner = 5.5f;  p.eyelinerColor = 0;
             p.aegyoSal = 2.2f;
             p.eyebrow = 4.8f;  p.browColor = 0;
             p.brightEye = 3.8f;
@@ -367,19 +363,17 @@ void ApplyMakeupPreset(int index, BeautyParams& p) {
             p.blusher = 4.0f;  p.blusherStyle = 2;
             p.contour = 3.4f;
             p.eyeshadow = 3.8f; p.eyeshadowColor = 3;
-            p.eyeliner = 3.4f;  p.eyelinerColor = 1;
             p.aegyoSal = 3.4f;
             p.contactLens = 3.5f; p.contactShade = 0;
             p.eyebrow = 3.2f;  p.browColor = 2;
             p.brightEye = 3.5f;
             p.whitenTeeth = 2.8f;
             break;
-        case 6:  // 清冷轻欧美: dry-rose matte + sculpted contour + light smoky shadow + misty gray contacts + black liner
+        case 6:  // 清冷轻欧美: dry-rose matte + sculpted contour + light smoky shadow + misty gray contacts
             p.lipstick = 5.2f; p.lipstickColor = 7; p.lipFinish = 0;
             p.blusher = 3.2f;  p.blusherStyle = 3;
             p.contour = 5.8f;
             p.eyeshadow = 4.8f; p.eyeshadowColor = 5;
-            p.eyeliner = 5.4f;  p.eyelinerColor = 0;
             p.aegyoSal = 2.0f;
             p.contactLens = 4.6f; p.contactShade = 1;
             p.eyebrow = 4.4f;  p.browColor = 0;
