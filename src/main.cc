@@ -468,6 +468,21 @@ void ApplyFrameRateSafeDefaults(CameraProps* props, const char* where) {
             Logf("[CAM] low-light compensation disabled at %s", where);
         }
     }
+    // Enable hardware backlight compensation & 50Hz anti-flicker by default when
+    // supported (user camera_hw overrides are applied right after and always win).
+    const CameraPropInfo& blc = props->Info(CamProp::BacklightComp);
+    if (blc.supported && blc.writable && blc.maxValue >= 1 && blc.currentValue == 0) {
+        if (props->SetValue(CamProp::BacklightComp, 1, false)) {
+            Logf("[CAM] backlight compensation enabled at %s", where);
+        }
+    }
+    const CameraPropInfo& plf = props->Info(CamProp::PowerlineFreq);
+    if (plf.supported && plf.writable && plf.minValue <= 1 && plf.maxValue >= 1 &&
+        plf.currentValue == 0) {
+        if (props->SetValue(CamProp::PowerlineFreq, 1, false)) {
+            Logf("[CAM] powerline anti-flicker set to 50Hz at %s", where);
+        }
+    }
 }
 int ResolveDeviceIndex(const std::vector<std::string>& names, const std::string& wanted) {
     if (!wanted.empty()) {
@@ -1868,6 +1883,7 @@ int RunBeautyProbe(const std::string& root) {
     double lutPatchR = 0.0, lutPatchB = 0.0;
     for (const Case& c : cases) {
         BeautyParams p;
+        p.autoColorAlign = false;
         p.smooth = c.smooth;
         p.white = c.white;
         p.sharpen = c.sharpen;
@@ -1967,6 +1983,7 @@ int RunBeautyProbe(const std::string& root) {
             }
         }
         BeautyParams cp;
+        cp.autoColorAlign = false;
         cp.chromaEnabled = true;
         cp.chromaKeyMode = 1;
         cp.chromaKeyR = 34.0f / 255.0f;
@@ -2009,6 +2026,7 @@ int RunBeautyProbe(const std::string& root) {
         }
         engine.SetPortraitMask(pm);
         BeautyParams ap;
+        ap.autoColorAlign = false;
         ap.chromaEnabled = true;
         ap.chromaKeyMode = 0;
         ap.chromaSimilarity = 4.0f;
@@ -2076,6 +2094,7 @@ int RunBeautyProbe(const std::string& root) {
     bool animFxOk = false;
     {
         BeautyParams fp;
+        fp.autoColorAlign = false;
         fp.animStyle = 1;  // 星光闪烁
         fp.animStrength = 10.0f;
         fp.animSpeed = 5.0f;
@@ -2089,6 +2108,7 @@ int RunBeautyProbe(const std::string& root) {
                    aOk ? "OK" : "FAIL");
         }
         BeautyParams pp;
+        pp.autoColorAlign = false;
         pp.portrait916 = true;
         pp.portraitNative = false;  // compat 16:9 with bars
         bool pOk = false;
@@ -2154,6 +2174,7 @@ int RunBeautyProbe(const std::string& root) {
 
         engine.SetLandmarks(flm);
         BeautyParams wp;
+        wp.autoColorAlign = false;
         wp.slimFace = 7.0f;
         wp.bigEye = 6.0f;
         wp.sculpt.headShrink = 0.5f;
@@ -2179,7 +2200,65 @@ int RunBeautyProbe(const std::string& root) {
         }
         engine.SetLandmarks(FaceLandmarks{});
     }
-    animFxOk = animFxOk && denseWarpOk;
+
+    // Verify v5.1 automatic camera WB + backlight WDR alignment:
+    // (a) Dark cold-blue frame mimicking Logitech C930c -> neutralized & brightened
+    // (b) Bright neutral frame mimicking HP FHD -> practically untouched
+    bool autoAlignOk = false;
+    {
+        Frame coldDark;
+        coldDark.Allocate(W, H, PixelFormat::BGRA);
+        for (int y = 0; y < H; ++y) {
+            uint8_t* row = coldDark.data.data() + (size_t)y * coldDark.stride;
+            for (int x = 0; x < W; ++x) {
+                const bool inSubj = (y > H / 2 && x > W / 4 && x < W * 3 / 4);
+                row[x * 4 + 0] = inSubj ? 56 : 214;   // B (heavy blue cast)
+                row[x * 4 + 1] = inSubj ? 36 : 170;   // G
+                row[x * 4 + 2] = inSubj ? 38 : 127;   // R (severely low)
+                row[x * 4 + 3] = 255;
+            }
+        }
+        engine.ResetAutoColorAlign();
+        BeautyParams aa;
+        aa.autoColorAlign = true;
+        bool logiOk = false;
+        double wR = 0, wG = 0, wB = 0, sL = 0;
+        if (engine.Process(coldDark, aa) && engine.Output()) {
+            const uint8_t* ao = engine.Output();
+            const int ow = engine.OutputWidth(), oh = engine.OutputHeight();
+            const uint8_t* wallPx = ao + ((size_t)(oh / 4) * ow + (ow / 2)) * 4;
+            const uint8_t* subjPx = ao + ((size_t)(oh * 3 / 4) * ow + (ow / 2)) * 4;
+            wR = wallPx[0]; wG = wallPx[1]; wB = wallPx[2];
+            sL = 0.299 * subjPx[0] + 0.587 * subjPx[1] + 0.114 * subjPx[2];
+            logiOk = (fabs(wR - wB) < 22.0 && wG > 205.0 && sL > 82.0);
+        }
+
+        Frame brightHp;
+        brightHp.Allocate(W, H, PixelFormat::BGRA);
+        for (int y = 0; y < H; ++y) {
+            uint8_t* row = brightHp.data.data() + (size_t)y * brightHp.stride;
+            for (int x = 0; x < W; ++x) {
+                row[x * 4 + 0] = 240;  // B
+                row[x * 4 + 1] = 236;  // G
+                row[x * 4 + 2] = 236;  // R
+                row[x * 4 + 3] = 255;
+            }
+        }
+        engine.ResetAutoColorAlign();
+        bool hpOk = false;
+        double hpDelta = 999.0;
+        if (engine.Process(brightHp, aa) && engine.Output()) {
+            const uint8_t* ho = engine.Output();
+            const uint8_t* p = ho + ((size_t)(H / 2) * W + (W / 2)) * 4;
+            hpDelta = fabs((double)p[0] - 236.0) + fabs((double)p[1] - 236.0) +
+                      fabs((double)p[2] - 240.0);
+            hpOk = (hpDelta < 12.0);
+        }
+        autoAlignOk = logiOk && hpOk;
+        printf("auto align v5.1  : logi wall=(%.0f,%.0f,%.0f) faceL=%.0f  hpDelta=%.1f -> %s\n",
+               wR, wG, wB, sL, hpDelta, autoAlignOk ? "OK" : "FAIL");
+    }
+    animFxOk = animFxOk && denseWarpOk && autoAlignOk;
     const bool bypassOk = (detailBypass > 0 && detailOrig > 0 && fabs(detailBypass - detailOrig) < 0.001);
     if (detailBypass > 0 && detailOrig > 0) {
         printf("bypass           : detail %.3f vs original %.3f (delta %.4f)\n", detailBypass,
@@ -3484,6 +3563,7 @@ int main(int argc, char** argv) {
             return false;
         }
         ApplyFrameRateSafeDefaults(capture.Props(), "camera attach");
+        engine.ResetAutoColorAlign();
         if (!cfg.cameraHw.empty()) {
             const int applied = ApplyHwFromConfig(capture.Props(), cfg, capture.DeviceName());
             Logf("[CFG] camera_hw applied to '%s': %d", capture.DeviceName().c_str(), applied);

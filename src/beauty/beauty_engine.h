@@ -78,6 +78,7 @@ struct BeautyParams {
     float whitenTeeth = 0.0f; // 亮牙 0..10
 
     // Colour / light / LUT pass (ColorEffectFilter). Geometry-free on purpose.
+    bool autoColorAlign = true;  // 智能白平衡与背光提亮（默认开启，自动对齐明亮干净画质）
     float shadowLift = 0.0f;     // 阴影补光 0..10
     float highlightRoll = 0.0f;  // 高光抑制 0..10 (压制白板/顶灯反光)
     float faceLight = 0.0f;      // 虚拟补光灯 0..10 (中心椭圆人像补光)
@@ -172,6 +173,17 @@ public:
     // Portrait alpha matte from PersonSegmenter (used when chromaKeyMode == 0).
     void SetPortraitMask(const PortraitMask& mask) { portraitMask_ = mask; }
 
+    // Resets the temporal EMA state of auto WB + backlight WDR alignment
+    // (call when attaching or switching cameras so it converges immediately).
+    void ResetAutoColorAlign() {
+        autoWbR_ = 1.0f;
+        autoWbG_ = 1.0f;
+        autoWbB_ = 1.0f;
+        autoExp_ = 1.0f;
+        autoWdr_ = 0.0f;
+        autoAlignFrames_ = 0;
+    }
+
     // Live 468-pt micro-expression status for UI trigger lights.
     ExpressionLiveState LiveExpressions() const { return animFx_.LiveExpressions(); }
 
@@ -218,6 +230,12 @@ private:
 
     FaceLandmarks landmarks_;
     PortraitMask portraitMask_;
+    float autoWbR_ = 1.0f;
+    float autoWbG_ = 1.0f;
+    float autoWbB_ = 1.0f;
+    float autoExp_ = 1.0f;
+    float autoWdr_ = 0.0f;
+    int autoAlignFrames_ = 0;
     bool inited_ = false;
     std::string lastError_;
 };

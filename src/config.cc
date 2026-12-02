@@ -422,7 +422,8 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
         cfg.beauty.lipstickColor = (int)lipColorIdx;
     }
     // Colour / light / LUT pass. Old config.json files simply lack these keys
-    // and keep the zero defaults, which is exactly the neutral look.
+    // and keep the clean defaults (autoColorAlign=true aligns dim/blue cams).
+    GetBool(json, "auto_color_align", cfg.beauty.autoColorAlign);
     GetFloat(json, "shadow_lift", cfg.beauty.shadowLift);
     GetFloat(json, "highlight_roll", cfg.beauty.highlightRoll);
     GetFloat(json, "face_light", cfg.beauty.faceLight);
@@ -726,6 +727,9 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     sprintf_s(buf, sizeof(buf), "  \"bright_eye\": %.2f,\n", cfg.beauty.brightEye);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"whiten_teeth\": %.2f,\n", cfg.beauty.whitenTeeth);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"auto_color_align\": %s,\n",
+              cfg.beauty.autoColorAlign ? "true" : "false");
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"shadow_lift\": %.2f,\n", cfg.beauty.shadowLift);
     out += buf;

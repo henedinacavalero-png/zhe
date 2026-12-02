@@ -51,6 +51,12 @@ const char* kColorEffectFragmentShader = R"(
     uniform float lutSize;
     uniform float exposure;
     uniform float ruddy;
+    uniform float autoAlignOn;
+    uniform float autoWbR;
+    uniform float autoWbG;
+    uniform float autoWbB;
+    uniform float autoExp;
+    uniform float autoWdr;
 
     vec3 softCurve(vec3 c, float amount) {
         vec3 s = c * c * (3.0 - 2.0 * c);
@@ -172,6 +178,31 @@ const char* kColorEffectFragmentShader = R"(
 
     void main() {
         vec3 base = texture2D(inputImageTexture, textureCoordinate).rgb;
+
+        // ---- 00. Automatic camera WB + backlight WDR alignment ----
+        // Neutralises icy-blue / underexposed external webcams (e.g. Logitech C930c
+        // in front of a bright whiteboard) to match clean, bright laptop cameras,
+        // while staying an automatic no-op on already-balanced cameras.
+        if (autoAlignOn > 0.5) {
+            vec3 a = base * vec3(autoWbR, autoWbG, autoWbB);
+            a = a * autoExp;
+            vec3 hiEx = max(a - vec3(0.84), vec3(0.0));
+            a = mix(a, vec3(0.84) + hiEx / (vec3(1.0) + hiEx * 1.15), step(vec3(0.84), a));
+            a = clamp(a, 0.0, 1.0);
+            if (autoWdr > 0.005) {
+                float gam = 1.0 - 0.40 * autoWdr;
+                vec3 lifted = pow(max(a, vec3(0.0001)), vec3(gam));
+                float l0 = dot(a, vec3(0.299, 0.587, 0.114));
+                float toe = clamp((l0 - 0.015) / 0.075, 0.0, 1.0);
+                a = a + (lifted - a) * (0.48 + 0.52 * toe);
+                float cl = dot(a, vec3(0.299, 0.587, 0.114));
+                a = clamp(mix(vec3(cl), a, 1.0 + 0.16 * autoWdr), 0.0, 1.0);
+                float midW = 4.0 * cl * (1.0 - cl);
+                a.r = clamp(a.r + 0.025 * autoWdr * midW, 0.0, 1.0);
+                a.b = clamp(a.b - 0.015 * autoWdr * midW, 0.0, 1.0);
+            }
+            base = clamp(a, 0.0, 1.0);
+        }
 
         // ---- 0a. independent edge-aware USM clarity sharpen (works even at smooth=0) ----
         if (sharpen > 0.001) {
@@ -443,7 +474,10 @@ void ColorEffectFilter::SetGrade(const ColorGradeParams& g) {
                          Diff(g.vibrance, grade_.vibrance) || Diff(g.warmth, grade_.warmth) ||
                          Diff(g.tint, grade_.tint) || g.toneStyle != grade_.toneStyle ||
                          Diff(g.toneStrength, grade_.toneStrength) ||
-                         Diff(g.lutStrength, grade_.lutStrength);
+                         Diff(g.lutStrength, grade_.lutStrength) ||
+                         g.autoAlign != grade_.autoAlign || Diff(g.autoWbR, grade_.autoWbR) ||
+                         Diff(g.autoWbG, grade_.autoWbG) || Diff(g.autoWbB, grade_.autoWbB) ||
+                         Diff(g.autoExp, grade_.autoExp) || Diff(g.autoWdr, grade_.autoWdr);
     if (!changed) return;
 
     grade_ = g;
@@ -465,5 +499,11 @@ void ColorEffectFilter::SetGrade(const ColorGradeParams& g) {
         p->SetUniformValue("toneStrength", grade_.toneStrength);
         p->SetUniformValue("lutStrength", grade_.lutStrength);
         p->SetUniformValue("lutSize", lutSize_);
+        p->SetUniformValue("autoAlignOn", grade_.autoAlign ? 1.0f : 0.0f);
+        p->SetUniformValue("autoWbR", grade_.autoWbR);
+        p->SetUniformValue("autoWbG", grade_.autoWbG);
+        p->SetUniformValue("autoWbB", grade_.autoWbB);
+        p->SetUniformValue("autoExp", grade_.autoExp);
+        p->SetUniformValue("autoWdr", grade_.autoWdr);
     });
 }

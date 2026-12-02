@@ -46,6 +46,14 @@ struct ColorGradeParams {
     int toneStyle = 0;           // 0..9
     float toneStrength = 0.0f;   // 0..1
     float lutStrength = 0.0f;    // 0..1
+
+    // Automatic camera white-balance + backlight WDR alignment (step 00 in shader)
+    bool autoAlign = false;
+    float autoWbR = 1.0f;
+    float autoWbG = 1.0f;
+    float autoWbB = 1.0f;
+    float autoExp = 1.0f;
+    float autoWdr = 0.0f;
 };
 
 class ColorEffectFilter {

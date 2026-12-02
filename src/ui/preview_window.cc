@@ -2749,7 +2749,28 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cy += 34.0f * S;
             }
         } else if (ui.drawer == 3 && ui.colorSubTab == 1) {
-            // ---- 滤镜 -> 专业调色 (Accordion: 光影补光 / 色彩校准) ----
+            // ---- 滤镜 -> 专业调色 (Auto Camera Align + 光影补光 / 色彩校准) ----
+            {
+                const ImVec2 aMin(cdx, cy);
+                const ImVec2 aMax(cdx + cdw, cy + 44.0f * S);
+                auto ahit = cprobe("##col_auto_align", aMin, aMax);
+                const bool aOn = ui.params.autoColorAlign;
+                cdl->AddRectFilled(aMin, aMax, aOn ? colSelBg : colWhite, 8.0f * S);
+                cdl->AddRect(aMin, aMax, aOn ? colSelBorder : (ahit.first ? colInkDim : colLine),
+                             8.0f * S, 0, aOn ? 1.5f : 1.0f);
+                cdl->AddCircleFilled(ImVec2(aMin.x + 14.0f * S, aMin.y + 16.0f * S), 4.5f * S,
+                                     aOn ? JellyU32(theme_.mintB) : colLine);
+                cdl->AddText(fontBody_, 12.4f * S, ImVec2(aMin.x + 26.0f * S, aMin.y + 7.5f * S),
+                             colInk,
+                             aOn ? "智能画面校准（已开启）" : "智能画面校准（自动白平衡/背光）");
+                cdl->AddText(fontSmall_, 10.6f * S, ImVec2(aMin.x + 26.0f * S, aMin.y + 25.5f * S),
+                             colInkDim, "自动消除外接摄像头偏蓝与背光发暗，对齐干净明亮画质");
+                if (ahit.second) {
+                    ui.params.autoColorAlign = !ui.params.autoColorAlign;
+                    if (ui.params.autoColorAlign) ui.params.muteFilter = false;
+                }
+                cy += 52.0f * S;
+            }
             const bool ltOn = ui.params.shadowLift > 0.01f || ui.params.highlightRoll > 0.01f ||
                               ui.params.faceLight > 0.01f || ui.params.softGlow > 0.01f ||
                               std::fabs(ui.params.brightness) > 0.01f;
@@ -3707,6 +3728,27 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 if (nhit.first) ImGui::SetTooltip("调用当前摄像头的 Windows 原厂驱动属性对话框");
                 if (nhit.second) ui.nativePropsRequested = true;
                 cy += 44.0f * S;
+            }
+            {
+                const ImVec2 aMin(cdx, cy);
+                const ImVec2 aMax(cdx + cdw, cy + 44.0f * S);
+                auto ahit = cprobe("##hw_auto_align", aMin, aMax);
+                const bool aOn = ui.params.autoColorAlign;
+                cdl->AddRectFilled(aMin, aMax, aOn ? colSelBg : colWhite, 8.0f * S);
+                cdl->AddRect(aMin, aMax, aOn ? colSelBorder : (ahit.first ? colInkDim : colLine),
+                             8.0f * S, 0, aOn ? 1.5f : 1.0f);
+                cdl->AddCircleFilled(ImVec2(aMin.x + 14.0f * S, aMin.y + 16.0f * S), 4.5f * S,
+                                     aOn ? JellyU32(theme_.mintB) : colLine);
+                cdl->AddText(fontBody_, 12.4f * S, ImVec2(aMin.x + 26.0f * S, aMin.y + 7.5f * S),
+                             colInk,
+                             aOn ? "智能画面校准（已开启）" : "智能画面校准（自动白平衡/背光）");
+                cdl->AddText(fontSmall_, 10.6f * S, ImVec2(aMin.x + 26.0f * S, aMin.y + 25.5f * S),
+                             colInkDim, "自动校正罗技等外接摄像头发暗偏蓝，对齐本机明亮画质");
+                if (ahit.second) {
+                    ui.params.autoColorAlign = !ui.params.autoColorAlign;
+                    if (ui.params.autoColorAlign) ui.params.muteFilter = false;
+                }
+                cy += 52.0f * S;
             }
 
             if (!ui.cameraAdded || !ui.props || !ui.props->Attached()) {
