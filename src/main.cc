@@ -457,8 +457,14 @@ int CapturePropsRefresh(CameraProps* props) {
 // ~3 distinct frames per second while the stream still claims 30 fps. The
 // picture judders and is badly overexposed (measured luma 248 vs 155).
 // Turning it off restores 30 real fps with auto exposure still enabled.
-void ApplyFrameRateSafeDefaults(CameraProps* props, const char* where) {
+void ApplyFrameRateSafeDefaults(CameraProps* props, const std::string& deviceName,
+                                const char* where) {
     if (!props) return;
+    // Only apply the low-light 3fps workaround to HP built-in cameras; never
+    // poke UVC hardware registers on Logitech or other external cameras so the
+    // Windows / manufacturer driver property sheet has 100% conflict-free control.
+    const bool isHpBuiltin = (deviceName.find("HP ") != std::string::npos);
+    if (!isHpBuiltin) return;
     const CameraPropInfo& ll = props->Info(CamProp::LowLight);
     if (ll.supported && ll.writable && ll.currentValue != 0) {
         if (props->SetValue(CamProp::LowLight, 0, false)) {
@@ -466,21 +472,6 @@ void ApplyFrameRateSafeDefaults(CameraProps* props, const char* where) {
                    where);
             fflush(stdout);
             Logf("[CAM] low-light compensation disabled at %s", where);
-        }
-    }
-    // Enable hardware backlight compensation & 50Hz anti-flicker by default when
-    // supported (user camera_hw overrides are applied right after and always win).
-    const CameraPropInfo& blc = props->Info(CamProp::BacklightComp);
-    if (blc.supported && blc.writable && blc.maxValue >= 1 && blc.currentValue == 0) {
-        if (props->SetValue(CamProp::BacklightComp, 1, false)) {
-            Logf("[CAM] backlight compensation enabled at %s", where);
-        }
-    }
-    const CameraPropInfo& plf = props->Info(CamProp::PowerlineFreq);
-    if (plf.supported && plf.writable && plf.minValue <= 1 && plf.maxValue >= 1 &&
-        plf.currentValue == 0) {
-        if (props->SetValue(CamProp::PowerlineFreq, 1, false)) {
-            Logf("[CAM] powerline anti-flicker set to 50Hz at %s", where);
         }
     }
 }
@@ -1299,7 +1290,7 @@ int RunSelfTest(const std::string& root, const AppConfig& cfg, int deviceIndex, 
         return 2;
     }
 
-    ApplyFrameRateSafeDefaults(capture.Props(), "self-test");
+    ApplyFrameRateSafeDefaults(capture.Props(), capture.DeviceName(), "self-test");
     const int capW = capture.Width();
     const int capH = capture.Height();
     printf("[self-test] capture device : %s\n", capture.DeviceName().c_str());
@@ -3328,12 +3319,7 @@ int main(int argc, char** argv) {
             printf("[ERR] camera open failed: %s\n", capture.LastError().c_str());
             return 2;
         }
-        ApplyFrameRateSafeDefaults(capture.Props(), "startup");
-        if (!cfg.cameraHw.empty()) {
-            const int applied = ApplyHwFromConfig(capture.Props(), cfg, capture.DeviceName());
-            Logf("[CFG] camera_hw: %d entries, %d applied to '%s'", (int)cfg.cameraHw.size(), applied,
-                 capture.DeviceName().c_str());
-        }
+        ApplyFrameRateSafeDefaults(capture.Props(), capture.DeviceName(), "startup");
     }
 
     // Plug-and-play & boot-restore self-heal: if COM registration is missing or
@@ -3562,12 +3548,8 @@ int main(int argc, char** argv) {
             }
             return false;
         }
-        ApplyFrameRateSafeDefaults(capture.Props(), "camera attach");
+        ApplyFrameRateSafeDefaults(capture.Props(), capture.DeviceName(), "camera attach");
         engine.ResetAutoColorAlign();
-        if (!cfg.cameraHw.empty()) {
-            const int applied = ApplyHwFromConfig(capture.Props(), cfg, capture.DeviceName());
-            Logf("[CFG] camera_hw applied to '%s': %d", capture.DeviceName().c_str(), applied);
-        }
         activeCameraName = devices[idx];
         cameraAttachedAtMs = NowMs();
         ui.cameraAdded = true;
@@ -3723,9 +3705,6 @@ int main(int argc, char** argv) {
             out.preset = PresetKey(MatchPreset(out.beauty));
             out.push = pushEnabled;
             out.minimized = cfg.minimized;
-            if (ui.cameraAdded && capture.Props() && !out.deviceName.empty()) {
-                CollectHwIntoConfig(out, capture.Props(), out.deviceName);
-            }
             saveActiveSceneNow();
             std::string err;
             if (SaveConfig(configPath, out, err)) {

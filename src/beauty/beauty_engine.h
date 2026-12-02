@@ -78,7 +78,7 @@ struct BeautyParams {
     float whitenTeeth = 0.0f; // 亮牙 0..10
 
     // Colour / light / LUT pass (ColorEffectFilter). Geometry-free on purpose.
-    bool autoColorAlign = true;  // 智能白平衡与背光提亮（默认开启，自动对齐明亮干净画质）
+    bool autoColorAlign = false; // 智能白平衡与背光提亮（可选 GPU 校准，默认关闭保持原机画质）
     float shadowLift = 0.0f;     // 阴影补光 0..10
     float highlightRoll = 0.0f;  // 高光抑制 0..10 (压制白板/顶灯反光)
     float faceLight = 0.0f;      // 虚拟补光灯 0..10 (中心椭圆人像补光)
