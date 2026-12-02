@@ -4110,6 +4110,9 @@ int main(int argc, char** argv) {
 
         if (gotFrame) {
             lastLagMs = NowMs() - (double)work.captureTickMs;
+            // Expression trigger bursts were removed in v5.0.2; sanitize any legacy config flags.
+            ui.params.exprSmile = ui.params.exprMouth = ui.params.exprWink = ui.params.exprBrow =
+                false;
             // Only load & run FaceTracker while a face-driven slider is active.
             const BeautyParams& bp0 = ui.params;
             const bool needWarp = !bp0.muteWarp &&
@@ -4123,9 +4126,7 @@ int main(int argc, char** argv) {
                                     (bp0.eyebrow > 0.01f || bp0.lipstick > 0.01f ||
                                      bp0.blusher > 0.01f || bp0.eyeshadow > 0.01f ||
                                      bp0.brightEye > 0.01f || bp0.whitenTeeth > 0.01f);
-            const bool needExpr = !bp0.muteExpr &&
-                                  (bp0.exprSmile || bp0.exprMouth || bp0.exprWink ||
-                                   bp0.exprBrow || !bp0.stickerPath.empty());
+            const bool needExpr = !bp0.muteExpr && !bp0.stickerPath.empty();
             const bool needFace = needWarp || needSkinFace || needMakeup || needExpr;
             if (needFace) {
                 int expected = 0;

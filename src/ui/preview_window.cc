@@ -1460,8 +1460,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                                std::fabs(p.vibrance) > 0.01f || std::fabs(p.warmth) > 0.01f ||
                                std::fabs(p.tint) > 0.01f;
         const bool hasChroma = p.chromaEnabled;
-        const bool hasExpr = p.exprSmile || p.exprMouth || p.exprWink || p.exprBrow ||
-                             !p.stickerPath.empty();
+        const bool hasSticker = !p.stickerPath.empty();
         const bool hasAnim = p.animStyle > 0 && p.animStrength > 0.01f;
         const bool hasOverlay = !p.overlayPath.empty() && p.overlayOpacity > 0.01f;
 
@@ -1490,10 +1489,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                               p.chromaKeyMode == 0 ? "抠图 - AI 前景" : "抠图 - 绿/蓝幕", 4, 0,
                               &ui.params.muteChroma, 4});
         }
-        if (hasExpr) {
-            layers.push_back({"l_ex",
-                              !p.stickerPath.empty() ? "表情 - 贴纸/触发" : "表情 - 微表情触发",
-                              5, !p.stickerPath.empty() ? 1 : 0, &ui.params.muteExpr, 5});
+        if (hasSticker) {
+            layers.push_back({"l_ex", "贴纸 - 面部贴纸", 5, 0, &ui.params.muteExpr, 5});
         }
         if (hasAnim) {
             layers.push_back({"l_an", std::string("动画 - ") + AnimStyleNameZh(p.animStyle), 6, 0,
@@ -1708,7 +1705,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         };
         const RailItem items[9] = {
             {"美颜", 1, false}, {"美妆", 2, false}, {"滤镜", 3, false}, {"抠图", 4, false},
-            {"表情", 5, false}, {"动画", 6, false}, {"画面", 7, false},
+            {"贴纸", 5, false}, {"动画", 6, false}, {"画面", 7, false},
             {"硬件", 9, false}, {"设置", 8, false},
         };
         const float availRailH = bwmax(320.0f, canvasY1 - topH - 22.0f * S);
@@ -1764,13 +1761,22 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 dl->AddCircle(ImVec2(g.x, g.y - 1.5f * S), 2.2f * S, gcol, 12, 1.2f);
                 dl->PathArcTo(ImVec2(g.x, g.y + 5.5f * S), 4.0f * S, 3.4f, 6.0f, 10);
                 dl->PathStroke(gcol, 0, 1.2f);
-            } else if (i == 4) {  // 表情: wink face with star
-                dl->AddCircle(g, 6.8f * S, gcol, 18, 1.3f);
-                dl->AddLine(ImVec2(g.x - 3.8f * S, g.y - 1.5f * S),
-                            ImVec2(g.x - 1.2f * S, g.y - 1.5f * S), gcol, 1.2f);
-                dl->AddCircleFilled(ImVec2(g.x + 2.5f * S, g.y - 1.5f * S), 1.1f * S, gcol);
-                dl->PathArcTo(ImVec2(g.x, g.y + 1.5f * S), 2.6f * S, 0.2f, 2.9f, 10);
-                dl->PathStroke(gcol, 0, 1.2f);
+            } else if (i == 4) {  // 贴纸: crisp sticker/crown emblem
+                ImVec2 cr[5] = {
+                    ImVec2(g.x - 6.0f * S, g.y + 4.5f * S),
+                    ImVec2(g.x - 6.0f * S, g.y - 3.5f * S),
+                    ImVec2(g.x - 2.0f * S, g.y + 0.5f * S),
+                    ImVec2(g.x, g.y - 5.2f * S),
+                    ImVec2(g.x + 2.0f * S, g.y + 0.5f * S),
+                };
+                ImVec2 cr2[4] = {
+                    ImVec2(g.x + 2.0f * S, g.y + 0.5f * S),
+                    ImVec2(g.x + 6.0f * S, g.y - 3.5f * S),
+                    ImVec2(g.x + 6.0f * S, g.y + 4.5f * S),
+                    ImVec2(g.x - 6.0f * S, g.y + 4.5f * S),
+                };
+                dl->AddPolyline(cr, 5, gcol, 0, 1.3f);
+                dl->AddPolyline(cr2, 4, gcol, 0, 1.3f);
             } else if (i == 5) {  // 动画: 4-pt sparkle star
                 dl->AddLine(ImVec2(g.x, g.y - 6.5f * S), ImVec2(g.x, g.y + 6.5f * S), gcol, 1.4f);
                 dl->AddLine(ImVec2(g.x - 6.5f * S, g.y), ImVec2(g.x + 6.5f * S, g.y), gcol, 1.4f);
@@ -1818,7 +1824,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         const float dw = drawerW - 36.0f * S;
         float dy = topH + 14.0f * S;
         const char* titles[10] = {"", "美颜", "美妆", "滤镜与调色", "智能抠图",
-                                  "表情与贴纸", "氛围动画", "画面与边框", "系统设置", "硬件参数"};
+                                  "面部贴纸", "氛围动画", "画面与边框", "系统设置", "硬件参数"};
         const int tIdx = (ui.drawer >= 0 && ui.drawer < 10) ? ui.drawer : 0;
         textBold(ImVec2(dx, dy), colInk, 15.5f * S, titles[tIdx]);
 
@@ -1901,13 +1907,13 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     ui.params.chromaBgPath.clear();
                     ui.params.muteChroma = false;
                     ui.chromaPicking = false;
-                } else if (ui.drawer == 5 && ui.exprSubTab == 0) {
+                } else if (ui.drawer == 5) {
                     ui.params.exprSmile = ui.params.exprMouth = ui.params.exprWink =
                         ui.params.exprBrow = false;
-                } else if (ui.drawer == 5 && ui.exprSubTab == 1) {
                     ui.params.stickerPath.clear();
                     ui.params.stickerScale = 1.0f;
                     ui.params.stickerOffsetY = 0.0f;
+                    ui.params.muteExpr = false;
                 } else if (ui.drawer == 6) {
                     ui.params.animStyle = 0;
                     ui.params.animStrength = 6.0f;
@@ -1939,19 +1945,17 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         dl->AddLine(ImVec2(dx, dy), ImVec2(dx + dw, dy), colLine, 1.0f);
         dy += 10.0f * S;
 
-        // Level-2 sub-tabs (2 clean tabs for 美颜=1, 滤镜=3, 表情=5, 画面=7)
+        // Level-2 sub-tabs (2 clean tabs for 美颜=1, 滤镜=3, 画面=7)
         static int prevDrawer = -1;
         static int prevSubTab = -1;
         int curSubTab = 0;
-        if (ui.drawer == 1 || ui.drawer == 3 || ui.drawer == 5 || ui.drawer == 7) {
+        if (ui.drawer == 1 || ui.drawer == 3 || ui.drawer == 7) {
             const char* subLabels[2] = {
-                ui.drawer == 1 ? "美肤" : (ui.drawer == 3 ? "风格与 LUT" : (ui.drawer == 5 ? "表情触发" : "构图")),
-                ui.drawer == 1 ? "五官整形" : (ui.drawer == 3 ? "专业调色" : (ui.drawer == 5 ? "面部贴纸" : "边框与水印"))};
+                ui.drawer == 1 ? "美肤" : (ui.drawer == 3 ? "风格与 LUT" : "构图"),
+                ui.drawer == 1 ? "五官整形" : (ui.drawer == 3 ? "专业调色" : "边框与水印")};
             int* tabPtr = (ui.drawer == 1)
                               ? &ui.beautySubTab
-                              : ((ui.drawer == 3) ? &ui.colorSubTab
-                                                  : ((ui.drawer == 5) ? &ui.exprSubTab
-                                                                      : &ui.frameSubTab));
+                              : ((ui.drawer == 3) ? &ui.colorSubTab : &ui.frameSubTab);
             if (*tabPtr < 0 || *tabPtr >= 2) *tabPtr = 0;
             const float tabGap = 6.0f * S;
             const float tabW = (dw - tabGap) * 0.5f;
@@ -2153,40 +2157,10 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         static bool accChromaFine = false;
 
         if (ui.drawer == 1 && ui.beautySubTab == 0) {
-            // ---- 美颜 -> 美肤: ① 肤质快捷预设 (relocated from left bar!) -> ② 基础美肤 -> ③ 局部淡纹 ----
-            sectionHdr("① 肤质快捷预设（先定基调）");
-            {
-                const Preset activePreset = MatchPreset(ui.params);
-                const Preset kPresetButtons[4] = {Preset::Natural, Preset::Fresh,
-                                                  Preset::Backlight, Preset::Original};
-                const float pGap = 7.0f * S;
-                const float pW = (cdw - pGap) * 0.5f;
-                const float pH = 34.0f * S;
-                for (int i = 0; i < 4; ++i) {
-                    const int col = i % 2, row = i / 2;
-                    const ImVec2 mn(cdx + col * (pW + pGap), cy + row * (pH + pGap));
-                    const ImVec2 mx(mn.x + pW, mn.y + pH);
-                    char pid[24];
-                    std::snprintf(pid, sizeof(pid), "##skin_pre_%d", i);
-                    auto hit = cprobe(pid, mn, mx);
-                    const bool sel = (activePreset == kPresetButtons[i]);
-                    cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 7.0f * S);
-                    cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
-                                 7.0f * S, 0, sel ? 1.5f : 1.0f);
-                    const char* lbl = PresetLabelZh(kPresetButtons[i]);
-                    drawCentered(cdl, fontBody_, 12.5f * S, mn, mx, sel ? colInk : colInkDim, lbl);
-                    if (hit.second) {
-                        ApplyPreset(kPresetButtons[i], ui.params);
-                        ui.params.bypass = false;
-                        ui.params.muteSkin = false;
-                    }
-                }
-                cy += 2 * (pH + pGap) + 6.0f * S;
-            }
-
+            // ---- 美颜 -> 美肤: ① 基础美肤 -> ② 局部淡纹 ----
             const bool baseOn = ui.params.smooth > 0.01f || ui.params.white > 0.01f ||
                                 ui.params.sharpen > 0.01f || ui.params.ruddy > 0.01f;
-            if (accordion("##acc_skin_b", "② 基础美肤（高低频分离）", &accSkinBase, baseOn)) {
+            if (accordion("##acc_skin_b", "① 基础美肤（高低频分离）", &accSkinBase, baseOn)) {
                 slider("##s_smooth", "磨皮（高低频匀肤）", &ui.params.smooth, 0.0f, 10.0f, "%.1f",
                        false, 0.0f);
                 slider("##s_skintex", "质感保留（防塑料假面）", &ui.params.skinTexture, 0.0f, 10.0f,
@@ -2198,7 +2172,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             }
 
             const bool detOn = ui.params.darkCircle > 0.01f || ui.params.nasolabial > 0.01f;
-            if (accordion("##acc_skin_d", "③ 局部淡纹（去疲态阴影）", &accSkinDetail, detOn)) {
+            if (accordion("##acc_skin_d", "② 局部淡纹（去疲态阴影）", &accSkinDetail, detOn)) {
                 slider("##s_darkc", "祛黑眼圈", &ui.params.darkCircle, 0.0f, 10.0f, "%.1f", false);
                 slider("##s_naso", "淡化法令纹", &ui.params.nasolabial, 0.0f, 10.0f, "%.1f", false);
             }
@@ -3419,61 +3393,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                              "提示：将任意 PNG/JPG 放入 backgrounds\\ 自动识别。");
                 cy += 22.0f * S;
             }
-        } else if (ui.drawer == 5 && ui.exprSubTab == 0) {
-            // ---- 表情 -> 表情触发 (468-pt real-time micro-expression bursts) ----
-            faceStatusPill("开启下方任意表情触发时自动启用人脸追踪",
-                           "人脸追踪已锁定 · 做表情实时触发特效");
-
-            sectionHdr("微表情特效开关（零新增模型）");
-            struct ExprCard {
-                const char* id;
-                const char* title;
-                const char* desc;
-                bool* flag;
-                bool live;
-            };
-            ExprCard cards[4] = {
-                {"##ex_sm", "微笑触发", "嘴角微笑 -> 脸颊飘起粉红爱心", &ui.params.exprSmile,
-                 ui.liveExpr.smile},
-                {"##ex_mo", "张嘴惊讶", "张大嘴巴 -> 屏幕边缘星光礼花爆发", &ui.params.exprMouth,
-                 ui.liveExpr.mouthOpen},
-                {"##ex_wk", "眨眼 Wink", "单眼眨眼 -> 眼周闪耀金色星芒", &ui.params.exprWink,
-                 ui.liveExpr.wink},
-                {"##ex_br", "挑眉触发", "抬起眉毛 -> 头顶浮现金色聚光星环", &ui.params.exprBrow,
-                 ui.liveExpr.browRaise},
-            };
-            for (int i = 0; i < 4; ++i) {
-                const float cH = 50.0f * S;
-                const ImVec2 mn(cdx, cy);
-                const ImVec2 mx(cdx + cdw, cy + cH);
-                auto hit = cprobe(cards[i].id, mn, mx);
-                const bool on = *cards[i].flag;
-                cdl->AddRectFilled(mn, mx, on ? colSelBg : colWhite, 8.0f * S);
-                cdl->AddRect(mn, mx, on ? colSelBorder : (hit.first ? colInkDim : colLine),
-                             8.0f * S, 0, on ? 1.5f : 1.0f);
-                const ImU32 dotC = cards[i].live
-                                       ? IM_COL32(34, 197, 94, 255)
-                                       : (on ? JellyU32(theme_.mintB) : colLine);
-                cdl->AddCircleFilled(ImVec2(mn.x + 14.0f * S, mn.y + 18.0f * S), 4.5f * S, dotC);
-                cdl->AddText(fontBody_, 13.0f * S, ImVec2(mn.x + 26.0f * S, mn.y + 10.0f * S),
-                             colInk, cards[i].title);
-                if (cards[i].live) {
-                    const ImVec2 tMin(mx.x - 52.0f * S, mn.y + 8.0f * S);
-                    const ImVec2 tMax(mx.x - 8.0f * S, mn.y + 24.0f * S);
-                    cdl->AddRectFilled(tMin, tMax, IM_COL32(220, 252, 231, 255), 5.0f * S);
-                    cdl->AddText(fontSmall_, 10.5f * S, ImVec2(tMin.x + 6.0f * S, tMin.y + 2.5f * S),
-                                 IM_COL32(22, 101, 52, 255), "已触发");
-                }
-                cdl->AddText(fontSmall_, 11.0f * S, ImVec2(mn.x + 26.0f * S, mn.y + 29.0f * S),
-                             colInkDim, cards[i].desc);
-                if (hit.second) {
-                    *cards[i].flag = !*cards[i].flag;
-                    if (*cards[i].flag) ui.params.muteExpr = false;
-                }
-                cy += cH + 8.0f * S;
-            }
-        } else if (ui.drawer == 5 && ui.exprSubTab == 1) {
-            // ---- 表情 -> 面部贴纸 (face-anchored transparent PNG) ----
+        } else if (ui.drawer == 5) {
+            // ---- 贴纸 (Dedicated 1st-level drawer: face-anchored transparent PNG) ----
             faceStatusPill("选择贴纸自动跟随 468 点头部位置与倾角",
                            "人脸追踪已锁定 · 贴纸实时跟随中");
 
