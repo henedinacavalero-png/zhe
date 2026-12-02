@@ -30,8 +30,11 @@
 struct UiState {
     BeautyParams params;
     std::vector<std::string> devices;
-    int deviceIndex = 0;
-    bool deviceChanged = false;   // user picked another camera
+    int deviceIndex = -1;
+    bool cameraAdded = false;       // true only after user explicitly adds a camera to this scene
+    bool deviceChanged = false;     // user picked/added a camera
+    bool cameraRemoveRequested = false;  // user clicked x to detach camera from current scene
+    bool deviceRefreshRequested = false; // user clicked refresh inside camera picker
     bool saveRequested = false;   // "保存为默认配置"
     bool nativePropsRequested = false;  // "画面调整…" -> open the driver property sheet
     bool pushEnabled = true;
@@ -75,7 +78,10 @@ struct UiState {
     std::string activeUserPreset;
     bool presetSaveRequested = false;
     std::string presetSaveName;
+    bool presetCreateRequested = false;   // "+" adds a brand-new scene using clean default config
+    std::string presetCreateName;
     std::string presetLoadPath;
+    std::string presetLoadName;
     std::string presetDeletePath;
     std::string presetExportPath;
     bool presetImportRequested = false;

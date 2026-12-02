@@ -569,7 +569,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
     // ---- video, fitted inside the canvas and centred -------------------
-    if (frameSrv_ && imgWidth > 0 && imgHeight > 0) {
+    if (ui.cameraAdded && frameSrv_ && imgWidth > 0 && imgHeight > 0) {
         const float pad = 12.0f * S;
         const float availW = bwmax(1.0f, canvasX1 - canvasX0 - pad * 2);
         const float availH = bwmax(1.0f, canvasY1 - canvasY0 - pad * 2);
@@ -674,6 +674,71 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             dl->AddText(fontSmall_, 12.5f * S, ImVec2(bMin.x + 14.0f * S, bMin.y + 6.0f * S),
                         IM_COL32(255, 255, 255, 245), hint);
         }
+    } else {
+        // Standby canvas: camera is NOT auto-invoked on startup or in new default scenes.
+        const float cx = (canvasX0 + canvasX1) * 0.5f;
+        const float cy = (canvasY0 + canvasY1) * 0.5f;
+        const float cardW = bwmin(340.0f * S, bwmax(220.0f * S, (canvasX1 - canvasX0) - 48.0f * S));
+        const float cardH = ui.cameraAdded ? 128.0f * S : 176.0f * S;
+        const ImVec2 cMin(cx - cardW * 0.5f, cy - cardH * 0.5f);
+        const ImVec2 cMax(cx + cardW * 0.5f, cy + cardH * 0.5f);
+        dl->AddRectFilled(cMin, cMax, IM_COL32(28, 32, 41, 235), 14.0f * S);
+        dl->AddRect(cMin, cMax, IM_COL32(55, 63, 78, 220), 14.0f * S, 0, 1.2f);
+
+        // Minimalist camera icon
+        const ImVec2 ic(cx, cMin.y + 38.0f * S);
+        const ImU32 icCol = ui.cameraAdded ? JellyU32(theme_.mintB) : IM_COL32(255, 212, 38, 235);
+        dl->AddRect(ImVec2(ic.x - 16.0f * S, ic.y - 10.0f * S),
+                    ImVec2(ic.x + 12.0f * S, ic.y + 10.0f * S), icCol, 4.0f * S, 0, 1.8f);
+        dl->AddTriangle(ImVec2(ic.x + 12.0f * S, ic.y - 4.0f * S),
+                        ImVec2(ic.x + 21.0f * S, ic.y - 9.0f * S),
+                        ImVec2(ic.x + 21.0f * S, ic.y + 9.0f * S), icCol, 1.6f);
+        dl->AddCircle(ImVec2(ic.x - 2.0f * S, ic.y), 4.5f * S, icCol, 18, 1.6f);
+
+        const std::string curScene = ui.activeUserPreset.empty() ? "场景1" : ui.activeUserPreset;
+        if (!ui.cameraAdded) {
+            const char* title = "当前场景未添加摄像头";
+            const float tw =
+                fontBody_ ? fontBody_->CalcTextSizeA(15.5f * S, 10000.0f, 0.0f, title).x : 160.0f;
+            dl->AddText(fontBody_, 15.5f * S, ImVec2(cx - tw * 0.5f, cMin.y + 62.0f * S),
+                        IM_COL32(245, 247, 252, 245), title);
+
+            std::string sub = "请自主选择摄像头加入「" + curScene + "」";
+            const float sw =
+                fontSmall_ ? fontSmall_->CalcTextSizeA(12.0f * S, 10000.0f, 0.0f, sub.c_str()).x
+                           : 180.0f;
+            dl->AddText(fontSmall_, 12.0f * S, ImVec2(cx - sw * 0.5f, cMin.y + 88.0f * S),
+                        IM_COL32(168, 177, 194, 235), sub.c_str());
+
+            const float bw = 166.0f * S;
+            const float bh = 36.0f * S;
+            const ImVec2 bMin(cx - bw * 0.5f, cMax.y - bh - 20.0f * S);
+            const ImVec2 bMax(cx + bw * 0.5f, cMax.y - 20.0f * S);
+            ImGui::SetCursorScreenPos(bMin);
+            ImGui::InvisibleButton("##canvas_add_cam", ImVec2(bw, bh));
+            const bool hov = ImGui::IsItemHovered();
+            dl->AddRectFilled(bMin, bMax, hov ? colAccentHover : colAccent, 18.0f * S);
+            const char* btnLbl = "+ 选择摄像头加入";
+            const float blw =
+                fontBody_ ? fontBody_->CalcTextSizeA(13.5f * S, 10000.0f, 0.0f, btnLbl).x : 110.0f;
+            dl->AddText(fontBody_, 13.5f * S,
+                        ImVec2(cx - blw * 0.5f, bMin.y + (bh - 15.0f * S) * 0.5f),
+                        JellyU32(theme_.ink), btnLbl);
+            if (ImGui::IsItemClicked()) ImGui::OpenPopup("##devlist");
+        } else {
+            const char* title = "正在启动摄像头…";
+            const float tw =
+                fontBody_ ? fontBody_->CalcTextSizeA(15.0f * S, 10000.0f, 0.0f, title).x : 120.0f;
+            dl->AddText(fontBody_, 15.0f * S, ImVec2(cx - tw * 0.5f, cMin.y + 66.0f * S),
+                        IM_COL32(245, 247, 252, 245), title);
+            const char* dn = (ui.deviceIndex >= 0 && ui.deviceIndex < (int)ui.devices.size())
+                                 ? ui.devices[ui.deviceIndex].c_str()
+                                 : "";
+            const float dw2 =
+                fontSmall_ ? fontSmall_->CalcTextSizeA(12.0f * S, 10000.0f, 0.0f, dn).x : 100.0f;
+            dl->AddText(fontSmall_, 12.0f * S, ImVec2(cx - dw2 * 0.5f, cMin.y + 92.0f * S),
+                        IM_COL32(168, 177, 194, 235), dn);
+        }
     }
 
     // ---- helpers -------------------------------------------------------
@@ -708,20 +773,30 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
 
         // live status pill, right aligned
         char pill[128];
-        if (!ui.captureAlive) {
+        ImU32 dotCol = JellyU32(theme_.mintB);
+        ImU32 txtCol = colInk;
+        if (!ui.cameraAdded) {
+            std::snprintf(pill, sizeof(pill), "待机 · 未添加摄像头");
+            dotCol = JellyU32(theme_.amber);
+            txtCol = colInkDim;
+        } else if (!ui.captureAlive) {
             std::snprintf(pill, sizeof(pill), "采集已中断 · 请检查摄像头");
+            dotCol = IM_COL32(220, 68, 68, 255);
+            txtCol = IM_COL32(185, 28, 28, 255);
+        } else if (ui.outW <= 0 || ui.outH <= 0) {
+            std::snprintf(pill, sizeof(pill), "摄像头启动中…");
+            dotCol = JellyU32(theme_.amber);
         } else {
-            std::snprintf(pill, sizeof(pill), "%dx%d · %d fps", ui.outW > 0 ? ui.outW : imgWidth,
-                          ui.outH > 0 ? ui.outH : imgHeight, (int)(ui.fps + 0.5f));
+            std::snprintf(pill, sizeof(pill), "%dx%d · %d fps", ui.outW, ui.outH,
+                          (int)(ui.fps + 0.5f));
         }
         const float pw = textW(pill);
         const ImVec2 pMax(cw - 20.0f * S, topH * 0.5f + 13.0f * S);
         const ImVec2 pMin(pMax.x - pw - 28.0f * S, pMax.y - 26.0f * S);
         dl->AddRectFilled(pMin, pMax, JellyU32(theme_.pillBg), 13.0f * S);
-        const ImU32 dotCol = ui.captureAlive ? JellyU32(theme_.mintB) : IM_COL32(220, 68, 68, 255);
         dl->AddCircleFilled(ImVec2(pMin.x + 13.0f * S, (pMin.y + pMax.y) * 0.5f), 3.5f * S, dotCol);
-        dl->AddText(fontBody_, 13.0f * S, ImVec2(pMin.x + 22.0f * S, pMin.y + 6.0f * S),
-                    ui.captureAlive ? colInk : IM_COL32(185, 28, 28, 255), pill);
+        dl->AddText(fontBody_, 13.0f * S, ImVec2(pMin.x + 22.0f * S, pMin.y + 6.0f * S), txtCol,
+                    pill);
     }
 
     // ---- left column: Scene Switcher + Live Effect Layer Tree + Save ---
@@ -761,12 +836,27 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                         0, 1.0f);
             dl->AddText(fontBody_, 14.0f * S, ImVec2(addMin.x + 7.5f * S, addMin.y + 1.0f * S),
                         colInk, "+");
-            if (ahit.first) ImGui::SetTooltip("保存当前全部效果为新场景");
+            if (ahit.first) ImGui::SetTooltip("新建场景（使用默认配置，不复制当前场景）");
             if (ahit.second) {
                 addingPreset = !addingPreset;
                 if (addingPreset) {
-                    std::snprintf(presetNameBuf, sizeof(presetNameBuf), "场景%zu",
-                                  ui.userPresets.size() + 1);
+                    int nextNum = 1;
+                    for (int cand = 1; cand <= 99; ++cand) {
+                        char tmpName[32];
+                        std::snprintf(tmpName, sizeof(tmpName), "场景%d", cand);
+                        bool exists = false;
+                        for (const auto& up : ui.userPresets) {
+                            if (up.name == tmpName) {
+                                exists = true;
+                                break;
+                            }
+                        }
+                        if (!exists) {
+                            nextNum = cand;
+                            break;
+                        }
+                    }
+                    std::snprintf(presetNameBuf, sizeof(presetNameBuf), "场景%d", nextNum);
                 }
             }
         }
@@ -774,7 +864,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
 
         if (addingPreset) {
             ImGui::SetCursorScreenPos(ImVec2(lx, sy));
-            ImGui::SetNextItemWidth(lw - 42.0f * S);
+            ImGui::SetNextItemWidth(lw - 46.0f * S);
             ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(1, 1, 1, 1));
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.11f, 0.14f, 0.19f, 1.0f));
             ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 5.0f * S);
@@ -784,15 +874,15 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             ImGui::PopStyleVar(2);
             ImGui::PopStyleColor(2);
 
-            const ImVec2 okMin(lx + lw - 38.0f * S, sy);
+            const ImVec2 okMin(lx + lw - 42.0f * S, sy);
             const ImVec2 okMax(lx + lw, sy + 24.0f * S);
             auto ohit = probe("##up_ok", okMin, okMax);
             dl->AddRectFilled(okMin, okMax, colAccent, 5.0f * S);
-            dl->AddText(fontSmall_, 11.5f * S, ImVec2(okMin.x + 12.0f * S, okMin.y + 5.0f * S),
-                        colInk, "存");
+            dl->AddText(fontSmall_, 11.5f * S, ImVec2(okMin.x + 9.0f * S, okMin.y + 5.0f * S),
+                        colInk, "新建");
             if ((enter || ohit.second) && presetNameBuf[0] != '\0') {
-                ui.presetSaveName = presetNameBuf;
-                ui.presetSaveRequested = true;
+                ui.presetCreateName = presetNameBuf;
+                ui.presetCreateRequested = true;
                 addingPreset = false;
             }
             sy += 30.0f * S;
@@ -828,9 +918,9 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 pdl->AddText(fontSmall_, 11.5f * S,
                              ImVec2(cardMin.x + 7.0f * S, cardMin.y + 5.5f * S),
                              sel ? colInk : colInkDim, up.name.c_str());
-                if (cclk) {
+                if (cclk && up.name != ui.activeUserPreset) {
                     ui.presetLoadPath = up.fullPath;
-                    ui.activeUserPreset = up.name;
+                    ui.presetLoadName = up.name;
                 }
 
                 const ImVec2 eMin(cardMax.x + 3.0f * S, pcy + 1.0f * S);
@@ -872,34 +962,76 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         dl->AddLine(ImVec2(lx, sy), ImVec2(lx + lw, sy), colLine, 1.0f);
         sy += 10.0f * S;
 
-        // 2) Camera root source node (click to switch physical camera)
-        const ImVec2 cbMin(lx, sy);
-        const ImVec2 cbMax(lx + lw, sy + 34.0f * S);
-        auto cam = probe("##camcombo", cbMin, cbMax);
-        dl->AddRectFilled(cbMin, cbMax, cam.first ? JellyU32(theme_.pillBg) : colWhite, 7.0f * S);
-        dl->AddRect(cbMin, cbMax, cam.first ? colInkDim : colLine, 7.0f * S, 0, 1.0f);
-        const ImU32 camDot = !ui.captureAlive ? IM_COL32(220, 68, 68, 255)
-                           : (imgWidth > 0)   ? JellyU32(theme_.mintB)
-                                              : JellyU32(theme_.inkDim);
-        dl->AddCircleFilled(ImVec2(cbMin.x + 12.0f * S, (cbMin.y + cbMax.y) * 0.5f), 4.0f * S,
-                            camDot);
-        const char* devName = (ui.deviceIndex >= 0 && ui.deviceIndex < (int)ui.devices.size())
-                                  ? ui.devices[ui.deviceIndex].c_str()
-                                  : "(未找到摄像头)";
-        std::string camLabel = std::string("摄像头 · ") + devName;
-        if (camLabel.size() > 26) camLabel = camLabel.substr(0, 24) + "..";
-        dl->AddText(fontSmall_, 12.0f * S, ImVec2(cbMin.x + 22.0f * S, cbMin.y + 9.5f * S), colInk,
-                    camLabel.c_str());
-        if (cam.first) ImGui::SetTooltip("点击切换物理摄像头 (%s)", devName);
-        if (cam.second) ImGui::OpenPopup("##devlist");
+        // 2) Camera root source node (unattached by default -> "+ 添加摄像头"; attached -> switch or "x" remove)
+        if (!ui.cameraAdded) {
+            const ImVec2 cbMin(lx, sy);
+            const ImVec2 cbMax(lx + lw, sy + 34.0f * S);
+            auto cam = probe("##camcombo", cbMin, cbMax);
+            dl->AddRectFilled(cbMin, cbMax, cam.first ? colSelBg : JellyU32(theme_.pillBg),
+                              7.0f * S);
+            dl->AddRect(cbMin, cbMax, cam.first ? colSelBorder : colLine, 7.0f * S, 0,
+                        cam.first ? 1.3f : 1.0f);
+            const char* addLbl = "+ 添加摄像头";
+            const float alw = textW(addLbl);
+            dl->AddText(fontBody_, 13.0f * S,
+                        ImVec2(cbMin.x + (lw - alw) * 0.5f, cbMin.y + 8.5f * S), colInk, addLbl);
+            if (cam.first) ImGui::SetTooltip("自主选择物理摄像头加入当前场景");
+            if (cam.second) ImGui::OpenPopup("##devlist");
+        } else {
+            const float rmW = 26.0f * S;
+            const ImVec2 cbMin(lx, sy);
+            const ImVec2 cbMax(lx + lw - rmW - 4.0f * S, sy + 34.0f * S);
+            auto cam = probe("##camcombo", cbMin, cbMax);
+            dl->AddRectFilled(cbMin, cbMax, cam.first ? JellyU32(theme_.pillBg) : colWhite,
+                              7.0f * S);
+            dl->AddRect(cbMin, cbMax, cam.first ? colInkDim : colLine, 7.0f * S, 0, 1.0f);
+            const ImU32 camDot = !ui.captureAlive ? IM_COL32(220, 68, 68, 255)
+                               : (imgWidth > 0)   ? JellyU32(theme_.mintB)
+                                                  : JellyU32(theme_.amber);
+            dl->AddCircleFilled(ImVec2(cbMin.x + 11.0f * S, (cbMin.y + cbMax.y) * 0.5f), 4.0f * S,
+                                camDot);
+            const char* devName = (ui.deviceIndex >= 0 && ui.deviceIndex < (int)ui.devices.size())
+                                      ? ui.devices[ui.deviceIndex].c_str()
+                                      : "(摄像头)";
+            std::string camLabel = std::string("摄像头 · ") + devName;
+            if (camLabel.size() > 22) camLabel = camLabel.substr(0, 20) + "..";
+            dl->AddText(fontSmall_, 11.8f * S, ImVec2(cbMin.x + 20.0f * S, cbMin.y + 9.5f * S),
+                        colInk, camLabel.c_str());
+            if (cam.first) ImGui::SetTooltip("点击切换摄像头 (%s)", devName);
+            if (cam.second) ImGui::OpenPopup("##devlist");
+
+            // Remove camera button ("x") -> stops physical camera cleanly
+            const ImVec2 rMin(cbMax.x + 4.0f * S, sy);
+            const ImVec2 rMax(lx + lw, sy + 34.0f * S);
+            auto rhit = probe("##cam_rm", rMin, rMax);
+            dl->AddRectFilled(rMin, rMax, rhit.first ? IM_COL32(254, 226, 226, 255) : colWhite,
+                              7.0f * S);
+            dl->AddRect(rMin, rMax, rhit.first ? IM_COL32(220, 68, 68, 255) : colLine, 7.0f * S, 0,
+                        1.0f);
+            dl->AddText(fontBody_, 13.0f * S, ImVec2(rMin.x + 8.5f * S, rMin.y + 8.0f * S),
+                        rhit.first ? IM_COL32(185, 28, 28, 255) : colInkDim, "x");
+            if (rhit.first) ImGui::SetTooltip("从当前场景移除摄像头（关闭摄像头采集）");
+            if (rhit.second) ui.cameraRemoveRequested = true;
+        }
         if (ImGui::BeginPopup("##devlist")) {
+            int shown = 0;
             for (int i = 0; i < (int)ui.devices.size(); ++i) {
-                if (ImGui::Selectable(ui.devices[i].c_str(), i == ui.deviceIndex)) {
-                    if (i != ui.deviceIndex) {
+                if (ui.devices[i].find("DirectShow Softcam") != std::string::npos) continue;
+                ++shown;
+                const bool isCur = ui.cameraAdded && (i == ui.deviceIndex);
+                if (ImGui::Selectable(ui.devices[i].c_str(), isCur)) {
+                    if (!isCur) {
                         ui.deviceIndex = i;
                         ui.deviceChanged = true;
                     }
                 }
+            }
+            if (shown == 0) {
+                ImGui::TextDisabled("未检测到可用摄像头");
+            }
+            ImGui::Separator();
+            if (ImGui::Selectable("刷新摄像头列表")) {
+                ui.deviceRefreshRequested = true;
             }
             ImGui::EndPopup();
         }
@@ -970,10 +1102,17 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         ImDrawList* ldl = ImGui::GetWindowDrawList();
         float lcy = ImGui::GetCursorScreenPos().y;
         if (layers.empty()) {
-            ldl->AddText(fontSmall_, 11.5f * S, ImVec2(lx + 10.0f * S, lcy + 8.0f * S), colInkDim,
-                         "当前为原画状态");
-            ldl->AddText(fontSmall_, 11.0f * S, ImVec2(lx + 10.0f * S, lcy + 26.0f * S), colInkDim,
-                         "点右侧图标添加美颜与特效");
+            if (!ui.cameraAdded) {
+                ldl->AddText(fontSmall_, 11.5f * S, ImVec2(lx + 10.0f * S, lcy + 8.0f * S), colInkDim,
+                             "尚未添加摄像头");
+                ldl->AddText(fontSmall_, 11.0f * S, ImVec2(lx + 10.0f * S, lcy + 26.0f * S), colInkDim,
+                             "点上方或画布中央加入摄像头");
+            } else {
+                ldl->AddText(fontSmall_, 11.5f * S, ImVec2(lx + 10.0f * S, lcy + 8.0f * S), colInkDim,
+                             "当前为原画状态");
+                ldl->AddText(fontSmall_, 11.0f * S, ImVec2(lx + 10.0f * S, lcy + 26.0f * S), colInkDim,
+                             "点右侧图标添加美颜与特效");
+            }
             lcy += 48.0f * S;
         } else {
             // Vertical branch line linking child effect layers to the camera node

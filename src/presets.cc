@@ -88,7 +88,8 @@ std::vector<UserPreset> ScanUserPresets(const std::string& presetsDirUtf8) {
 }
 
 bool SaveUserPreset(const std::string& presetsDirUtf8, const std::string& nameUtf8,
-                    const BeautyParams& params, std::string& outPathUtf8, std::string& err) {
+                    const BeautyParams& params, std::string& outPathUtf8, std::string& err,
+                    const std::string& deviceName) {
     const std::string clean = SanitizePresetName(nameUtf8);
     if (clean.empty()) {
         err = "preset name is empty";
@@ -98,23 +99,26 @@ bool SaveUserPreset(const std::string& presetsDirUtf8, const std::string& nameUt
     if (!wdir.empty()) CreateDirectoryW(wdir.c_str(), nullptr);
 
     outPathUtf8 = presetsDirUtf8 + "\\" + clean + ".json";
-    return ExportUserPresetFile(outPathUtf8, params, err);
+    return ExportUserPresetFile(outPathUtf8, params, err, deviceName);
 }
 
 bool ExportUserPresetFile(const std::string& pathUtf8, const BeautyParams& params,
-                          std::string& err) {
+                          std::string& err, const std::string& deviceName) {
     AppConfig tmp;
+    tmp.deviceName = deviceName;
     tmp.beauty = params;
     tmp.beauty.bypass = false;
     tmp.preset = "custom";
     return SaveConfig(pathUtf8, tmp, err);
 }
 
-bool LoadUserPresetFile(const std::string& pathUtf8, BeautyParams& outParams) {
+bool LoadUserPresetFile(const std::string& pathUtf8, BeautyParams& outParams,
+                        std::string* outDeviceName) {
     AppConfig tmp;
     if (!LoadConfig(pathUtf8, tmp)) return false;
     outParams = tmp.beauty;
     outParams.bypass = false;
+    if (outDeviceName) *outDeviceName = tmp.deviceName;
     return true;
 }
 

@@ -23,6 +23,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -2952,17 +2953,22 @@ int main(int argc, char** argv) {
         hasNew = true;
     };
 
-    capture.Start(deviceIndex, g_capCfg, frameCallback);
-    if (!capture.WaitReady(10000)) {
-        printf("[ERR] camera open failed: %s\n", capture.LastError().c_str());
-        return 2;
-    }
-
-    ApplyFrameRateSafeDefaults(capture.Props(), "startup");
-    if (!cfg.cameraHw.empty()) {
-        const int applied = ApplyHwFromConfig(capture.Props(), cfg, capture.DeviceName());
-        Logf("[CFG] camera_hw: %d entries, %d applied to '%s'", (int)cfg.cameraHw.size(), applied,
-             capture.DeviceName().c_str());
+    // Startup policy: default to "场景1" WITHOUT auto-invoking any physical
+    // camera (the user explicitly adds a camera to the scene). Only the CLI
+    // --snapshot diagnostic mode opens the camera automatically.
+    const bool autoOpenForSnapshot = !snapshotPath.empty();
+    if (autoOpenForSnapshot) {
+        capture.Start(deviceIndex, g_capCfg, frameCallback);
+        if (!capture.WaitReady(10000)) {
+            printf("[ERR] camera open failed: %s\n", capture.LastError().c_str());
+            return 2;
+        }
+        ApplyFrameRateSafeDefaults(capture.Props(), "startup");
+        if (!cfg.cameraHw.empty()) {
+            const int applied = ApplyHwFromConfig(capture.Props(), cfg, capture.DeviceName());
+            Logf("[CFG] camera_hw: %d entries, %d applied to '%s'", (int)cfg.cameraHw.size(), applied,
+                 capture.DeviceName().c_str());
+        }
     }
 
     // Plug-and-play & boot-restore self-heal: if COM registration is missing or
@@ -2979,11 +2985,17 @@ int main(int argc, char** argv) {
     }
 
     SoftcamSink sink;
+    int sinkW = (autoOpenForSnapshot && capture.Width() > 0) ? capture.Width()
+                                                             : (cfg.width > 0 ? cfg.width : 1920);
+    int sinkH = (autoOpenForSnapshot && capture.Height() > 0) ? capture.Height()
+                                                              : (cfg.height > 0 ? cfg.height : 1080);
+    int sinkFps = autoOpenForSnapshot ? EffectiveFps(capture, cfg.fps)
+                                      : (cfg.fps > 0 ? cfg.fps : 30);
     bool pushEnabled = cfg.push;
     if (pushEnabled) {
         std::string err;
-        if (sink.Start(capture.Width(), capture.Height(), EffectiveFps(capture, cfg.fps), err)) {
-            Logf("[PUSH] DirectShow Softcam live at %dx%d", capture.Width(), capture.Height());
+        if (sink.Start(sinkW, sinkH, sinkFps, err)) {
+            Logf("[PUSH] DirectShow Softcam live at %dx%d", sinkW, sinkH);
         } else {
             printf("[ERR] softcam init failed: %s\n", err.c_str());
             printf("[ERR] run install.bat / register_cam.bat first\n");
@@ -3015,11 +3027,12 @@ int main(int argc, char** argv) {
     // window was removed: the vendor page covers the same controls, natively).
     if (nativeProps || hwPanel) NativePropsRequested().store(true);
     UiState ui;
-    ui.params = cfg.beauty;
     ui.devices = devices;
-    ui.deviceIndex = deviceIndex;
+    ui.cameraAdded = autoOpenForSnapshot;
+    ui.deviceIndex = autoOpenForSnapshot ? deviceIndex : -1;
+    ui.captureAlive = autoOpenForSnapshot && capture.IsStreaming();
     ui.pushEnabled = pushEnabled;
-    ui.props = capture.Props();
+    ui.props = autoOpenForSnapshot ? capture.Props() : nullptr;
     const std::string lutDir = rootUtf8 + "\\luts";
     ui.luts = ScanCubeLutDir(lutDir);
     const std::string overlayDir = rootUtf8 + "\\overlays";
@@ -3032,13 +3045,178 @@ int main(int argc, char** argv) {
     ui.userPresets = ScanUserPresets(presetsDir);
     ui.softcamRegistered = IsSoftcamRegistered();
 
+    // Ensure default scene "场景1" exists and is selected on startup.
+    {
+        std::string scene1Path;
+        for (const auto& up : ui.userPresets) {
+            if (up.name == "场景1") {
+                scene1Path = up.fullPath;
+                break;
+            }
+        }
+        if (autoOpenForSnapshot) {
+            ui.params = cfg.beauty;
+            ui.activeUserPreset = "场景1";
+        } else if (!scene1Path.empty()) {
+            BeautyParams loaded;
+            if (LoadUserPresetFile(scene1Path, loaded)) {
+                ui.params = loaded;
+            } else {
+                ui.params = BeautyParams{};
+            }
+            ui.activeUserPreset = "场景1";
+        } else {
+            BeautyParams fresh;
+            std::string outPath, perr;
+            SaveUserPreset(presetsDir, "场景1", fresh, outPath, perr, "");
+            ui.userPresets = ScanUserPresets(presetsDir);
+            ui.params = fresh;
+            ui.activeUserPreset = "场景1";
+        }
+    }
+
     PopupPreviewWindow popupWin;
     double nextPopupMs = 0.0;
+
+    // Session-scoped mapping: scene name -> camera device name added during this run.
+    // Always empty at startup so opening the app never lights up the webcam LED.
+    std::map<std::string, std::string> sessionSceneCamera;
+    if (autoOpenForSnapshot && deviceIndex >= 0 && deviceIndex < (int)devices.size()) {
+        sessionSceneCamera[ui.activeUserPreset] = devices[deviceIndex];
+    }
+
+    std::vector<uint8_t> standbyRgba;
+    int standbyW = 0, standbyH = 0;
+    double nextStandbyPushMs = 0.0;
+    auto pushStandbyToOutputs = [&]() {
+        const int w = sinkW > 0 ? sinkW : 1920;
+        const int h = sinkH > 0 ? sinkH : 1080;
+        if (standbyW != w || standbyH != h || standbyRgba.size() != (size_t)w * h * 4) {
+            standbyW = w;
+            standbyH = h;
+            standbyRgba.resize((size_t)w * h * 4);
+            for (size_t i = 0; i < (size_t)w * h; ++i) {
+                standbyRgba[i * 4 + 0] = 20;
+                standbyRgba[i * 4 + 1] = 22;
+                standbyRgba[i * 4 + 2] = 26;
+                standbyRgba[i * 4 + 3] = 255;
+            }
+        }
+        if (pushEnabled && sink.Running()) {
+            sink.Push(standbyRgba.data(), standbyW, standbyH);
+        }
+        if (popupWin.IsOpen()) {
+            popupWin.PresentRgba(standbyRgba.data(), standbyW, standbyH);
+        }
+        nextStandbyPushMs = NowMs() + 500.0;
+    };
+    if (!ui.cameraAdded) pushStandbyToOutputs();
 
     Frame work;
     std::vector<uint8_t> beautySplitBuf;
     std::vector<uint8_t> rawSplitBuf;
     int splitW = 0, splitH = 0;
+    bool hasLiveFrame = false;
+
+    auto saveActiveSceneNow = [&]() {
+        if (ui.activeUserPreset.empty()) return;
+        std::string savedPath, perr;
+        const std::string dev =
+            (ui.cameraAdded && ui.deviceIndex >= 0 && ui.deviceIndex < (int)devices.size())
+                ? devices[ui.deviceIndex]
+                : "";
+        SaveUserPreset(presetsDir, ui.activeUserPreset, ui.params, savedPath, perr, dev);
+    };
+
+    auto detachCameraNow = [&](bool clearSessionBinding) {
+        capture.Stop();
+        {
+            std::lock_guard<std::mutex> lock(frameMutex);
+            hasNew = false;
+            latest = Frame{};
+        }
+        work = Frame{};
+        beautySplitBuf.clear();
+        rawSplitBuf.clear();
+        splitW = splitH = 0;
+        hasLiveFrame = false;
+        ui.cameraAdded = false;
+        ui.deviceIndex = -1;
+        ui.captureAlive = false;
+        ui.props = nullptr;
+        ui.splitCompare = false;
+        ui.chromaPicking = false;
+        ui.outW = 0;
+        ui.outH = 0;
+        ui.fps = 0.0f;
+        if (clearSessionBinding && !ui.activeUserPreset.empty()) {
+            sessionSceneCamera[ui.activeUserPreset].clear();
+        }
+        personSegmenter.ResetTemporal();
+        pushStandbyToOutputs();
+    };
+
+    auto attachCameraNow = [&](int idx, bool showToast) -> bool {
+        if (idx < 0 || idx >= (int)devices.size()) return false;
+        // Zero-flicker fast path when target scene already uses the exact active camera.
+        if (ui.cameraAdded && ui.deviceIndex == idx && capture.IsStreaming()) {
+            if (!ui.activeUserPreset.empty()) sessionSceneCamera[ui.activeUserPreset] = devices[idx];
+            return true;
+        }
+        Logf("[CAM] attaching [%d] %s", idx, devices[idx].c_str());
+        capture.Stop();
+        {
+            std::lock_guard<std::mutex> lock(frameMutex);
+            hasNew = false;
+            latest = Frame{};
+        }
+        hasLiveFrame = false;
+        beautySplitBuf.clear();
+        rawSplitBuf.clear();
+        splitW = splitH = 0;
+
+        capture.Start(idx, g_capCfg, frameCallback);
+        if (!capture.WaitReady(10000)) {
+            Logf("[ERR] camera attach failed: %s", capture.LastError().c_str());
+            detachCameraNow(true);
+            ui.toastText = "无法打开摄像头（可能被其他程序占用）";
+            ui.toastUntilMs = NowMs() + 3200.0;
+            return false;
+        }
+        ApplyFrameRateSafeDefaults(capture.Props(), "camera attach");
+        if (!cfg.cameraHw.empty()) {
+            const int applied = ApplyHwFromConfig(capture.Props(), cfg, capture.DeviceName());
+            Logf("[CFG] camera_hw applied to '%s': %d", capture.DeviceName().c_str(), applied);
+        }
+        ui.cameraAdded = true;
+        ui.deviceIndex = idx;
+        ui.captureAlive = true;
+        ui.props = capture.Props();
+        if (!ui.activeUserPreset.empty()) sessionSceneCamera[ui.activeUserPreset] = devices[idx];
+
+        const int cw2 = capture.Width() > 0 ? capture.Width() : 1920;
+        const int ch2 = capture.Height() > 0 ? capture.Height() : 1080;
+        const int cfps = EffectiveFps(capture, cfg.fps);
+        if (pushEnabled && (!sink.Running() || sinkW != cw2 || sinkH != ch2)) {
+            sink.Stop();
+            std::string err;
+            if (sink.Start(cw2, ch2, cfps, err)) {
+                sinkW = cw2;
+                sinkH = ch2;
+                sinkFps = cfps;
+                Logf("[PUSH] DirectShow Softcam synced to %dx%d", sinkW, sinkH);
+            } else {
+                Logf("[ERR] softcam restart failed: %s", err.c_str());
+            }
+        }
+        personSegmenter.ResetTemporal();
+        saveActiveSceneNow();
+        if (showToast) {
+            ui.toastText = "已加入摄像头：" + devices[idx];
+            ui.toastUntilMs = NowMs() + 2600.0;
+        }
+        return true;
+    };
     // Fixed present cadence: the camera delivers frames in bursts, so consuming
     // the burst immediately made the preview jump 15 times and then freeze ~460 ms.
     double nextPresentMs = NowMs();
@@ -3062,6 +3240,7 @@ int main(int argc, char** argv) {
             if (msg.message == WM_QUIT) {
                 Logf("[APP] clean exit (window closed)");
                 fflush(stdout);
+                saveActiveSceneNow();
                 popupWin.Destroy();
                 sink.Stop();
                 window.Destroy();
@@ -3073,54 +3252,68 @@ int main(int argc, char** argv) {
             DispatchMessageW(&msg);
         }
 
-        // ---- camera switch ----
-        if (ui.deviceChanged) {
-            ui.deviceChanged = false;
-            printf("[CAM] switching to [%d] %s\n", ui.deviceIndex,
-                   devices[ui.deviceIndex].c_str());
-            sink.Stop();
-            capture.Stop();
-            capture.Start(ui.deviceIndex, g_capCfg, frameCallback);
-            if (!capture.WaitReady(10000)) {
-                printf("[ERR] camera switch failed: %s\n", capture.LastError().c_str());
-            } else {
-                ApplyFrameRateSafeDefaults(capture.Props(), "camera switch");
-                if (pushEnabled) {
-                    std::string err;
-                    if (!sink.Start(capture.Width(), capture.Height(), EffectiveFps(capture, cfg.fps), err)) {
-                        printf("[ERR] softcam restart failed: %s\n", err.c_str());
+        // ---- refresh device list ----
+        if (ui.deviceRefreshRequested) {
+            ui.deviceRefreshRequested = false;
+            const std::string curDev =
+                (ui.cameraAdded && ui.deviceIndex >= 0 && ui.deviceIndex < (int)devices.size())
+                    ? devices[ui.deviceIndex]
+                    : "";
+            EnumerateCaptureDevices(devices);
+            ui.devices = devices;
+            if (ui.cameraAdded && !curDev.empty()) {
+                int found = -1;
+                for (int i = 0; i < (int)devices.size(); ++i) {
+                    if (devices[i] == curDev) {
+                        found = i;
+                        break;
                     }
                 }
+                ui.deviceIndex = found;
             }
-            if (!cfg.cameraHw.empty()) {
-                const int applied = ApplyHwFromConfig(capture.Props(), cfg, capture.DeviceName());
-                Logf("[CFG] camera_hw re-applied to '%s': %d", capture.DeviceName().c_str(), applied);
-            }
-            {
-                std::lock_guard<std::mutex> lock(frameMutex);
-                hasNew = false;
-            }
-            personSegmenter.ResetTemporal();
+            ui.toastText = "已刷新摄像头列表";
+            ui.toastUntilMs = NowMs() + 2000.0;
+        }
+
+        // ---- camera remove ("x" on camera root node) ----
+        if (ui.cameraRemoveRequested) {
+            ui.cameraRemoveRequested = false;
+            detachCameraNow(true);
+            saveActiveSceneNow();
+            ui.toastText = "已从当前场景移除摄像头";
+            ui.toastUntilMs = NowMs() + 2400.0;
+        }
+
+        // ---- camera add / switch ----
+        if (ui.deviceChanged) {
+            ui.deviceChanged = false;
+            attachCameraNow(ui.deviceIndex, true);
         }
 
         // ---- save config ----
         if (ui.saveRequested) {
             ui.saveRequested = false;
             AppConfig out;
-            out.deviceName = devices.empty() ? "" : devices[ui.deviceIndex];
-            // 4:3 高清 persists the *requested* capture size; the running session
-            // keeps its current mode, hence the "保存并重启生效" hint in the UI.
-            // The drawer's 1080p/720p choice is what gets written; the running
-            // session keeps its current mode, hence the "重启生效" hint.
-            out.width = ui.capW > 0 ? ui.capW : (capture.Width() > 0 ? capture.Width() : cfg.width);
-            out.height = ui.capH > 0 ? ui.capH : (capture.Height() > 0 ? capture.Height() : cfg.height);
+            out.deviceName = (ui.cameraAdded && ui.deviceIndex >= 0 &&
+                              ui.deviceIndex < (int)devices.size())
+                                 ? devices[ui.deviceIndex]
+                                 : "";
+            out.width = ui.capW > 0 ? ui.capW
+                                    : ((ui.cameraAdded && capture.Width() > 0) ? capture.Width()
+                                                                               : cfg.width);
+            out.height = ui.capH > 0 ? ui.capH
+                                     : ((ui.cameraAdded && capture.Height() > 0) ? capture.Height()
+                                                                                 : cfg.height);
             out.fps = cfg.fps;
             out.beauty = ui.params;
             out.beauty.bypass = false;  // the button state is never persisted
             out.preset = PresetKey(MatchPreset(out.beauty));
             out.push = pushEnabled;
             out.minimized = cfg.minimized;
-            CollectHwIntoConfig(out, capture.Props(), devices.empty() ? "" : devices[ui.deviceIndex]);
+            if (ui.cameraAdded && capture.Props() && !out.deviceName.empty()) {
+                CollectHwIntoConfig(out, capture.Props(), out.deviceName);
+            }
+            saveActiveSceneNow();
             std::string err;
             if (SaveConfig(configPath, out, err)) {
                 cfg = out;  // so a camera switch later re-applies what we just saved
@@ -3180,7 +3373,8 @@ int main(int argc, char** argv) {
         if (ui.chromaPickCommit) {
             ui.chromaPickCommit = false;
             float r = 0.0f, g = 0.0f, b = 0.0f;
-            if (SampleFramePatchRgb(work, ui.params, ui.chromaPickU, ui.chromaPickV, r, g, b)) {
+            if (ui.cameraAdded && work.Valid() &&
+                SampleFramePatchRgb(work, ui.params, ui.chromaPickU, ui.chromaPickV, r, g, b)) {
                 ui.params.chromaKeyR = r;
                 ui.params.chromaKeyG = g;
                 ui.params.chromaKeyB = b;
@@ -3191,34 +3385,82 @@ int main(int argc, char** argv) {
         }
         if (ui.chromaAutoSampleRequested) {
             ui.chromaAutoSampleRequested = false;
-            // Sample upper-left and upper-right backdrop corners and choose the
-            // cleaner chroma patch (avoids accidentally sampling a whiteboard edge).
-            float r1 = 0, g1 = 0, b1 = 0, r2 = 0, g2 = 0, b2 = 0;
-            const bool ok1 = SampleFramePatchRgb(work, ui.params, 0.08f, 0.14f, r1, g1, b1);
-            const bool ok2 = SampleFramePatchRgb(work, ui.params, 0.92f, 0.14f, r2, g2, b2);
-            if (ok1 || ok2) {
-                auto chromaScore = [](float r, float g, float b) {
-                    const float mx = (std::max)(r, (std::max)(g, b));
-                    const float mn = (std::min)(r, (std::min)(g, b));
-                    return mx - mn;
-                };
-                const bool use2 = ok2 && (!ok1 || chromaScore(r2, g2, b2) > chromaScore(r1, g1, b1));
-                ui.params.chromaKeyR = use2 ? r2 : r1;
-                ui.params.chromaKeyG = use2 ? g2 : g1;
-                ui.params.chromaKeyB = use2 ? b2 : b1;
-                ui.params.chromaEnabled = true;
-                Logf("[CHROMA] auto-sampled corner key rgb=(%.2f,%.2f,%.2f)", ui.params.chromaKeyR,
-                     ui.params.chromaKeyG, ui.params.chromaKeyB);
+            if (ui.cameraAdded && work.Valid()) {
+                // Sample upper-left and upper-right backdrop corners and choose the
+                // cleaner chroma patch (avoids accidentally sampling a whiteboard edge).
+                float r1 = 0, g1 = 0, b1 = 0, r2 = 0, g2 = 0, b2 = 0;
+                const bool ok1 = SampleFramePatchRgb(work, ui.params, 0.08f, 0.14f, r1, g1, b1);
+                const bool ok2 = SampleFramePatchRgb(work, ui.params, 0.92f, 0.14f, r2, g2, b2);
+                if (ok1 || ok2) {
+                    auto chromaScore = [](float r, float g, float b) {
+                        const float mx = (std::max)(r, (std::max)(g, b));
+                        const float mn = (std::min)(r, (std::min)(g, b));
+                        return mx - mn;
+                    };
+                    const bool use2 =
+                        ok2 && (!ok1 || chromaScore(r2, g2, b2) > chromaScore(r1, g1, b1));
+                    ui.params.chromaKeyR = use2 ? r2 : r1;
+                    ui.params.chromaKeyG = use2 ? g2 : g1;
+                    ui.params.chromaKeyB = use2 ? b2 : b1;
+                    ui.params.chromaEnabled = true;
+                    Logf("[CHROMA] auto-sampled corner key rgb=(%.2f,%.2f,%.2f)",
+                         ui.params.chromaKeyR, ui.params.chromaKeyG, ui.params.chromaKeyB);
+                }
             }
         }
 
-        // ---- Custom Scene Presets (save / load / delete / import / export) ----
+        // ---- Custom Scenes (create default / save / switch / delete / import / export) ----
+        if (ui.presetCreateRequested) {
+            ui.presetCreateRequested = false;
+            const std::string newName = ui.presetCreateName;
+            bool dup = false;
+            for (const auto& up : ui.userPresets) {
+                if (up.name == newName) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                ui.toastText = "场景「" + newName + "」已存在，请换一个名称";
+                ui.toastUntilMs = NowMs() + 2600.0;
+            } else {
+                // Persist edits made to the outgoing scene before switching.
+                saveActiveSceneNow();
+                // New scene ALWAYS initializes with clean default config (not current scene!).
+                BeautyParams defaultParams;
+                std::string savedPath, perr;
+                if (SaveUserPreset(presetsDir, newName, defaultParams, savedPath, perr, "")) {
+                    std::string cleanName = savedPath;
+                    const size_t sl = cleanName.find_last_of("\\/");
+                    if (sl != std::string::npos) cleanName = cleanName.substr(sl + 1);
+                    if (cleanName.size() > 5 && cleanName.substr(cleanName.size() - 5) == ".json")
+                        cleanName.resize(cleanName.size() - 5);
+                    if (cleanName.empty()) cleanName = newName;
+                    ui.userPresets = ScanUserPresets(presetsDir);
+                    ui.activeUserPreset = cleanName;
+                    ui.params = defaultParams;
+                    sessionSceneCamera[cleanName].clear();
+                    detachCameraNow(false);
+                    ui.toastText = "已新建默认场景「" + cleanName + "」";
+                    ui.toastUntilMs = NowMs() + 2600.0;
+                    Logf("[SCENE] created clean default '%s' -> %s", cleanName.c_str(),
+                         savedPath.c_str());
+                } else {
+                    Logf("[SCENE] create failed: %s", perr.c_str());
+                }
+            }
+        }
         if (ui.presetSaveRequested) {
             ui.presetSaveRequested = false;
             std::string savedPath, perr;
-            if (SaveUserPreset(presetsDir, ui.presetSaveName, ui.params, savedPath, perr)) {
+            const std::string dev =
+                (ui.cameraAdded && ui.deviceIndex >= 0 && ui.deviceIndex < (int)devices.size())
+                    ? devices[ui.deviceIndex]
+                    : "";
+            if (SaveUserPreset(presetsDir, ui.presetSaveName, ui.params, savedPath, perr, dev)) {
                 ui.userPresets = ScanUserPresets(presetsDir);
                 ui.activeUserPreset = ui.presetSaveName;
+                sessionSceneCamera[ui.activeUserPreset] = dev;
                 Logf("[PRESET] saved '%s' -> %s", ui.presetSaveName.c_str(), savedPath.c_str());
             } else {
                 Logf("[PRESET] save failed: %s", perr.c_str());
@@ -3226,20 +3468,69 @@ int main(int argc, char** argv) {
         }
         if (!ui.presetLoadPath.empty()) {
             const std::string lp = ui.presetLoadPath;
+            const std::string targetName = ui.presetLoadName;
             ui.presetLoadPath.clear();
+            ui.presetLoadName.clear();
+            // Auto-save outgoing scene before switching.
+            saveActiveSceneNow();
             BeautyParams loaded;
             if (LoadUserPresetFile(lp, loaded)) {
                 ui.params = loaded;
                 ui.params.bypass = false;
-                Logf("[PRESET] loaded '%s'", lp.c_str());
+                if (!targetName.empty()) ui.activeUserPreset = targetName;
+                // Restore target scene's in-session camera (empty -> standby without camera).
+                const auto it = sessionSceneCamera.find(ui.activeUserPreset);
+                const std::string targetDev = (it != sessionSceneCamera.end()) ? it->second : "";
+                if (targetDev.empty()) {
+                    detachCameraNow(false);
+                } else {
+                    int idx = -1;
+                    for (int i = 0; i < (int)devices.size(); ++i) {
+                        if (devices[i] == targetDev) {
+                            idx = i;
+                            break;
+                        }
+                    }
+                    if (idx >= 0) {
+                        attachCameraNow(idx, false);
+                    } else {
+                        detachCameraNow(false);
+                    }
+                }
+                Logf("[SCENE] switched to '%s' (camera=%s)", ui.activeUserPreset.c_str(),
+                     targetDev.empty() ? "<none>" : targetDev.c_str());
             }
         }
         if (!ui.presetDeletePath.empty()) {
             const std::string dp = ui.presetDeletePath;
             ui.presetDeletePath.clear();
+            std::string deletedName;
+            for (const auto& up : ui.userPresets) {
+                if (up.fullPath == dp) {
+                    deletedName = up.name;
+                    break;
+                }
+            }
+            const bool deletedActive = !deletedName.empty() && (deletedName == ui.activeUserPreset);
             if (DeleteUserPresetFile(dp)) {
+                if (!deletedName.empty()) sessionSceneCamera.erase(deletedName);
                 ui.userPresets = ScanUserPresets(presetsDir);
-                Logf("[PRESET] deleted '%s'", dp.c_str());
+                Logf("[SCENE] deleted '%s'", dp.c_str());
+                if (deletedActive) {
+                    if (ui.userPresets.empty()) {
+                        BeautyParams fresh;
+                        std::string outPath, perr;
+                        SaveUserPreset(presetsDir, "场景1", fresh, outPath, perr, "");
+                        ui.userPresets = ScanUserPresets(presetsDir);
+                        ui.activeUserPreset = "场景1";
+                        ui.params = fresh;
+                        detachCameraNow(true);
+                    } else {
+                        ui.presetLoadPath = ui.userPresets[0].fullPath;
+                        ui.presetLoadName = ui.userPresets[0].name;
+                        ui.activeUserPreset.clear();  // already deleted; do not re-save
+                    }
+                }
             }
         }
         if (!ui.presetExportPath.empty()) {
@@ -3267,18 +3558,21 @@ int main(int argc, char** argv) {
             if (!picked.empty()) {
                 BeautyParams imp;
                 if (LoadUserPresetFile(picked, imp)) {
+                    saveActiveSceneNow();
                     std::string stem = picked;
                     const size_t sl = stem.find_last_of("\\/");
                     if (sl != std::string::npos) stem = stem.substr(sl + 1);
                     if (stem.size() > 5 && stem.substr(stem.size() - 5) == ".json")
                         stem.resize(stem.size() - 5);
                     std::string savedPath, perr;
-                    if (SaveUserPreset(presetsDir, stem, imp, savedPath, perr)) {
+                    if (SaveUserPreset(presetsDir, stem, imp, savedPath, perr, "")) {
                         ui.userPresets = ScanUserPresets(presetsDir);
                         ui.activeUserPreset = stem;
+                        sessionSceneCamera[stem].clear();
                     }
                     ui.params = imp;
                     ui.params.bypass = false;
+                    detachCameraNow(false);
                     Logf("[PRESET] imported '%s'", picked.c_str());
                 }
             }
@@ -3314,6 +3608,7 @@ int main(int argc, char** argv) {
                 popupWin.Destroy();
             } else {
                 popupWin.Create(384, 216);
+                if (!ui.cameraAdded) pushStandbyToOutputs();
             }
         }
         ui.popupOpen = popupWin.IsOpen();
@@ -3321,7 +3616,11 @@ int main(int argc, char** argv) {
         // ---- 1-click 1080p PNG screenshot ----
         if (ui.snapshotPngRequested) {
             ui.snapshotPngRequested = false;
-            if (engine.Output() && engine.OutputWidth() > 0 && engine.OutputHeight() > 0) {
+            if (!ui.cameraAdded || !hasLiveFrame || !engine.Output() || engine.OutputWidth() <= 0 ||
+                engine.OutputHeight() <= 0) {
+                ui.toastText = "请先为当前场景添加摄像头后再拍照";
+                ui.toastUntilMs = NowMs() + 2600.0;
+            } else {
                 const std::wstring shotDir = ExeDirW() + L"\\screenshots";
                 CreateDirectoryW(shotDir.c_str(), nullptr);
                 SYSTEMTIME st = {};
@@ -3352,21 +3651,26 @@ int main(int argc, char** argv) {
         // the standalone helper reliably shows the vendor sheet.
         if (NativePropsRequested().exchange(false) || ui.nativePropsRequested) {
             ui.nativePropsRequested = false;
-            const std::string tool = FindPropertyTool();
-            if (tool.empty()) {
-                Logf("[UI] property tool not found (tools\\show_cam_props.exe)");
+            if (!ui.cameraAdded || capture.DeviceName().empty()) {
+                ui.toastText = "请先为当前场景添加摄像头";
+                ui.toastUntilMs = NowMs() + 2400.0;
             } else {
-                std::string cmd = "\"" + tool + "\" \"" + capture.DeviceName() + "\"";
-                STARTUPINFOA si = {};
-                si.cb = sizeof(si);
-                PROCESS_INFORMATION pi = {};
-                if (CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr,
-                                   &si, &pi)) {
-                    CloseHandle(pi.hThread);
-                    CloseHandle(pi.hProcess);
-                    Logf("[UI] driver property sheet launched");
+                const std::string tool = FindPropertyTool();
+                if (tool.empty()) {
+                    Logf("[UI] property tool not found (tools\\show_cam_props.exe)");
                 } else {
-                    Logf("[UI] cannot launch property tool (error %lu)", GetLastError());
+                    std::string cmd = "\"" + tool + "\" \"" + capture.DeviceName() + "\"";
+                    STARTUPINFOA si = {};
+                    si.cb = sizeof(si);
+                    PROCESS_INFORMATION pi = {};
+                    if (CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                                       nullptr, &si, &pi)) {
+                        CloseHandle(pi.hThread);
+                        CloseHandle(pi.hProcess);
+                        Logf("[UI] driver property sheet launched");
+                    } else {
+                        Logf("[UI] cannot launch property tool (error %lu)", GetLastError());
+                    }
                 }
             }
         }
@@ -3387,7 +3691,7 @@ int main(int argc, char** argv) {
         // steady 30 fps instead of sliding down to 25-27 fps.
         const double frameNowMs = NowMs();
         bool gotFrame = false;
-        if (frameNowMs >= nextPresentMs) {
+        if (ui.cameraAdded && frameNowMs >= nextPresentMs) {
             {
                 std::lock_guard<std::mutex> lock(frameMutex);
                 if (hasNew) {
@@ -3401,6 +3705,8 @@ int main(int argc, char** argv) {
                 nextPresentMs =
                     ((frameNowMs > nextPresentMs) ? frameNowMs : nextPresentMs) + minStepMs;
             }
+        } else if (!ui.cameraAdded && frameNowMs >= nextStandbyPushMs) {
+            pushStandbyToOutputs();
         }
 
         if (gotFrame) {
@@ -3510,6 +3816,7 @@ int main(int argc, char** argv) {
                 accProcess += std::chrono::duration<double, std::milli>(
                                   std::chrono::steady_clock::now() - tProc0).count();
             if (procOk) {
+                hasLiveFrame = true;
                 framesInWindow++;
                 ++processedFrames;
                 const int ow = engine.OutputWidth(), oh = engine.OutputHeight();
@@ -3593,19 +3900,26 @@ int main(int argc, char** argv) {
         }
 
         char status[512];
-        sprintf_s(status, sizeof(status), "分辨率 %dx%d   |   %.1f fps   |   摄像头 %s",
-                  engine.OutputWidth(), engine.OutputHeight(), fps,
-                  capture.DeviceName().empty() ? "-" : capture.DeviceName().c_str());
+        if (ui.cameraAdded && hasLiveFrame) {
+            sprintf_s(status, sizeof(status), "分辨率 %dx%d   |   %.1f fps   |   摄像头 %s",
+                      engine.OutputWidth(), engine.OutputHeight(), fps,
+                      capture.DeviceName().empty() ? "-" : capture.DeviceName().c_str());
+            ui.outW = engine.OutputWidth();
+            ui.outH = engine.OutputHeight();
+            ui.fps = (float)fps;
+        } else {
+            sprintf_s(status, sizeof(status), "待机中   |   当前场景未添加摄像头");
+            ui.outW = 0;
+            ui.outH = 0;
+            ui.fps = 0.0f;
+        }
         ui.status = status;
-        ui.outW = engine.OutputWidth();
-        ui.outH = engine.OutputHeight();
-        ui.fps = (float)fps;
         ui.frameStamp = processedFrames;
         ui.pushEnabled = pushEnabled;
-        ui.props = capture.Props();
+        ui.props = ui.cameraAdded ? capture.Props() : nullptr;
         ui.capW = cfg.width > 0 ? cfg.width : 1920;
         ui.capH = cfg.height > 0 ? cfg.height : 1080;
-        ui.captureAlive = capture.IsStreaming();
+        ui.captureAlive = ui.cameraAdded && capture.IsStreaming();
         ui.pushConnected = pushEnabled && sink.IsConnected();
         ui.sentFrames = sink.Stats().sent;
         window.SetCloseToTray(pushEnabled);
@@ -3618,8 +3932,8 @@ int main(int argc, char** argv) {
         // When visible in background during streaming, throttle preview to 12 Hz.
         {
             const double t0 = NowMs();
-            double wakeMs = t0 + 4.0;  // armed for camera frame: check every ~4 ms
-            if (nextPresentMs > t0) {
+            double wakeMs = t0 + (ui.cameraAdded ? 4.0 : 12.0);
+            if (ui.cameraAdded && nextPresentMs > t0) {
                 wakeMs = nextPresentMs;
                 if (!uiVisible && wakeMs > t0 + 16.0) {
                     wakeMs = t0 + 16.0;  // keep tray icon clicks responsive while hidden
@@ -3639,12 +3953,14 @@ int main(int argc, char** argv) {
 
         if (uiVisible && NowMs() >= nextUiMs) {
             const auto tPump0 = std::chrono::steady_clock::now();
-            const bool haveSplit = ui.splitCompare && !beautySplitBuf.empty() &&
+            const bool showVideo = ui.cameraAdded && hasLiveFrame;
+            const bool haveSplit = showVideo && ui.splitCompare && !beautySplitBuf.empty() &&
                                    !rawSplitBuf.empty() && splitW > 0 && splitH > 0;
-            const uint8_t* pBeauty = haveSplit ? beautySplitBuf.data() : engine.Output();
+            const uint8_t* pBeauty =
+                !showVideo ? nullptr : (haveSplit ? beautySplitBuf.data() : engine.Output());
             const uint8_t* pRaw = haveSplit ? rawSplitBuf.data() : nullptr;
-            const int pw = haveSplit ? splitW : engine.OutputWidth();
-            const int ph = haveSplit ? splitH : engine.OutputHeight();
+            const int pw = !showVideo ? 0 : (haveSplit ? splitW : engine.OutputWidth());
+            const int ph = !showVideo ? 0 : (haveSplit ? splitH : engine.OutputHeight());
             window.Pump(ui, pBeauty, pw, ph, pRaw);
             if (loopTrace) {
                 accPump += std::chrono::duration<double, std::milli>(
@@ -3659,11 +3975,22 @@ int main(int argc, char** argv) {
         //                repeating the last frame forever
         if (ui.pushEnabled != pushEnabled) {
             if (ui.pushEnabled) {
+                const int targetW = (ui.cameraAdded && capture.Width() > 0)
+                                        ? capture.Width()
+                                        : (cfg.width > 0 ? cfg.width : 1920);
+                const int targetH = (ui.cameraAdded && capture.Height() > 0)
+                                        ? capture.Height()
+                                        : (cfg.height > 0 ? cfg.height : 1080);
+                const int targetFps = ui.cameraAdded ? EffectiveFps(capture, cfg.fps)
+                                                     : (cfg.fps > 0 ? cfg.fps : 30);
                 std::string perr;
-                if (sink.Start(capture.Width(), capture.Height(),
-                               EffectiveFps(capture, cfg.fps), perr)) {
+                if (sink.Start(targetW, targetH, targetFps, perr)) {
+                    sinkW = targetW;
+                    sinkH = targetH;
+                    sinkFps = targetFps;
                     pushEnabled = true;
-                    Logf("[PUSH] started from UI at %dx%d", capture.Width(), capture.Height());
+                    if (!ui.cameraAdded) pushStandbyToOutputs();
+                    Logf("[PUSH] started from UI at %dx%d", targetW, targetH);
                 } else {
                     pushEnabled = false;
                     ui.pushEnabled = false;
@@ -3681,6 +4008,7 @@ int main(int argc, char** argv) {
 
     Logf("[APP] clean exit (loop end)");
     fflush(stdout);
+    saveActiveSceneNow();
     popupWin.Destroy();
     sink.Stop();
     capture.Stop();

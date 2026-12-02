@@ -20,16 +20,18 @@ struct UserPreset {
 // Lists all *.json files in presetsDir (sorted by name, UTF-8).
 std::vector<UserPreset> ScanUserPresets(const std::string& presetsDirUtf8);
 
-// Saves `params` into <presetsDir>/<sanitizedName>.json (creates directory if needed).
+// Saves `params` (and optional bound camera name) into <presetsDir>/<sanitizedName>.json.
 bool SaveUserPreset(const std::string& presetsDirUtf8, const std::string& nameUtf8,
-                    const BeautyParams& params, std::string& outPathUtf8, std::string& err);
+                    const BeautyParams& params, std::string& outPathUtf8, std::string& err,
+                    const std::string& deviceName = "");
 
-// Loads BeautyParams from an arbitrary preset JSON file (UTF-8 path).
-bool LoadUserPresetFile(const std::string& pathUtf8, BeautyParams& outParams);
+// Loads BeautyParams (and optional device name) from an arbitrary preset JSON file (UTF-8 path).
+bool LoadUserPresetFile(const std::string& pathUtf8, BeautyParams& outParams,
+                        std::string* outDeviceName = nullptr);
 
 // Exports `params` to an explicit target .json path (UTF-8).
 bool ExportUserPresetFile(const std::string& pathUtf8, const BeautyParams& params,
-                          std::string& err);
+                          std::string& err, const std::string& deviceName = "");
 
 // Deletes a user preset file (UTF-8 path).
 bool DeleteUserPresetFile(const std::string& pathUtf8);
