@@ -449,19 +449,26 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         chroma_.SetParams(cp);
     }
 
-    // Restrained local face reshape (slim / big eye / slim nose / chin / smile / forehead).
-    // Uses transformed landmarks and compact C2 kernels to protect glasses & whiteboards.
+    // Dense 16-bit displacement-field face sculpting (40+ YY-grade controls + L/R sub-controls).
+    // Syncs the 6 legacy sliders into FaceWarpParams and outputs warped screen-space 468
+    // landmarks so downstream Makeup & Stickers stay locked onto sculpted features.
     if (warp_.Ready()) {
         warp_.SetImageSize(in.width, in.height);
-        FaceWarpParams wp;
-        wp.slimFace = MapFace(slimFaceV);
-        wp.bigEye = MapFace(bigEyeV);
-        wp.noseSlim = MapFace(noseV);
-        wp.chin = chinV < -5.0f ? -1.0f : (chinV > 5.0f ? 1.0f : chinV / 5.0f);
-        wp.smile = MapFace(smileV);
-        wp.forehead = foreheadV < -5.0f ? -1.0f : (foreheadV > 5.0f ? 1.0f : foreheadV / 5.0f);
+        FaceWarpParams wp = (params.bypass || params.muteWarp) ? FaceWarpParams{} : params.sculpt;
+        if (!params.bypass && !params.muteWarp) {
+            wp.slimFace = MapFace(slimFaceV);
+            wp.bigEye = MapFace(bigEyeV);
+            wp.noseSlim = MapFace(noseV);
+            wp.chin = chinV < -5.0f ? -1.0f : (chinV > 5.0f ? 1.0f : chinV / 5.0f);
+            wp.smile = MapFace(smileV);
+            wp.forehead = foreheadV < -5.0f ? -1.0f : (foreheadV > 5.0f ? 1.0f : foreheadV / 5.0f);
+        }
         warp_.Update(landmarks_, tp, wp);
     }
+    const FaceLandmarks& downstreamLm =
+        (warp_.Ready() && warp_.IsActive()) ? warp_.WarpedScreenLandmarks() : landmarks_;
+    const TransformParams downstreamTp =
+        (warp_.Ready() && warp_.IsActive()) ? TransformParams{} : tp;
 
     if (freqSkinActive_) {
         freqSkin_.SetImageSize(in.width, in.height);
@@ -493,7 +500,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         mp.darkCircle = MapFace(darkCircleV);
         mp.nasolabial = MapFace(nasolabialV);
         mp.eyebrow = MapFace(eyebrowV);
-        makeup_.Update(landmarks_, tp, mp);
+        makeup_.Update(downstreamLm, downstreamTp, mp);
     }
 
     // Colour / light / 3D LUT pass. Slider ranges are mapped here so the shader
@@ -555,7 +562,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
                 fp.stickerOffsetY = params.stickerOffsetY;
             }
         }
-        animFx_.Update(landmarks_, tp, fp, timeSec, dtSec);
+        animFx_.Update(downstreamLm, downstreamTp, fp, timeSec, dtSec);
     }
 
     // Tail overlay pass (PNG borders, glow masks, logos). Zeroed during bypass
@@ -697,6 +704,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     // slot 0 so GPUPixel's multi-input sinks mark ready on this frame.
     if (chroma_.Ready()) chroma_.RenderBackgroundInput();
     if (color_.Ready()) color_.RenderLutInput();
+    if (warp_.Ready()) warp_.RenderDispInput();
     if (animFx_.Ready()) animFx_.RenderStickerInput();
     if (overlay_.Ready()) overlay_.RenderOverlayInput();
     src->Render();

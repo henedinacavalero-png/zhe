@@ -126,5 +126,5 @@ add_custom_command(TARGET beauty_vcam POST_BUILD
 add_executable(show_cam_props src/tools/show_cam_props.cpp)
 set_property(TARGET show_cam_props PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
 target_compile_options(show_cam_props PRIVATE /utf-8 /W3)
-target_link_options(show_cam_props PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup)
+target_link_options(show_cam_props PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:wmainCRTStartup)
 target_link_libraries(show_cam_props PRIVATE ole32 oleaut32 strmiids uuid user32)

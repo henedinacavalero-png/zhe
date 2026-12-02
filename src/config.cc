@@ -175,6 +175,7 @@ void ApplyPreset(Preset p, BeautyParams& params) {
         params.noseSlim = 0.0f;
         params.smile = 0.0f;
         params.forehead = 0.0f;
+        params.sculpt = FaceWarpParams{};
         params.darkCircle = 0.0f;
         params.nasolabial = 0.0f;
         params.eyebrow = 0.0f;
@@ -489,6 +490,84 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     GetBool(json, "push", cfg.push);
     GetBool(json, "minimized", cfg.minimized);
 
+    // v5.0 YY dense-warp sculpt fields (table-driven, 100% backward compatible)
+    struct SculptField {
+        const char* key;
+        float* ptr;
+        bool unit01;
+    };
+    FaceWarpParams& sc = cfg.beauty.sculpt;
+    const SculptField kSculptFields[] = {
+        {"sc_head_shrink", &sc.headShrink, true},
+        {"sc_crown_h", &sc.crownHeight, false},
+        {"sc_crown_w", &sc.crownWidth, false},
+        {"sc_crown_wl", &sc.crownWidthL, false},
+        {"sc_crown_wr", &sc.crownWidthR, false},
+        {"sc_mid_face", &sc.midFace, false},
+        {"sc_philtrum", &sc.philtrum, false},
+        {"sc_lower_face", &sc.lowerFace, false},
+        {"sc_v_face", &sc.vFace, true},
+        {"sc_narrow_face", &sc.narrowFace, true},
+        {"sc_cheekbone", &sc.cheekbone, false},
+        {"sc_cheekbone_l", &sc.cheekboneL, false},
+        {"sc_cheekbone_r", &sc.cheekboneR, false},
+        {"sc_jawbone", &sc.jawbone, false},
+        {"sc_jawbone_l", &sc.jawboneL, false},
+        {"sc_jawbone_r", &sc.jawboneR, false},
+        {"sc_big_eye_l", &sc.bigEyeL, false},
+        {"sc_big_eye_r", &sc.bigEyeR, false},
+        {"sc_eye_h", &sc.eyeHeight, false},
+        {"sc_eye_w", &sc.eyeWidth, false},
+        {"sc_eye_dist", &sc.eyeDist, false},
+        {"sc_eye_posy", &sc.eyePosY, false},
+        {"sc_inner_c", &sc.innerCorner, false},
+        {"sc_inner_cl", &sc.innerCornerL, false},
+        {"sc_inner_cr", &sc.innerCornerR, false},
+        {"sc_outer_c", &sc.outerCorner, false},
+        {"sc_outer_cl", &sc.outerCornerL, false},
+        {"sc_outer_cr", &sc.outerCornerR, false},
+        {"sc_eye_tilt", &sc.eyeTilt, false},
+        {"sc_lower_lid", &sc.lowerLid, false},
+        {"sc_lower_lidl", &sc.lowerLidL, false},
+        {"sc_lower_lidr", &sc.lowerLidR, false},
+        {"sc_nose_wing", &sc.noseWing, false},
+        {"sc_nose_wingl", &sc.noseWingL, false},
+        {"sc_nose_wingr", &sc.noseWingR, false},
+        {"sc_nose_bridge", &sc.noseBridge, false},
+        {"sc_nose_tip", &sc.noseTip, false},
+        {"sc_nose_shiftx", &sc.noseShiftX, false},
+        {"sc_nose_posy", &sc.nosePosY, false},
+        {"sc_mouth_size", &sc.mouthSize, false},
+        {"sc_lip_plump", &sc.lipPlump, false},
+        {"sc_lip_upper", &sc.lipPlumpUpper, false},
+        {"sc_lip_lower", &sc.lipPlumpLower, false},
+        {"sc_mouth_tilt", &sc.mouthTilt, false},
+        {"sc_mouth_shiftx", &sc.mouthShiftX, false},
+        {"sc_mouth_posy", &sc.mouthPosY, false},
+        {"sc_brow_thick", &sc.browThick, false},
+        {"sc_brow_len", &sc.browLength, false},
+        {"sc_brow_lenl", &sc.browLengthL, false},
+        {"sc_brow_lenr", &sc.browLengthR, false},
+        {"sc_brow_dist", &sc.browDist, false},
+        {"sc_brow_tilt", &sc.browTilt, false},
+        {"sc_brow_posy", &sc.browPosY, false},
+        {"sc_brow_arch", &sc.browArch, false},
+        {"sc_brow_archl", &sc.browArchL, false},
+        {"sc_brow_archr", &sc.browArchR, false},
+    };
+    for (const auto& sf : kSculptFields) {
+        if (GetFloat(json, sf.key, *sf.ptr)) {
+            if (sf.unit01) {
+                if (*sf.ptr < 0.0f) *sf.ptr = 0.0f;
+                if (*sf.ptr > 1.0f) *sf.ptr = 1.0f;
+            } else {
+                if (*sf.ptr < -1.0f) *sf.ptr = -1.0f;
+                if (*sf.ptr > 1.0f) *sf.ptr = 1.0f;
+            }
+        }
+    }
+    GetBool(json, "sc_glasses_protect", sc.glassesProtect);
+
     // Hardware overrides: "hw.<device>.<prop>": "<value>,<a|m>"
     cfg.cameraHw.clear();
     for (const std::string& k : QuotedTokens(json)) {
@@ -760,6 +839,52 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"minimized\": %s", cfg.minimized ? "true" : "false");
     out += buf;
+
+    // Persist non-zero v5.0 sculpt fields cleanly (keeps config.json compact & readable)
+    struct SculptOut {
+        const char* key;
+        float val;
+    };
+    const FaceWarpParams& sc = cfg.beauty.sculpt;
+    const SculptOut kSculptOut[] = {
+        {"sc_head_shrink", sc.headShrink},     {"sc_crown_h", sc.crownHeight},
+        {"sc_crown_w", sc.crownWidth},         {"sc_crown_wl", sc.crownWidthL},
+        {"sc_crown_wr", sc.crownWidthR},       {"sc_mid_face", sc.midFace},
+        {"sc_philtrum", sc.philtrum},          {"sc_lower_face", sc.lowerFace},
+        {"sc_v_face", sc.vFace},               {"sc_narrow_face", sc.narrowFace},
+        {"sc_cheekbone", sc.cheekbone},        {"sc_cheekbone_l", sc.cheekboneL},
+        {"sc_cheekbone_r", sc.cheekboneR},     {"sc_jawbone", sc.jawbone},
+        {"sc_jawbone_l", sc.jawboneL},         {"sc_jawbone_r", sc.jawboneR},
+        {"sc_big_eye_l", sc.bigEyeL},          {"sc_big_eye_r", sc.bigEyeR},
+        {"sc_eye_h", sc.eyeHeight},            {"sc_eye_w", sc.eyeWidth},
+        {"sc_eye_dist", sc.eyeDist},           {"sc_eye_posy", sc.eyePosY},
+        {"sc_inner_c", sc.innerCorner},        {"sc_inner_cl", sc.innerCornerL},
+        {"sc_inner_cr", sc.innerCornerR},      {"sc_outer_c", sc.outerCorner},
+        {"sc_outer_cl", sc.outerCornerL},      {"sc_outer_cr", sc.outerCornerR},
+        {"sc_eye_tilt", sc.eyeTilt},           {"sc_lower_lid", sc.lowerLid},
+        {"sc_lower_lidl", sc.lowerLidL},       {"sc_lower_lidr", sc.lowerLidR},
+        {"sc_nose_wing", sc.noseWing},         {"sc_nose_wingl", sc.noseWingL},
+        {"sc_nose_wingr", sc.noseWingR},       {"sc_nose_bridge", sc.noseBridge},
+        {"sc_nose_tip", sc.noseTip},           {"sc_nose_shiftx", sc.noseShiftX},
+        {"sc_nose_posy", sc.nosePosY},         {"sc_mouth_size", sc.mouthSize},
+        {"sc_lip_plump", sc.lipPlump},         {"sc_lip_upper", sc.lipPlumpUpper},
+        {"sc_lip_lower", sc.lipPlumpLower},    {"sc_mouth_tilt", sc.mouthTilt},
+        {"sc_mouth_shiftx", sc.mouthShiftX},   {"sc_mouth_posy", sc.mouthPosY},
+        {"sc_brow_thick", sc.browThick},       {"sc_brow_len", sc.browLength},
+        {"sc_brow_lenl", sc.browLengthL},      {"sc_brow_lenr", sc.browLengthR},
+        {"sc_brow_dist", sc.browDist},         {"sc_brow_tilt", sc.browTilt},
+        {"sc_brow_posy", sc.browPosY},         {"sc_brow_arch", sc.browArch},
+        {"sc_brow_archl", sc.browArchL},       {"sc_brow_archr", sc.browArchR},
+    };
+    for (const auto& sf : kSculptOut) {
+        if (std::fabs(sf.val) > 0.0005f) {
+            sprintf_s(buf, sizeof(buf), ",\n  \"%s\": %.3f", sf.key, sf.val);
+            out += buf;
+        }
+    }
+    if (sc.glassesProtect) {
+        out += ",\n  \"sc_glasses_protect\": true";
+    }
 
     for (const auto& kv : cfg.cameraHw) {
         sprintf_s(buf, sizeof(buf), ",\n  \"hw.%s\": \"%ld,%c\"", EscapeJson(kv.first).c_str(),

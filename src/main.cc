@@ -412,20 +412,30 @@ int RunEngineColorProbe(const std::string& root) {
     engine.Shutdown();
     return 0;
 }
-// Locates the standalone property-sheet helper: next to the exe in the green
-// package (tools\) or in the development tools\bin folder.
-std::string FindPropertyTool() {
-    char buf[MAX_PATH] = {};
-    GetModuleFileNameA(nullptr, buf, MAX_PATH);
-    PathRemoveFileSpecA(buf);
-    const std::string dir = buf;
-    const char* candidates[] = {"\\tools\\show_cam_props.exe", "\\show_cam_props.exe",
-                                "\\..\\..\\..\\tools\\bin\\show_cam_props.exe"};
-    for (const char* c : candidates) {
-        const std::string p = dir + c;
-        if (GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
+// Locates the standalone property-sheet helper (UTF-16 safe for Chinese install paths).
+std::wstring FindPropertyToolW() {
+    wchar_t buf[MAX_PATH * 2] = {};
+    const DWORD len = GetModuleFileNameW(nullptr, buf, (DWORD)(sizeof(buf) / sizeof(buf[0])));
+    if (len == 0) return {};
+    wchar_t* slash = wcsrchr(buf, L'\\');
+    if (slash) *slash = L'\0';
+    const std::wstring dir = buf;
+    const wchar_t* candidates[] = {L"\\tools\\show_cam_props.exe", L"\\show_cam_props.exe",
+                                   L"\\..\\..\\..\\tools\\bin\\show_cam_props.exe"};
+    for (const wchar_t* c : candidates) {
+        const std::wstring p = dir + c;
+        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
     }
     return {};
+}
+
+std::wstring Utf8ToWideLocal(const std::string& s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
+    return w;
 }
 // Re-read every supported property so the UI reflects changes made in the
 // driver's own property sheet.
@@ -1799,7 +1809,7 @@ int RunBeautyProbe(const std::string& root) {
         const char* overlayFile = nullptr;
         float overlayOpacity = 0.0f;
     };
-    const std::string probeOverlayPath = root + "\\overlays\\柔光氛围光晕.png";
+    const std::string probeOverlayPath = root + "\\overlays\\录影机取景框 REC.png";
     // Write a deterministic 2^3 R<->B swap .cube LUT to logs/ so --beauty-probe
     // verifies the real .cube parser + GPU 3D trilinear lookup end-to-end.
     const std::string probeCubePath = root + "\\logs\\probe_rb_swap.cube";
@@ -2102,6 +2112,74 @@ int RunBeautyProbe(const std::string& root) {
         }
         animFxOk = aOk && pOk && pNatOk;
     }
+
+    // Verify new v5.0 GPU 16-bit dense displacement field face sculpt engine:
+    // synthetic frontal 468-pt face -> confirm active warp modifies inner face
+    // pixels while keeping all 4 frame border pixels strictly identical (0 bleed).
+    bool denseWarpOk = false;
+    {
+        FaceLandmarks flm;
+        flm.valid = true;
+        flm.weight = 1.0f;
+        for (int i = 0; i < FaceLandmarks::kCount; ++i) {
+            flm.pts[(size_t)i * 2 + 0] = 0.50f;
+            flm.pts[(size_t)i * 2 + 1] = 0.50f;
+        }
+        auto setPt = [&](int id, float x, float y) {
+            flm.pts[(size_t)id * 2 + 0] = x;
+            flm.pts[(size_t)id * 2 + 1] = y;
+        };
+        setPt(10, 0.50f, 0.22f); setPt(109, 0.43f, 0.24f); setPt(338, 0.57f, 0.24f);
+        setPt(168, 0.50f, 0.40f); setPt(6, 0.50f, 0.45f); setPt(197, 0.50f, 0.48f);
+        setPt(1, 0.50f, 0.54f); setPt(2, 0.50f, 0.58f); setPt(152, 0.50f, 0.78f);
+        setPt(175, 0.50f, 0.75f);
+        setPt(234, 0.34f, 0.50f); setPt(454, 0.66f, 0.50f);
+        setPt(93, 0.35f, 0.53f); setPt(323, 0.65f, 0.53f);
+        setPt(127, 0.34f, 0.42f); setPt(356, 0.66f, 0.42f);
+        setPt(58, 0.36f, 0.60f); setPt(288, 0.64f, 0.60f);
+        setPt(172, 0.38f, 0.66f); setPt(397, 0.62f, 0.66f);
+        setPt(136, 0.41f, 0.71f); setPt(365, 0.59f, 0.71f);
+        setPt(150, 0.45f, 0.75f); setPt(379, 0.55f, 0.75f);
+        setPt(33, 0.39f, 0.44f); setPt(133, 0.46f, 0.44f); setPt(159, 0.425f, 0.42f);
+        setPt(145, 0.425f, 0.46f); setPt(144, 0.41f, 0.46f);
+        setPt(362, 0.54f, 0.44f); setPt(263, 0.61f, 0.44f); setPt(386, 0.575f, 0.42f);
+        setPt(374, 0.575f, 0.46f); setPt(373, 0.59f, 0.46f);
+        setPt(129, 0.46f, 0.56f); setPt(358, 0.54f, 0.56f);
+        setPt(198, 0.47f, 0.48f); setPt(420, 0.53f, 0.48f);
+        setPt(61, 0.44f, 0.66f); setPt(291, 0.56f, 0.66f);
+        setPt(0, 0.50f, 0.63f); setPt(13, 0.50f, 0.65f); setPt(14, 0.50f, 0.67f);
+        setPt(17, 0.50f, 0.69f);
+        setPt(107, 0.46f, 0.37f); setPt(105, 0.42f, 0.35f); setPt(70, 0.38f, 0.37f);
+        setPt(336, 0.54f, 0.37f); setPt(334, 0.58f, 0.35f); setPt(300, 0.62f, 0.37f);
+
+        engine.SetLandmarks(flm);
+        BeautyParams wp;
+        wp.slimFace = 7.0f;
+        wp.bigEye = 6.0f;
+        wp.sculpt.headShrink = 0.5f;
+        wp.sculpt.crownHeight = 0.6f;
+        wp.sculpt.vFace = 0.5f;
+        wp.sculpt.eyeTilt = 0.4f;
+        wp.sculpt.noseBridge = 0.5f;
+        wp.sculpt.lipPlumpUpper = 0.4f;
+        wp.sculpt.browArchL = 0.4f;
+        if (engine.Process(in, wp) && engine.Output()) {
+            const uint8_t* outW = engine.Output();
+            const int ow = engine.OutputWidth(), oh = engine.OutputHeight();
+            const double dWarp = DetailEnergy(outW, ow, oh, ow * 4);
+            const uint8_t* p0 = outW;
+            const uint8_t* pBr = outW + ((size_t)(oh - 1) * ow + (ow - 1)) * 4;
+            const uint8_t origTlR = in.data[2];
+            const uint8_t origBrR = in.data[((size_t)(H - 1) * W + (W - 1)) * 4 + 2];
+            const bool borderClean = (abs((int)p0[0] - (int)origTlR) <= 1 &&
+                                      abs((int)pBr[0] - (int)origBrR) <= 1);
+            denseWarpOk = (fabs(dWarp - detailOrig) > 0.05) && borderClean;
+            printf("dense warp v5    : detail %.3f vs orig %.3f  borderLock=%s -> %s\n", dWarp,
+                   detailOrig, borderClean ? "OK" : "FAIL", denseWarpOk ? "OK" : "FAIL");
+        }
+        engine.SetLandmarks(FaceLandmarks{});
+    }
+    animFxOk = animFxOk && denseWarpOk;
     const bool bypassOk = (detailBypass > 0 && detailOrig > 0 && fabs(detailBypass - detailOrig) < 0.001);
     if (detailBypass > 0 && detailOrig > 0) {
         printf("bypass           : detail %.3f vs original %.3f (delta %.4f)\n", detailBypass,
@@ -2231,6 +2309,17 @@ int RunConfigProbe(const std::string& root) {
     a.beauty.chin = -2.0f;
     a.beauty.smile = 3.5f;
     a.beauty.forehead = -1.5f;
+    a.beauty.sculpt.headShrink = 0.45f;
+    a.beauty.sculpt.crownHeight = 0.35f;
+    a.beauty.sculpt.crownWidthL = -0.25f;
+    a.beauty.sculpt.vFace = 0.50f;
+    a.beauty.sculpt.cheekboneR = 0.40f;
+    a.beauty.sculpt.eyeTilt = 0.30f;
+    a.beauty.sculpt.lowerLidL = 0.25f;
+    a.beauty.sculpt.noseBridge = 0.60f;
+    a.beauty.sculpt.lipPlumpUpper = 0.35f;
+    a.beauty.sculpt.browArchR = -0.20f;
+    a.beauty.sculpt.glassesProtect = true;
     a.beauty.darkCircle = 4.0f;
     a.beauty.nasolabial = 3.0f;
     a.beauty.eyebrow = 4.5f;
@@ -2334,6 +2423,18 @@ int RunConfigProbe(const std::string& root) {
                          fabs(b.beauty.chin - a.beauty.chin) < 0.01f &&
                          fabs(b.beauty.smile - a.beauty.smile) < 0.01f &&
                          fabs(b.beauty.forehead - a.beauty.forehead) < 0.01f);
+    check("sculpt_v5",
+          fabs(b.beauty.sculpt.headShrink - a.beauty.sculpt.headShrink) < 0.01f &&
+              fabs(b.beauty.sculpt.crownHeight - a.beauty.sculpt.crownHeight) < 0.01f &&
+              fabs(b.beauty.sculpt.crownWidthL - a.beauty.sculpt.crownWidthL) < 0.01f &&
+              fabs(b.beauty.sculpt.vFace - a.beauty.sculpt.vFace) < 0.01f &&
+              fabs(b.beauty.sculpt.cheekboneR - a.beauty.sculpt.cheekboneR) < 0.01f &&
+              fabs(b.beauty.sculpt.eyeTilt - a.beauty.sculpt.eyeTilt) < 0.01f &&
+              fabs(b.beauty.sculpt.lowerLidL - a.beauty.sculpt.lowerLidL) < 0.01f &&
+              fabs(b.beauty.sculpt.noseBridge - a.beauty.sculpt.noseBridge) < 0.01f &&
+              fabs(b.beauty.sculpt.lipPlumpUpper - a.beauty.sculpt.lipPlumpUpper) < 0.01f &&
+              fabs(b.beauty.sculpt.browArchR - a.beauty.sculpt.browArchR) < 0.01f &&
+              b.beauty.sculpt.glassesProtect == a.beauty.sculpt.glassesProtect);
     check("makeup", fabs(b.beauty.darkCircle - a.beauty.darkCircle) < 0.01f &&
                         fabs(b.beauty.nasolabial - a.beauty.nasolabial) < 0.01f &&
                         fabs(b.beauty.eyebrow - a.beauty.eyebrow) < 0.01f &&
@@ -3947,21 +4048,27 @@ int main(int argc, char** argv) {
                 ui.toastText = "请先为当前场景添加摄像头";
                 ui.toastUntilMs = NowMs() + 2400.0;
             } else {
-                const std::string tool = FindPropertyTool();
-                if (tool.empty()) {
+                const std::wstring toolW = FindPropertyToolW();
+                if (toolW.empty()) {
                     Logf("[UI] property tool not found (tools\\show_cam_props.exe)");
+                    ui.toastText = "未找到驱动属性工具 tools\\show_cam_props.exe";
+                    ui.toastUntilMs = NowMs() + 2800.0;
                 } else {
-                    std::string cmd = "\"" + tool + "\" \"" + capture.DeviceName() + "\"";
-                    STARTUPINFOA si = {};
+                    std::wstring cmdW = L"\"" + toolW + L"\" \"" +
+                                        Utf8ToWideLocal(capture.DeviceName()) + L"\"";
+                    STARTUPINFOW si = {};
                     si.cb = sizeof(si);
                     PROCESS_INFORMATION pi = {};
-                    if (CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr,
-                                       nullptr, &si, &pi)) {
+                    if (CreateProcessW(toolW.c_str(), &cmdW[0], nullptr, nullptr, FALSE, 0,
+                                       nullptr, nullptr, &si, &pi)) {
                         CloseHandle(pi.hThread);
                         CloseHandle(pi.hProcess);
-                        Logf("[UI] driver property sheet launched");
+                        Logf("[UI] driver property sheet launched (UTF-16) for '%s'",
+                             capture.DeviceName().c_str());
                     } else {
                         Logf("[UI] cannot launch property tool (error %lu)", GetLastError());
+                        ui.toastText = "无法拉起原厂属性页，请直接使用下方内置硬件滑块";
+                        ui.toastUntilMs = NowMs() + 3000.0;
                     }
                 }
             }
@@ -4008,7 +4115,8 @@ int main(int argc, char** argv) {
             const bool needWarp = !bp0.muteWarp &&
                                   (bp0.slimFace > 0.01f || bp0.bigEye > 0.01f ||
                                    std::fabs(bp0.chin) > 0.01f || bp0.noseSlim > 0.01f ||
-                                   bp0.smile > 0.01f || std::fabs(bp0.forehead) > 0.01f);
+                                   bp0.smile > 0.01f || std::fabs(bp0.forehead) > 0.01f ||
+                                   bp0.sculpt.AnyActive());
             const bool needSkinFace = !bp0.muteSkin &&
                                       (bp0.darkCircle > 0.01f || bp0.nasolabial > 0.01f);
             const bool needMakeup = !bp0.muteMakeup &&

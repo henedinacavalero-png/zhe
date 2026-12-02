@@ -64,6 +64,7 @@ struct BeautyParams {
     float noseSlim = 0.0f;    // 瘦鼻 0..10
     float smile = 0.0f;       // 微笑嘴角 0..10
     float forehead = 0.0f;    // 额头 / 发际线 -5..+5 (- 低 / + 高)
+    FaceWarpParams sculpt;    // v5.0 YY 7大分区精细五官整形（比例/脸型/眼睛/鼻子/嘴巴/眉毛/保护）
     float darkCircle = 0.0f;  // 祛黑眼圈 0..10
     float nasolabial = 0.0f;  // 淡化法令纹 0..10
     float eyebrow = 0.0f;     // 自然画眉 0..10
