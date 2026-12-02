@@ -95,8 +95,6 @@ struct UiState {
     std::string presetExportPath;
     bool presetImportRequested = false;
     bool cameraReconnecting = false;      // USB auto-reconnect active
-    std::string healthHint;               // non-intrusive lighting/fps diagnostic hint
-    bool healthHintDismissed = false;
     bool softcamRegistered = true;
     bool registerSoftcamRequested = false;
     std::vector<LutEntry> luts;

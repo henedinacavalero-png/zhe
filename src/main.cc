@@ -3171,7 +3171,6 @@ int main(int argc, char** argv) {
     std::string activeCameraName;
     double cameraAttachedAtMs = 0.0;
     double nextReconnectMs = 0.0;
-    double nextHealthCheckMs = 0.0;
 
     auto saveActiveSceneNow = [&]() {
         if (ui.activeUserPreset.empty()) return;
@@ -3203,7 +3202,6 @@ int main(int argc, char** argv) {
         ui.props = nullptr;
         ui.splitCompare = false;
         ui.chromaPicking = false;
-        ui.healthHint.clear();
         ui.outW = 0;
         ui.outH = 0;
         ui.fps = 0.0f;
@@ -3255,7 +3253,6 @@ int main(int argc, char** argv) {
         ui.deviceIndex = idx;
         ui.captureAlive = true;
         ui.props = capture.Props();
-        ui.healthHint.clear();
         if (!ui.activeUserPreset.empty()) sessionSceneCamera[ui.activeUserPreset] = devices[idx];
 
         const int cw2 = capture.Width() > 0 ? capture.Width() : 1920;
@@ -3975,41 +3972,6 @@ int main(int argc, char** argv) {
                 ++processedFrames;
                 const int ow = engine.OutputWidth(), oh = engine.OutputHeight();
                 ui.liveExpr = engine.LiveExpressions();
-
-                // Lightweight live frame health diagnostics (16x9 sample every 1.5s, <0.005 ms)
-                const double nowH = NowMs();
-                if (!ui.healthHintDismissed && nowH >= nextHealthCheckMs &&
-                    (nowH - cameraAttachedAtMs) > 3000.0 && engine.Output() && ow > 32 && oh > 32) {
-                    nextHealthCheckMs = nowH + 1500.0;
-                    const uint8_t* px = engine.Output();
-                    double lumaSum = 0.0;
-                    int clipCount = 0;
-                    int totalSamples = 0;
-                    for (int gy = 1; gy <= 9; ++gy) {
-                        const int sy = (oh * gy) / 10;
-                        for (int gx = 1; gx <= 16; ++gx) {
-                            const int sx = (ow * gx) / 17;
-                            const uint8_t* q = px + ((size_t)sy * ow + sx) * 4;
-                            const double yv = 0.299 * q[0] + 0.587 * q[1] + 0.114 * q[2];
-                            lumaSum += yv;
-                            if (yv > 244.0) ++clipCount;
-                            ++totalSamples;
-                        }
-                    }
-                    const double meanLuma = totalSamples > 0 ? lumaSum / totalSamples : 128.0;
-                    const double clipFrac =
-                        totalSamples > 0 ? (double)clipCount / (double)totalSamples : 0.0;
-                    if (fps > 1.0 && fps < 18.0) {
-                        ui.healthHint = "当前帧率偏低，建议检查光线或关闭高占用后台程序";
-                    } else if (meanLuma < 56.0 && ui.params.faceLight < 2.0f &&
-                               ui.params.shadowLift < 2.0f) {
-                        ui.healthHint = "画面偏暗，建议在「滤镜→专业调色」开启虚拟补光灯";
-                    } else if (clipFrac > 0.28 && ui.params.highlightRoll < 2.0f) {
-                        ui.healthHint = "画面高光过曝/背光，建议开启「高光抑制」压制反光";
-                    } else {
-                        ui.healthHint.clear();
-                    }
-                }
 
                 if (popupWin.IsOpen() && NowMs() >= nextPopupMs) {
                     popupWin.PresentRgba(engine.Output(), ow, oh);

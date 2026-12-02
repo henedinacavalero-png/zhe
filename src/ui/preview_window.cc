@@ -1008,33 +1008,6 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             dl->AddText(fontSmall_, 12.5f * S, ImVec2(bMin.x + 14.0f * S, bMin.y + 6.0f * S),
                         IM_COL32(255, 255, 255, 245), hint);
         }
-        // Non-intrusive top-center frame health hint pill (low light / backlight / low fps)
-        if (!ui.healthHint.empty() && !ui.healthHintDismissed && !ui.chromaPicking) {
-            const float hw =
-                fontSmall_ ? fontSmall_->CalcTextSizeA(12.0f * S, 10000.0f, 0.0f,
-                                                       ui.healthHint.c_str())
-                                 .x
-                           : 240.0f;
-            const float cx = (canvasX0 + canvasX1) * 0.5f;
-            const float pillW = hw + 44.0f * S;
-            const ImVec2 hMin(cx - pillW * 0.5f, canvasY0 + 12.0f * S);
-            const ImVec2 hMax(cx + pillW * 0.5f, canvasY0 + 36.0f * S);
-            dl->AddRectFilled(hMin, hMax, IM_COL32(24, 29, 38, 215), 12.0f * S);
-            dl->AddRect(hMin, hMax, IM_COL32(255, 212, 38, 120), 12.0f * S, 0, 1.0f);
-            dl->AddCircleFilled(ImVec2(hMin.x + 12.0f * S, (hMin.y + hMax.y) * 0.5f), 3.5f * S,
-                                JellyU32(theme_.amber));
-            dl->AddText(fontSmall_, 12.0f * S, ImVec2(hMin.x + 21.0f * S, hMin.y + 5.0f * S),
-                        IM_COL32(248, 250, 252, 245), ui.healthHint.c_str());
-            const ImVec2 dMin(hMax.x - 22.0f * S, hMin.y + 2.0f * S);
-            const ImVec2 dMax(hMax.x - 4.0f * S, hMax.y - 2.0f * S);
-            ImGui::SetCursorScreenPos(dMin);
-            ImGui::InvisibleButton("##health_dismiss", ImVec2(18.0f * S, 20.0f * S));
-            drawCross(dl, ImVec2((dMin.x + dMax.x) * 0.5f, (dMin.y + dMax.y) * 0.5f), 3.4f * S,
-                      ImGui::IsItemHovered() ? IM_COL32(255, 255, 255, 255)
-                                             : IM_COL32(180, 188, 204, 220),
-                      1.3f);
-            if (ImGui::IsItemClicked()) ui.healthHintDismissed = true;
-        }
     } else {
         // Standby canvas: camera is NOT auto-invoked on startup or in new default scenes.
         const float cx = (canvasX0 + canvasX1) * 0.5f;
