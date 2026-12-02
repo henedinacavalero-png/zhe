@@ -95,6 +95,7 @@ private:
     int height_ = 1080;
     int stickerW_ = 1;
     int stickerH_ = 1;
+    int stickerAnchorMode_ = 0;  // 0=HeadTop, 1=EyeBridge (墨镜/眼角), 2=Cheeks (腮红/脸颊)
     std::string loadedPath_;
     bool stickerLoaded_ = false;
     bool wasActive_ = true;

@@ -5,8 +5,11 @@
 
 #include <d3dcompiler.h>
 #include <dxgi.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -64,6 +67,104 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+bool DecodePngWicRgba(const std::string& utf8Path, std::vector<uint8_t>& outRgba,
+                      int& outW, int& outH) {
+    outRgba.clear();
+    outW = 0;
+    outH = 0;
+    if (utf8Path.empty()) return false;
+
+    const int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8Path.c_str(), -1, nullptr, 0);
+    if (wlen <= 1) return false;
+    std::wstring wpath((size_t)wlen, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8Path.c_str(), -1, &wpath[0], wlen);
+    wpath.pop_back();
+
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IWICImagingFactory> factory;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&factory));
+    if (FAILED(hr) || !factory) return false;
+
+    ComPtr<IWICBitmapDecoder> decoder;
+    hr = factory->CreateDecoderFromFilename(wpath.c_str(), nullptr, GENERIC_READ,
+                                            WICDecodeMetadataCacheOnLoad, &decoder);
+    if (FAILED(hr) || !decoder) return false;
+
+    ComPtr<IWICBitmapFrameDecode> frame;
+    hr = decoder->GetFrame(0, &frame);
+    if (FAILED(hr) || !frame) return false;
+
+    UINT fw = 0, fh = 0;
+    if (FAILED(frame->GetSize(&fw, &fh)) || fw == 0 || fh == 0) return false;
+
+    ComPtr<IWICBitmapSource> src = frame;
+    UINT dstW = fw, dstH = fh;
+    constexpr UINT kMaxThumbDim = 160;
+    if (fw > kMaxThumbDim || fh > kMaxThumbDim) {
+        if (fw >= fh) {
+            dstW = kMaxThumbDim;
+            dstH = (std::max)(1u, (UINT)((uint64_t)fh * kMaxThumbDim / fw));
+        } else {
+            dstH = kMaxThumbDim;
+            dstW = (std::max)(1u, (UINT)((uint64_t)fw * kMaxThumbDim / fh));
+        }
+        ComPtr<IWICBitmapScaler> scaler;
+        if (SUCCEEDED(factory->CreateBitmapScaler(&scaler)) && scaler &&
+            SUCCEEDED(scaler->Initialize(src.Get(), dstW, dstH, WICBitmapInterpolationModeFant))) {
+            src = scaler;
+        } else {
+            dstW = fw;
+            dstH = fh;
+        }
+    }
+
+    ComPtr<IWICFormatConverter> conv;
+    hr = factory->CreateFormatConverter(&conv);
+    if (FAILED(hr) || !conv) return false;
+    hr = conv->Initialize(src.Get(), GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone,
+                          nullptr, 0.0f, WICBitmapPaletteTypeCustom);
+    if (FAILED(hr)) return false;
+
+    const UINT stride = dstW * 4;
+    outRgba.resize((size_t)stride * dstH);
+    hr = conv->CopyPixels(nullptr, stride, (UINT)outRgba.size(), outRgba.data());
+    if (FAILED(hr)) {
+        outRgba.clear();
+        return false;
+    }
+    outW = (int)dstW;
+    outH = (int)dstH;
+    return true;
+}
+
+bool IsVirtualCameraName(const std::string& name) {
+    std::string lo;
+    lo.reserve(name.size());
+    for (unsigned char c : name) lo.push_back((char)std::tolower(c));
+    static const char* const kTokens[] = {
+        "virtual", "obs", "splitcam", "manycam", "snap camera", "epoccam",
+        "iriun", "droidcam", "xsplit", "vcam", "youcam", "softcam",
+        "ndi", "prism", "e2esoft", "ivcam", "camo", "mmhmm",
+    };
+    for (const char* tok : kTokens) {
+        if (lo.find(tok) != std::string::npos) return true;
+    }
+    if (name.find("虚拟") != std::string::npos) return true;
+    return false;
+}
+
+const char* StickerAnchorHintZh(const std::string& name) {
+    if (name.find("墨镜") != std::string::npos || name.find("眼镜") != std::string::npos ||
+        name.find("眼角") != std::string::npos) {
+        return "眼部自动贴合";
+    }
+    if (name.find("腮红") != std::string::npos || name.find("脸颊") != std::string::npos) {
+        return "脸颊自动贴合";
+    }
+    return "头顶自动贴合";
 }
 
 }  // namespace
@@ -156,6 +257,15 @@ bool PreviewWindow::Create(const wchar_t* title, int width, int height, bool sta
     LoadFonts(theme_.s);
     io.FontDefault = fontBody_;
     ApplyJellyStyle(theme_, fontBody_, fontSmall_, fontTitle_);
+    {
+        ImGuiStyle& st = ImGui::GetStyle();
+        st.ScrollbarSize = 6.0f * theme_.s;
+        st.ScrollbarRounding = 4.0f * theme_.s;
+        st.Colors[ImGuiCol_ScrollbarBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
+        st.Colors[ImGuiCol_ScrollbarGrab] = ImVec4(0.75f, 0.78f, 0.84f, 0.78f);
+        st.Colors[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.56f, 0.61f, 0.69f, 0.92f);
+        st.Colors[ImGuiCol_ScrollbarGrabActive] = ImVec4(0.42f, 0.47f, 0.55f, 1.0f);
+    }
     printf("[UI] dpi=%u scale=%.2f\n", dpi, theme_.s);
     fflush(stdout);
     ImGui_ImplWin32_Init(hwnd_);
@@ -265,9 +375,16 @@ void PreviewWindow::LoadFonts(float scale) {
     // (~270 MB of texture memory), which is what made the desktop stutter.
     cfg.OversampleH = 1;
     cfg.OversampleV = 1;
-    // Full CJK coverage: the panel shows driver-supplied camera names that the
-    // "common 2500" subset would render as "?".
-    const ImWchar* ranges = io.Fonts->GetGlyphRangesChineseFull();
+    // Full CJK coverage + UI symbols (circled numbers ①②③, arrows ↔, degree °, check ✓)
+    // that are outside ImGui's default ChineseFull table and would otherwise render as "?".
+    ImFontGlyphRangesBuilder builder;
+    builder.AddRanges(io.Fonts->GetGlyphRangesChineseFull());
+    builder.AddText("①②③④⑤⑥⑦⑧⑨⑩↔→←↑↓°·×…—～「」『』【】✓✔");
+    ImVector<ImWchar> built;
+    builder.BuildRanges(&built);
+    static_assert(sizeof(ImWchar) == sizeof(uint16_t), "ImWchar expected 16-bit");
+    glyphRanges_.assign(built.begin(), built.end());
+    const ImWchar* ranges = reinterpret_cast<const ImWchar*>(glyphRanges_.data());
 
     const char* candidates[] = {
         "C:\\Windows\\Fonts\\msyh.ttc",
@@ -472,6 +589,62 @@ void PreviewWindow::UpdateRawTexture(const uint8_t* rgba, int width, int height)
     context_->Unmap(rawTexture_, 0);
 }
 
+const PreviewWindow::StickerThumb* PreviewWindow::GetOrLoadStickerThumb(
+    const std::string& utf8Path) {
+    if (utf8Path.empty() || !device_) return nullptr;
+    auto it = stickerThumbs_.find(utf8Path);
+    if (it != stickerThumbs_.end()) {
+        return it->second.srv ? &it->second : nullptr;
+    }
+
+    StickerThumb th;
+    th.tried = true;
+    std::vector<uint8_t> rgba;
+    int w = 0, h = 0;
+    if (DecodePngWicRgba(utf8Path, rgba, w, h) && w > 0 && h > 0) {
+        D3D11_TEXTURE2D_DESC desc = {};
+        desc.Width = (UINT)w;
+        desc.Height = (UINT)h;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+        D3D11_SUBRESOURCE_DATA init = {};
+        init.pSysMem = rgba.data();
+        init.SysMemPitch = (UINT)(w * 4);
+
+        ID3D11Texture2D* tex = nullptr;
+        if (SUCCEEDED(device_->CreateTexture2D(&desc, &init, &tex)) && tex) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+            srvDesc.Format = desc.Format;
+            srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            srvDesc.Texture2D.MipLevels = 1;
+            ID3D11ShaderResourceView* srv = nullptr;
+            if (SUCCEEDED(device_->CreateShaderResourceView(tex, &srvDesc, &srv)) && srv) {
+                th.tex = tex;
+                th.srv = srv;
+                th.w = w;
+                th.h = h;
+            } else {
+                tex->Release();
+            }
+        }
+    }
+    auto res = stickerThumbs_.emplace(utf8Path, th);
+    return res.first->second.srv ? &res.first->second : nullptr;
+}
+
+void PreviewWindow::ReleaseStickerThumbs() {
+    for (auto& kv : stickerThumbs_) {
+        if (kv.second.srv) kv.second.srv->Release();
+        if (kv.second.tex) kv.second.tex->Release();
+    }
+    stickerThumbs_.clear();
+}
+
 bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int imgHeight,
                          const uint8_t* rawRgba) {
     if (closed_) return false;
@@ -568,6 +741,165 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                      ImGuiWindowFlags_NoBringToFrontOnFocus);
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
+    // ---- precision text & crisp vector icon helpers --------------------
+    static bool showCamPicker = false;
+    bool camPickerOpenedThisFrame = false;
+    bool hotkeysOpenedThisFrame = false;
+
+    auto probe = [&](const char* id, ImVec2 mn, ImVec2 mx) {
+        ImGui::SetCursorScreenPos(mn);
+        ImGui::InvisibleButton(id, ImVec2(bwmax(1.0f, mx.x - mn.x), bwmax(1.0f, mx.y - mn.y)));
+        return std::make_pair(ImGui::IsItemHovered(), ImGui::IsItemClicked());
+    };
+    auto measureSize = [&](ImFont* f, float sz, const char* s) -> ImVec2 {
+        ImFont* uf = f ? f : fontBody_;
+        return uf ? uf->CalcTextSizeA(sz, 10000.0f, 0.0f, s) : ImVec2(0.0f, sz);
+    };
+    auto drawCentered = [&](ImDrawList* d, ImFont* f, float sz, ImVec2 mn, ImVec2 mx, ImU32 col,
+                            const char* s) {
+        const ImVec2 ts = measureSize(f, sz, s);
+        const float tx = mn.x + (mx.x - mn.x - ts.x) * 0.5f;
+        const float ty = mn.y + (mx.y - mn.y - ts.y) * 0.5f;
+        d->AddText(f ? f : fontBody_, sz, ImVec2(tx, ty), col, s);
+    };
+    auto drawLeftMid = [&](ImDrawList* d, ImFont* f, float sz, float x, ImVec2 mn, ImVec2 mx,
+                           ImU32 col, const char* s) {
+        const ImVec2 ts = measureSize(f, sz, s);
+        const float ty = mn.y + (mx.y - mn.y - ts.y) * 0.5f;
+        d->AddText(f ? f : fontBody_, sz, ImVec2(x, ty), col, s);
+    };
+    // Fake bold: the atlas has a single weight, so paint the glyphs twice with a
+    // half-pixel offset instead of shipping another font.
+    auto textBold = [&](ImVec2 p, ImU32 col, float size, const char* s) {
+        dl->AddText(fontBody_, size, p, col, s);
+        dl->AddText(fontBody_, size, ImVec2(p.x + 0.7f, p.y), col, s);
+    };
+    auto drawChevron = [&](ImDrawList* d, ImVec2 c, float r, ImU32 col, bool open) {
+        ImVec2 pts[3];
+        if (open) {
+            pts[0] = ImVec2(c.x - r, c.y - r * 0.45f);
+            pts[1] = ImVec2(c.x, c.y + r * 0.55f);
+            pts[2] = ImVec2(c.x + r, c.y - r * 0.45f);
+        } else {
+            pts[0] = ImVec2(c.x - r * 0.45f, c.y - r);
+            pts[1] = ImVec2(c.x + r * 0.55f, c.y);
+            pts[2] = ImVec2(c.x - r * 0.45f, c.y + r);
+        }
+        d->AddPolyline(pts, 3, col, 0, 1.5f * S);
+    };
+    auto drawCross = [&](ImDrawList* d, ImVec2 c, float r, ImU32 col, float thick = 1.4f) {
+        d->AddLine(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), col, thick * S);
+        d->AddLine(ImVec2(c.x + r, c.y - r), ImVec2(c.x - r, c.y + r), col, thick * S);
+    };
+    auto drawPlus = [&](ImDrawList* d, ImVec2 c, float r, ImU32 col, float thick = 1.5f) {
+        d->AddLine(ImVec2(c.x - r, c.y), ImVec2(c.x + r, c.y), col, thick * S);
+        d->AddLine(ImVec2(c.x, c.y - r), ImVec2(c.x, c.y + r), col, thick * S);
+    };
+    auto drawPencil = [&](ImDrawList* d, ImVec2 c, float r, ImU32 col) {
+        d->AddLine(ImVec2(c.x - r * 0.7f, c.y + r * 0.85f),
+                   ImVec2(c.x + r * 0.85f, c.y - r * 0.7f), col, 1.5f * S);
+        d->AddLine(ImVec2(c.x - r * 0.95f, c.y + r * 0.95f),
+                   ImVec2(c.x - r * 0.25f, c.y + r * 0.95f), col, 1.2f * S);
+        d->AddLine(ImVec2(c.x + r * 0.35f, c.y - r * 0.85f),
+                   ImVec2(c.x + r * 0.95f, c.y - r * 0.25f), col, 1.1f * S);
+    };
+    auto drawExportIcon = [&](ImDrawList* d, ImVec2 c, float r, ImU32 col) {
+        // Tray + upward arrow
+        ImVec2 tray[4] = {
+            ImVec2(c.x - r, c.y + r * 0.1f),
+            ImVec2(c.x - r, c.y + r * 0.9f),
+            ImVec2(c.x + r, c.y + r * 0.9f),
+            ImVec2(c.x + r, c.y + r * 0.1f),
+        };
+        d->AddPolyline(tray, 4, col, 0, 1.25f * S);
+        d->AddLine(ImVec2(c.x, c.y + r * 0.45f), ImVec2(c.x, c.y - r * 0.95f), col, 1.3f * S);
+        ImVec2 tip[3] = {
+            ImVec2(c.x - r * 0.55f, c.y - r * 0.4f),
+            ImVec2(c.x, c.y - r * 0.95f),
+            ImVec2(c.x + r * 0.55f, c.y - r * 0.4f),
+        };
+        d->AddPolyline(tip, 3, col, 0, 1.25f * S);
+    };
+    auto drawDupIcon = [&](ImDrawList* d, ImVec2 c, float r, ImU32 col) {
+        d->AddRect(ImVec2(c.x - r * 0.9f, c.y - r * 0.45f),
+                   ImVec2(c.x + r * 0.45f, c.y + r * 0.9f), col, 1.5f * S, 0, 1.2f * S);
+        ImVec2 back[3] = {
+            ImVec2(c.x - r * 0.35f, c.y - r * 0.9f),
+            ImVec2(c.x + r * 0.9f, c.y - r * 0.9f),
+            ImVec2(c.x + r * 0.9f, c.y + r * 0.35f),
+        };
+        d->AddPolyline(back, 3, col, 0, 1.2f * S);
+    };
+    auto drawCameraGlyph = [&](ImDrawList* d, ImVec2 c, float r, ImU32 col) {
+        d->AddRect(ImVec2(c.x - r, c.y - r * 0.65f), ImVec2(c.x + r * 0.62f, c.y + r * 0.65f),
+                   col, 2.0f * S, 0, 1.35f * S);
+        d->AddTriangle(ImVec2(c.x + r * 0.62f, c.y - r * 0.25f),
+                       ImVec2(c.x + r * 1.18f, c.y - r * 0.55f),
+                       ImVec2(c.x + r * 1.18f, c.y + r * 0.55f), col, 1.25f * S);
+        d->AddCircle(ImVec2(c.x - r * 0.19f, c.y), r * 0.28f, col, 14, 1.2f * S);
+    };
+    auto drawRefreshGlyph = [&](ImDrawList* d, ImVec2 c, float r, ImU32 col) {
+        d->PathArcTo(c, r, -2.5f, 2.2f, 16);
+        d->PathStroke(col, 0, 1.4f * S);
+        const float ax = c.x + r * std::cos(2.2f);
+        const float ay = c.y + r * std::sin(2.2f);
+        ImVec2 tip[3] = {
+            ImVec2(ax - r * 0.55f, ay - r * 0.1f),
+            ImVec2(ax + r * 0.1f, ay + r * 0.05f),
+            ImVec2(ax - r * 0.15f, ay - r * 0.65f),
+        };
+        d->AddPolyline(tip, 3, col, 0, 1.3f * S);
+    };
+    auto drawCheckmark = [&](ImDrawList* d, ImVec2 c, float r, ImU32 col) {
+        ImVec2 pts[3] = {
+            ImVec2(c.x - r * 0.9f, c.y + r * 0.05f),
+            ImVec2(c.x - r * 0.2f, c.y + r * 0.75f),
+            ImVec2(c.x + r * 0.95f, c.y - r * 0.7f),
+        };
+        d->AddPolyline(pts, 3, col, 0, 1.8f * S);
+    };
+    auto drawBottomIcon = [&](ImDrawList* d, int kind, ImVec2 c, float r, ImU32 col) {
+        if (kind == 0) {  // popup window
+            d->AddRect(ImVec2(c.x - r, c.y - r * 0.75f), ImVec2(c.x + r, c.y + r * 0.75f), col,
+                       1.5f * S, 0, 1.2f * S);
+            d->AddRectFilled(ImVec2(c.x, c.y - r * 0.1f),
+                             ImVec2(c.x + r * 0.72f, c.y + r * 0.48f), col, 1.0f * S);
+        } else if (kind == 1) {  // keyboard
+            d->AddRect(ImVec2(c.x - r, c.y - r * 0.65f), ImVec2(c.x + r, c.y + r * 0.65f), col,
+                       1.6f * S, 0, 1.2f * S);
+            d->AddLine(ImVec2(c.x - r * 0.55f, c.y + r * 0.28f),
+                       ImVec2(c.x + r * 0.55f, c.y + r * 0.28f), col, 1.2f * S);
+            d->AddCircleFilled(ImVec2(c.x - r * 0.45f, c.y - r * 0.15f), 0.9f * S, col);
+            d->AddCircleFilled(ImVec2(c.x, c.y - r * 0.15f), 0.9f * S, col);
+            d->AddCircleFilled(ImVec2(c.x + r * 0.45f, c.y - r * 0.15f), 0.9f * S, col);
+        } else if (kind == 2) {  // orientation
+            d->AddRect(ImVec2(c.x - r * 0.95f, c.y - r * 0.62f),
+                       ImVec2(c.x + r * 0.95f, c.y + r * 0.62f), col, 1.5f * S, 0, 1.2f * S);
+            d->AddLine(ImVec2(c.x - r * 0.35f, c.y), ImVec2(c.x + r * 0.35f, c.y), col, 1.1f * S);
+        } else if (kind == 3) {  // split screen
+            d->AddRect(ImVec2(c.x - r, c.y - r * 0.72f), ImVec2(c.x + r, c.y + r * 0.72f), col,
+                       1.5f * S, 0, 1.2f * S);
+            d->AddLine(ImVec2(c.x, c.y - r * 0.95f), ImVec2(c.x, c.y + r * 0.95f), col, 1.3f * S);
+        } else if (kind == 4) {  // mirror
+            d->AddLine(ImVec2(c.x, c.y - r * 0.85f), ImVec2(c.x, c.y + r * 0.85f), col, 1.2f * S);
+            d->AddTriangle(ImVec2(c.x - r * 0.25f, c.y),
+                           ImVec2(c.x - r * 0.95f, c.y - r * 0.55f),
+                           ImVec2(c.x - r * 0.95f, c.y + r * 0.55f), col, 1.15f * S);
+            d->AddTriangle(ImVec2(c.x + r * 0.25f, c.y),
+                           ImVec2(c.x + r * 0.95f, c.y - r * 0.55f),
+                           ImVec2(c.x + r * 0.95f, c.y + r * 0.55f), col, 1.15f * S);
+        } else if (kind == 5) {  // snapshot camera
+            d->AddRect(ImVec2(c.x - r, c.y - r * 0.55f), ImVec2(c.x + r, c.y + r * 0.75f), col,
+                       1.6f * S, 0, 1.2f * S);
+            d->AddLine(ImVec2(c.x - r * 0.35f, c.y - r * 0.8f),
+                       ImVec2(c.x + r * 0.35f, c.y - r * 0.8f), col, 1.3f * S);
+            d->AddCircle(ImVec2(c.x, c.y + r * 0.1f), r * 0.32f, col, 12, 1.15f * S);
+        } else if (kind == 6) {  // hold compare eye
+            d->AddEllipse(c, ImVec2(r * 1.05f, r * 0.62f), col, 0.0f, 16, 1.2f * S);
+            d->AddCircleFilled(c, r * 0.28f, col);
+        }
+    };
+
     // ---- video, fitted inside the canvas and centred -------------------
     if (ui.cameraAdded && frameSrv_ && imgWidth > 0 && imgHeight > 0) {
         const float pad = 12.0f * S;
@@ -597,19 +929,21 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             const ImVec2 hPos(splitX, offY + drawH * 0.5f);
             dl->AddCircleFilled(hPos, 14.0f * S, IM_COL32(255, 255, 255, 240), 24);
             dl->AddCircle(hPos, 14.0f * S, IM_COL32(30, 35, 45, 110), 24, 1.5f);
-            dl->AddText(fontSmall_, 12.0f * S, ImVec2(hPos.x - 8.0f * S, hPos.y - 6.5f * S),
-                        IM_COL32(30, 35, 45, 230), "< >");
+            drawCentered(dl, fontSmall_, 13.0f * S,
+                         ImVec2(hPos.x - 14.0f * S, hPos.y - 14.0f * S),
+                         ImVec2(hPos.x + 14.0f * S, hPos.y + 14.0f * S),
+                         IM_COL32(30, 35, 45, 230), "↔");
             // Corner badges: 原画 / 效果
             const ImVec2 lMin(offX + 10.0f * S, offY + 10.0f * S);
-            dl->AddRectFilled(lMin, ImVec2(lMin.x + 42.0f * S, lMin.y + 22.0f * S),
-                              IM_COL32(15, 20, 28, 175), 6.0f * S);
-            dl->AddText(fontSmall_, 11.5f * S, ImVec2(lMin.x + 9.0f * S, lMin.y + 4.0f * S),
-                        IM_COL32(255, 255, 255, 240), "原画");
+            const ImVec2 lMax(lMin.x + 42.0f * S, lMin.y + 22.0f * S);
+            dl->AddRectFilled(lMin, lMax, IM_COL32(15, 20, 28, 175), 6.0f * S);
+            drawCentered(dl, fontSmall_, 11.5f * S, lMin, lMax, IM_COL32(255, 255, 255, 240),
+                         "原画");
             const ImVec2 rMin(offX + drawW - 52.0f * S, offY + 10.0f * S);
-            dl->AddRectFilled(rMin, ImVec2(rMin.x + 42.0f * S, rMin.y + 22.0f * S),
-                              IM_COL32(15, 20, 28, 175), 6.0f * S);
-            dl->AddText(fontSmall_, 11.5f * S, ImVec2(rMin.x + 9.0f * S, rMin.y + 4.0f * S),
-                        IM_COL32(255, 255, 255, 240), "效果");
+            const ImVec2 rMax(rMin.x + 42.0f * S, rMin.y + 22.0f * S);
+            dl->AddRectFilled(rMin, rMax, IM_COL32(15, 20, 28, 175), 6.0f * S);
+            drawCentered(dl, fontSmall_, 11.5f * S, rMin, rMax, IM_COL32(255, 255, 255, 240),
+                         "效果");
             // Draggable divider interaction (disabled while eyedropper is active)
             if (!ui.chromaPicking) {
                 ImGui::SetCursorScreenPos(ImVec2(splitX - 16.0f * S, offY));
@@ -695,10 +1029,10 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             const ImVec2 dMax(hMax.x - 4.0f * S, hMax.y - 2.0f * S);
             ImGui::SetCursorScreenPos(dMin);
             ImGui::InvisibleButton("##health_dismiss", ImVec2(18.0f * S, 20.0f * S));
-            dl->AddText(fontSmall_, 11.5f * S, ImVec2(dMin.x + 5.0f * S, dMin.y + 3.0f * S),
-                        ImGui::IsItemHovered() ? IM_COL32(255, 255, 255, 255)
-                                               : IM_COL32(180, 188, 204, 220),
-                        "x");
+            drawCross(dl, ImVec2((dMin.x + dMax.x) * 0.5f, (dMin.y + dMax.y) * 0.5f), 3.4f * S,
+                      ImGui::IsItemHovered() ? IM_COL32(255, 255, 255, 255)
+                                             : IM_COL32(180, 188, 204, 220),
+                      1.3f);
             if (ImGui::IsItemClicked()) ui.healthHintDismissed = true;
         }
     } else {
@@ -745,13 +1079,12 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             ImGui::InvisibleButton("##canvas_add_cam", ImVec2(bw, bh));
             const bool hov = ImGui::IsItemHovered();
             dl->AddRectFilled(bMin, bMax, hov ? colAccentHover : colAccent, 18.0f * S);
-            const char* btnLbl = "+ 选择摄像头加入";
-            const float blw =
-                fontBody_ ? fontBody_->CalcTextSizeA(13.5f * S, 10000.0f, 0.0f, btnLbl).x : 110.0f;
-            dl->AddText(fontBody_, 13.5f * S,
-                        ImVec2(cx - blw * 0.5f, bMin.y + (bh - 15.0f * S) * 0.5f),
-                        JellyU32(theme_.ink), btnLbl);
-            if (ImGui::IsItemClicked()) ImGui::OpenPopup("##devlist");
+            drawCentered(dl, fontBody_, 13.5f * S, bMin, bMax, JellyU32(theme_.ink),
+                         "+ 选择摄像头加入");
+            if (ImGui::IsItemClicked()) {
+                showCamPicker = true;
+                camPickerOpenedThisFrame = true;
+            }
         } else {
             const char* title = "正在启动摄像头…";
             const float tw =
@@ -768,35 +1101,15 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         }
     }
 
-    // ---- helpers -------------------------------------------------------
-    auto probe = [&](const char* id, ImVec2 mn, ImVec2 mx) {
-        ImGui::SetCursorScreenPos(mn);
-        ImGui::InvisibleButton(id, ImVec2(bwmax(1.0f, mx.x - mn.x), bwmax(1.0f, mx.y - mn.y)));
-        return std::make_pair(ImGui::IsItemHovered(), ImGui::IsItemClicked());
-    };
-    auto textAt = [&](ImVec2 p, ImU32 col, const char* s) {
-        dl->AddText(fontBody_, 15.0f * S, p, col, s);
-    };
-    auto textW = [&](const char* s) {
-        return fontBody_ ? fontBody_->CalcTextSizeA(15.0f * S, 10000.0f, 0.0f, s).x : 0.0f;
-    };
-    // Fake bold: the atlas has a single weight, so paint the glyphs twice with a
-    // half-pixel offset instead of shipping another font.
-    auto textBold = [&](ImVec2 p, ImU32 col, float size, const char* s) {
-        dl->AddText(fontBody_, size, p, col, s);
-        dl->AddText(fontBody_, size, ImVec2(p.x + 0.7f, p.y), col, s);
-    };
-
     // ---- top bar -------------------------------------------------------
     {
         const float ty = (topH - 20.0f * S) * 0.5f;
         textBold(ImVec2(20.0f * S, ty), colInk, 20.0f * S, "清颜相机");
-        const float tw = textW("清颜相机") * 1.34f;
-        const ImVec2 tagMin(20.0f * S + tw + 10.0f * S, ty + 2.0f * S);
-        const ImVec2 tagMax(tagMin.x + 62.0f * S, ty + 23.0f * S);
+        const float tw = measureSize(fontBody_, 20.0f * S, "清颜相机").x;
+        const ImVec2 tagMin(20.0f * S + tw + 10.0f * S, ty + 1.0f * S);
+        const ImVec2 tagMax(tagMin.x + 62.0f * S, ty + 22.0f * S);
         dl->AddRectFilled(tagMin, tagMax, JellyU32(theme_.tagBg), 6.0f * S);
-        dl->AddText(fontSmall_, 12.0f * S, ImVec2(tagMin.x + 10.0f * S, tagMin.y + 4.0f * S),
-                    colInkDim, "课堂模式");
+        drawCentered(dl, fontSmall_, 12.0f * S, tagMin, tagMax, colInkDim, "课堂模式");
 
         // live status pill, right aligned
         char pill[128];
@@ -821,13 +1134,12 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             std::snprintf(pill, sizeof(pill), "%dx%d · %d fps", ui.outW, ui.outH,
                           (int)(ui.fps + 0.5f));
         }
-        const float pw = textW(pill);
+        const float pw = measureSize(fontBody_, 13.0f * S, pill).x;
         const ImVec2 pMax(cw - 20.0f * S, topH * 0.5f + 13.0f * S);
-        const ImVec2 pMin(pMax.x - pw - 28.0f * S, pMax.y - 26.0f * S);
+        const ImVec2 pMin(pMax.x - pw - 34.0f * S, pMax.y - 26.0f * S);
         dl->AddRectFilled(pMin, pMax, JellyU32(theme_.pillBg), 13.0f * S);
         dl->AddCircleFilled(ImVec2(pMin.x + 13.0f * S, (pMin.y + pMax.y) * 0.5f), 3.5f * S, dotCol);
-        dl->AddText(fontBody_, 13.0f * S, ImVec2(pMin.x + 22.0f * S, pMin.y + 6.0f * S), txtCol,
-                    pill);
+        drawLeftMid(dl, fontBody_, 13.0f * S, pMin.x + 22.0f * S, pMin, pMax, txtCol, pill);
     }
 
     // ---- left column: Scene Switcher + Live Effect Layer Tree + Save ---
@@ -865,21 +1177,23 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
 
         const std::string sceneTitle =
             ui.activeUserPreset.empty() ? "场景1" : ui.activeUserPreset;
-        std::string hdrTitle = sceneTitle;
-        if (hdrTitle.size() > 12) hdrTitle = hdrTitle.substr(0, 10) + "..";
-        textBold(ImVec2(lx, sy), colInk, 14.5f * S, hdrTitle.c_str());
         {
-            const float impW = 32.0f * S;
+            const float impW = 34.0f * S;
             const float dupW = 22.0f * S;
             const float addW = 22.0f * S;
+            const float rightReserve = impW + dupW + addW + 10.0f * S;
+            dl->PushClipRect(ImVec2(lx, sy - 2.0f * S),
+                             ImVec2(lx + lw - rightReserve, sy + 22.0f * S), true);
+            textBold(ImVec2(lx, sy), colInk, 14.5f * S, sceneTitle.c_str());
+            dl->PopClipRect();
+
             const ImVec2 impMin(lx + lw - impW, sy - 1.0f * S);
             const ImVec2 impMax(lx + lw, sy + 20.0f * S);
             auto ihit = probe("##up_imp", impMin, impMax);
             dl->AddRectFilled(impMin, impMax, ihit.first ? JellyU32(theme_.tagBg) : colWhite,
                               5.0f * S);
             dl->AddRect(impMin, impMax, ihit.first ? colInkDim : colLine, 5.0f * S, 0, 1.0f);
-            dl->AddText(fontSmall_, 10.5f * S, ImVec2(impMin.x + 5.0f * S, impMin.y + 4.0f * S),
-                        colInkDim, "导入");
+            drawCentered(dl, fontSmall_, 10.5f * S, impMin, impMax, colInkDim, "导入");
             if (ihit.first) ImGui::SetTooltip("导入 .json 场景方案");
             if (ihit.second) ui.presetImportRequested = true;
 
@@ -893,8 +1207,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             dl->AddRect(dupMin, dupMax,
                         sceneInlineMode == 2 ? colSelBorder : (dhit.first ? colInkDim : colLine),
                         5.0f * S, 0, 1.0f);
-            dl->AddText(fontSmall_, 10.5f * S, ImVec2(dupMin.x + 5.5f * S, dupMin.y + 4.0f * S),
-                        colInkDim, "复");
+            drawDupIcon(dl, ImVec2((dupMin.x + dupMax.x) * 0.5f, (dupMin.y + dupMax.y) * 0.5f),
+                        4.2f * S, sceneInlineMode == 2 ? colInk : colInkDim);
             if (dhit.first) ImGui::SetTooltip("复制当前场景全部效果为新场景");
             if (dhit.second) {
                 sceneInlineMode = (sceneInlineMode == 2) ? 0 : 2;
@@ -908,8 +1222,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             dl->AddRect(addMin, addMax,
                         sceneInlineMode == 1 ? colSelBorder : (ahit.first ? colInkDim : colLine),
                         5.0f * S, 0, 1.0f);
-            dl->AddText(fontBody_, 14.0f * S, ImVec2(addMin.x + 6.5f * S, addMin.y + 1.0f * S),
-                        colInk, "+");
+            drawPlus(dl, ImVec2((addMin.x + addMax.x) * 0.5f, (addMin.y + addMax.y) * 0.5f),
+                     4.2f * S, colInk, 1.4f);
             if (ahit.first) ImGui::SetTooltip("新建空白默认场景（不复制当前场景）");
             if (ahit.second) {
                 sceneInlineMode = (sceneInlineMode == 1) ? 0 : 1;
@@ -936,9 +1250,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             const ImVec2 okMin(lx + lw - 42.0f * S, sy);
             const ImVec2 okMax(lx + lw, sy + 24.0f * S);
             auto ohit = probe("##up_ok", okMin, okMax);
-            dl->AddRectFilled(okMin, okMax, colAccent, 5.0f * S);
-            dl->AddText(fontSmall_, 11.5f * S, ImVec2(okMin.x + 9.0f * S, okMin.y + 5.0f * S),
-                        colInk, okLbl);
+            dl->AddRectFilled(okMin, okMax, ohit.first ? colAccentHover : colAccent, 5.0f * S);
+            drawCentered(dl, fontSmall_, 11.5f * S, okMin, okMax, colInk, okLbl);
             if ((enter || ohit.second) && presetNameBuf[0] != '\0') {
                 if (sceneInlineMode == 1) {
                     ui.presetCreateName = presetNameBuf;
@@ -989,20 +1302,23 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 if (i < 5) {
                     char idxBuf[8];
                     std::snprintf(idxBuf, sizeof(idxBuf), "%zu", i + 1);
-                    pdl->AddRectFilled(ImVec2(nameX, cardMin.y + 5.0f * S),
-                                       ImVec2(nameX + 13.0f * S, cardMin.y + 20.0f * S),
-                                       sel ? colAccent : colWhite, 3.0f * S);
-                    pdl->AddText(fontSmall_, 9.5f * S,
-                                 ImVec2(nameX + 4.0f * S, cardMin.y + 6.5f * S), colInk, idxBuf);
-                    nameX += 16.0f * S;
+                    const ImVec2 bMin(nameX, cardMin.y + 5.0f * S);
+                    const ImVec2 bMax(nameX + 14.0f * S, cardMin.y + 20.0f * S);
+                    pdl->AddRectFilled(bMin, bMax, sel ? colAccent : colWhite, 3.5f * S);
+                    drawCentered(pdl, fontSmall_, 9.5f * S, bMin, bMax, colInk, idxBuf);
+                    nameX += 18.0f * S;
                 }
-                pdl->AddText(fontSmall_, 11.5f * S, ImVec2(nameX, cardMin.y + 5.5f * S),
-                             sel ? colInk : colInkDim, up.name.c_str());
+                pdl->PushClipRect(ImVec2(nameX, cardMin.y), ImVec2(cardMax.x - 4.0f * S, cardMax.y),
+                                  true);
+                drawLeftMid(pdl, fontSmall_, 11.5f * S, nameX, cardMin, cardMax,
+                            sel ? colInk : colInkDim, up.name.c_str());
+                pdl->PopClipRect();
                 if (chov) {
                     if (i < 5)
-                        ImGui::SetTooltip("点击切换（Alt+%zu）· 双击重命名", i + 1);
+                        ImGui::SetTooltip("%s · 点击切换（Alt+%zu）· 双击重命名", up.name.c_str(),
+                                          i + 1);
                     else
-                        ImGui::SetTooltip("点击切换 · 双击重命名");
+                        ImGui::SetTooltip("%s · 点击切换 · 双击重命名", up.name.c_str());
                 }
                 if (cdbl) {
                     sceneInlineMode = 3;
@@ -1014,7 +1330,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     ui.presetLoadName = up.name;
                 }
 
-                // Rename button ("改")
+                // Rename button (vector pencil)
                 const ImVec2 rnMin(cardMax.x + 2.0f * S, pcy + 1.0f * S);
                 const ImVec2 rnMax(rnMin.x + actW, pcy + rH - 1.0f * S);
                 std::snprintf(cid, sizeof(cid), "##up_ren_%zu", i);
@@ -1023,9 +1339,9 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 const bool rnhov = ImGui::IsItemHovered();
                 pdl->AddRectFilled(rnMin, rnMax, rnhov ? JellyU32(theme_.tagBg) : colWhite,
                                    4.0f * S);
-                pdl->AddRect(rnMin, rnMax, colLine, 4.0f * S, 0, 1.0f);
-                pdl->AddText(fontSmall_, 10.0f * S, ImVec2(rnMin.x + 4.0f * S, rnMin.y + 5.0f * S),
-                             colInkDim, "改");
+                pdl->AddRect(rnMin, rnMax, rnhov ? colInkDim : colLine, 4.0f * S, 0, 1.0f);
+                drawPencil(pdl, ImVec2((rnMin.x + rnMax.x) * 0.5f, (rnMin.y + rnMax.y) * 0.5f),
+                           3.6f * S, rnhov ? colInk : colInkDim);
                 if (rnhov) ImGui::SetTooltip("重命名此场景");
                 if (ImGui::IsItemClicked()) {
                     sceneInlineMode = 3;
@@ -1034,7 +1350,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     std::snprintf(presetNameBuf, sizeof(presetNameBuf), "%s", up.name.c_str());
                 }
 
-                // Export button ("导")
+                // Export button (vector export tray+arrow)
                 const ImVec2 eMin(rnMax.x + 2.0f * S, pcy + 1.0f * S);
                 const ImVec2 eMax(eMin.x + actW, pcy + rH - 1.0f * S);
                 std::snprintf(cid, sizeof(cid), "##up_exp_%zu", i);
@@ -1042,13 +1358,13 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 ImGui::InvisibleButton(cid, ImVec2(actW, rH - 2.0f * S));
                 const bool ehov = ImGui::IsItemHovered();
                 pdl->AddRectFilled(eMin, eMax, ehov ? JellyU32(theme_.tagBg) : colWhite, 4.0f * S);
-                pdl->AddRect(eMin, eMax, colLine, 4.0f * S, 0, 1.0f);
-                pdl->AddText(fontSmall_, 10.0f * S, ImVec2(eMin.x + 4.0f * S, eMin.y + 5.0f * S),
-                             colInkDim, "导");
+                pdl->AddRect(eMin, eMax, ehov ? colInkDim : colLine, 4.0f * S, 0, 1.0f);
+                drawExportIcon(pdl, ImVec2((eMin.x + eMax.x) * 0.5f, (eMin.y + eMax.y) * 0.5f),
+                               3.6f * S, ehov ? colInk : colInkDim);
                 if (ehov) ImGui::SetTooltip("导出为 .json 方案文件");
                 if (ImGui::IsItemClicked()) ui.presetExportPath = up.fullPath;
 
-                // Delete button ("x")
+                // Delete button (vector cross)
                 const ImVec2 dMin(eMax.x + 2.0f * S, pcy + 1.0f * S);
                 const ImVec2 dMax(lx + lw, pcy + rH - 1.0f * S);
                 std::snprintf(cid, sizeof(cid), "##up_del_%zu", i);
@@ -1057,9 +1373,10 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 const bool dhov = ImGui::IsItemHovered();
                 pdl->AddRectFilled(dMin, dMax, dhov ? IM_COL32(254, 226, 226, 255) : colWhite,
                                    4.0f * S);
-                pdl->AddRect(dMin, dMax, colLine, 4.0f * S, 0, 1.0f);
-                pdl->AddText(fontSmall_, 10.5f * S, ImVec2(dMin.x + 5.5f * S, dMin.y + 4.5f * S),
-                             colInkDim, "x");
+                pdl->AddRect(dMin, dMax, dhov ? IM_COL32(220, 68, 68, 255) : colLine, 4.0f * S, 0,
+                             1.0f);
+                drawCross(pdl, ImVec2((dMin.x + dMax.x) * 0.5f, (dMin.y + dMax.y) * 0.5f),
+                          3.2f * S, dhov ? IM_COL32(185, 28, 28, 255) : colInkDim, 1.3f);
                 if (dhov) ImGui::SetTooltip("删除此场景");
                 if (ImGui::IsItemClicked()) ui.presetDeletePath = up.fullPath;
 
@@ -1075,7 +1392,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         dl->AddLine(ImVec2(lx, sy), ImVec2(lx + lw, sy), colLine, 1.0f);
         sy += 10.0f * S;
 
-        // 2) Camera root source node (unattached by default -> "+ 添加摄像头"; attached -> switch or "x" remove)
+        // 2) Camera root source node (unattached by default -> "+ 添加摄像头"; attached -> switch or remove)
         if (!ui.cameraAdded) {
             const ImVec2 cbMin(lx, sy);
             const ImVec2 cbMax(lx + lw, sy + 34.0f * S);
@@ -1084,12 +1401,12 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                               7.0f * S);
             dl->AddRect(cbMin, cbMax, cam.first ? colSelBorder : colLine, 7.0f * S, 0,
                         cam.first ? 1.3f : 1.0f);
-            const char* addLbl = "+ 添加摄像头";
-            const float alw = textW(addLbl);
-            dl->AddText(fontBody_, 13.0f * S,
-                        ImVec2(cbMin.x + (lw - alw) * 0.5f, cbMin.y + 8.5f * S), colInk, addLbl);
-            if (cam.first) ImGui::SetTooltip("自主选择物理摄像头加入当前场景");
-            if (cam.second) ImGui::OpenPopup("##devlist");
+            drawCentered(dl, fontBody_, 13.0f * S, cbMin, cbMax, colInk, "+ 添加摄像头");
+            if (cam.first) ImGui::SetTooltip("自主选择摄像头加入当前场景");
+            if (cam.second) {
+                showCamPicker = true;
+                camPickerOpenedThisFrame = true;
+            }
         } else {
             const float rmW = 26.0f * S;
             const ImVec2 cbMin(lx, sy);
@@ -1106,14 +1423,19 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             const char* devName = (ui.deviceIndex >= 0 && ui.deviceIndex < (int)ui.devices.size())
                                       ? ui.devices[ui.deviceIndex].c_str()
                                       : "(摄像头)";
-            std::string camLabel = std::string("摄像头 · ") + devName;
-            if (camLabel.size() > 22) camLabel = camLabel.substr(0, 20) + "..";
-            dl->AddText(fontSmall_, 11.8f * S, ImVec2(cbMin.x + 20.0f * S, cbMin.y + 9.5f * S),
-                        colInk, camLabel.c_str());
+            const std::string camLabel = std::string("摄像头 · ") + devName;
+            dl->PushClipRect(ImVec2(cbMin.x + 19.0f * S, cbMin.y),
+                             ImVec2(cbMax.x - 6.0f * S, cbMax.y), true);
+            drawLeftMid(dl, fontSmall_, 11.8f * S, cbMin.x + 20.0f * S, cbMin, cbMax, colInk,
+                        camLabel.c_str());
+            dl->PopClipRect();
             if (cam.first) ImGui::SetTooltip("点击切换摄像头 (%s)", devName);
-            if (cam.second) ImGui::OpenPopup("##devlist");
+            if (cam.second) {
+                showCamPicker = true;
+                camPickerOpenedThisFrame = true;
+            }
 
-            // Remove camera button ("x") -> stops physical camera cleanly
+            // Remove camera button (vector cross) -> stops physical camera cleanly
             const ImVec2 rMin(cbMax.x + 4.0f * S, sy);
             const ImVec2 rMax(lx + lw, sy + 34.0f * S);
             auto rhit = probe("##cam_rm", rMin, rMax);
@@ -1121,32 +1443,10 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                               7.0f * S);
             dl->AddRect(rMin, rMax, rhit.first ? IM_COL32(220, 68, 68, 255) : colLine, 7.0f * S, 0,
                         1.0f);
-            dl->AddText(fontBody_, 13.0f * S, ImVec2(rMin.x + 8.5f * S, rMin.y + 8.0f * S),
-                        rhit.first ? IM_COL32(185, 28, 28, 255) : colInkDim, "x");
+            drawCross(dl, ImVec2((rMin.x + rMax.x) * 0.5f, (rMin.y + rMax.y) * 0.5f), 4.0f * S,
+                      rhit.first ? IM_COL32(185, 28, 28, 255) : colInkDim, 1.4f);
             if (rhit.first) ImGui::SetTooltip("从当前场景移除摄像头（关闭摄像头采集）");
             if (rhit.second) ui.cameraRemoveRequested = true;
-        }
-        if (ImGui::BeginPopup("##devlist")) {
-            int shown = 0;
-            for (int i = 0; i < (int)ui.devices.size(); ++i) {
-                if (ui.devices[i].find("DirectShow Softcam") != std::string::npos) continue;
-                ++shown;
-                const bool isCur = ui.cameraAdded && (i == ui.deviceIndex);
-                if (ImGui::Selectable(ui.devices[i].c_str(), isCur)) {
-                    if (!isCur) {
-                        ui.deviceIndex = i;
-                        ui.deviceChanged = true;
-                    }
-                }
-            }
-            if (shown == 0) {
-                ImGui::TextDisabled("未检测到可用摄像头");
-            }
-            ImGui::Separator();
-            if (ImGui::Selectable("刷新摄像头列表")) {
-                ui.deviceRefreshRequested = true;
-            }
-            ImGui::EndPopup();
         }
         sy += 40.0f * S;
 
@@ -1258,8 +1558,11 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                                    5.0f * S);
                 ldl->AddRect(mn, mx, isCurDrawer && !muted ? colSelBorder : colLine, 5.0f * S, 0,
                              1.0f);
-                ldl->AddText(fontSmall_, 11.5f * S, ImVec2(mn.x + 7.0f * S, mn.y + 6.0f * S),
-                             muted ? colInkDim : colInk, lr.title.c_str());
+                ldl->PushClipRect(ImVec2(mn.x + 6.0f * S, mn.y),
+                                  ImVec2(mx.x - 4.0f * S, mx.y), true);
+                drawLeftMid(ldl, fontSmall_, 11.5f * S, mn.x + 7.0f * S, mn, mx,
+                            muted ? colInkDim : colInk, lr.title.c_str());
+                ldl->PopClipRect();
                 if (hov) ImGui::SetTooltip("点击跳转到编辑面板");
                 if (clk) {
                     ui.drawer = lr.targetDrawer;
@@ -1293,7 +1596,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 if (ehov) ImGui::SetTooltip(muted ? "已暂关 · 点击恢复效果" : "点击临时隐藏（保留参数）");
                 if (ImGui::IsItemClicked()) *lr.mutePtr = !*lr.mutePtr;
 
-                // Clear (x) button
+                // Clear button (vector cross)
                 const ImVec2 xMin(eMax.x + 2.0f * S, lcy + 1.0f * S);
                 const ImVec2 xMax(lx + lw, lcy + rH - 1.0f * S);
                 std::snprintf(bid, sizeof(bid), "##%s_clr", lr.id);
@@ -1302,9 +1605,10 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 const bool xhov = ImGui::IsItemHovered();
                 ldl->AddRectFilled(xMin, xMax, xhov ? IM_COL32(254, 226, 226, 255) : colWhite,
                                    4.0f * S);
-                ldl->AddRect(xMin, xMax, colLine, 4.0f * S, 0, 1.0f);
-                ldl->AddText(fontSmall_, 10.5f * S, ImVec2(xMin.x + 6.5f * S, xMin.y + 5.0f * S),
-                             xhov ? IM_COL32(185, 28, 28, 255) : colInkDim, "x");
+                ldl->AddRect(xMin, xMax, xhov ? IM_COL32(220, 68, 68, 255) : colLine, 4.0f * S, 0,
+                             1.0f);
+                drawCross(ldl, ImVec2((xMin.x + xMax.x) * 0.5f, (xMin.y + xMax.y) * 0.5f),
+                          3.2f * S, xhov ? IM_COL32(185, 28, 28, 255) : colInkDim, 1.3f);
                 if (xhov) ImGui::SetTooltip("移除并归零此效果");
                 if (ImGui::IsItemClicked()) {
                     *lr.mutePtr = false;
@@ -1360,6 +1664,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             }
             if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
                 ui.showHotkeysModal = false;
+                showCamPicker = false;
                 ui.chromaPicking = false;
             }
             if (ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false)) {
@@ -1387,13 +1692,11 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         const char* saveLbl = (nowS < toastUntil)
                                   ? (ui.saveFailed ? "保存失败" : "已保存场景与设置")
                                   : "保存当前场景与设置";
-        const float sw = textW(saveLbl);
         const ImU32 saveCol = (nowS < toastUntil)
                                   ? (ui.saveFailed ? IM_COL32(220, 68, 68, 255)
                                                    : JellyU32(theme_.mintB))
                                   : colInk;
-        dl->AddText(fontBody_, 13.0f * S,
-                    ImVec2(sbMin.x + (lw - sw) * 0.5f, sbMin.y + 10.5f * S), saveCol, saveLbl);
+        drawCentered(dl, fontBody_, 13.0f * S, sbMin, sbMax, saveCol, saveLbl);
         if (save.first) ImGui::SetTooltip("保存当前场景及摄像头硬件/分辨率偏好 (Ctrl+S)");
         if (save.second) {
             ui.saveRequested = true;
@@ -1527,14 +1830,13 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         // Per-page reset pill for all creative drawers (1..7)
         if (ui.drawer >= 1 && ui.drawer <= 7) {
             const char* rstLbl = "重置本页";
-            const float rw = textW(rstLbl) + 14.0f * S;
+            const float rw = measureSize(fontSmall_, 11.5f * S, rstLbl).x + 18.0f * S;
             const ImVec2 rMin(dx + dw - rw, dy - 2.0f * S);
             const ImVec2 rMax(dx + dw, dy + 22.0f * S);
             auto rhit = probe("##drawer_reset", rMin, rMax);
             dl->AddRectFilled(rMin, rMax, rhit.first ? JellyU32(theme_.tagBg) : colWhite, 6.0f * S);
             dl->AddRect(rMin, rMax, rhit.first ? colInkDim : colLine, 6.0f * S, 0, 1.0f);
-            dl->AddText(fontSmall_, 11.5f * S, ImVec2(rMin.x + 7.0f * S, rMin.y + 4.0f * S),
-                        colInkDim, rstLbl);
+            drawCentered(dl, fontSmall_, 11.5f * S, rMin, rMax, colInkDim, rstLbl);
             if (rhit.second) {
                 if (ui.drawer == 1 && ui.beautySubTab == 0) {
                     ui.params.smooth = ui.params.white = ui.params.sharpen = ui.params.ruddy =
@@ -1635,10 +1937,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 const bool sel = (*tabPtr == t);
                 dl->AddRectFilled(mn, mx, sel ? colSelBg : JellyU32(theme_.pillBg), 7.0f * S);
                 if (sel) dl->AddRect(mn, mx, colSelBorder, 7.0f * S, 0, 1.4f);
-                const float tw = textW(subLabels[t]);
-                dl->AddText(fontBody_, 13.0f * S,
-                            ImVec2(mn.x + (tabW - tw) * 0.5f, mn.y + 7.0f * S),
-                            sel ? colInk : colInkDim, subLabels[t]);
+                drawCentered(dl, fontBody_, 13.0f * S, mn, mx, sel ? colInk : colInkDim,
+                             subLabels[t]);
                 if (thit.second) *tabPtr = t;
             }
             curSubTab = *tabPtr;
@@ -1675,7 +1975,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             char val[32];
             std::snprintf(val, sizeof(val), fmt, *v);
             cdl->AddText(fontBody_, 12.5f * S, ImVec2(cdx, cy), dimHint ? colInkDim : colInk, label);
-            const float vw = textW(val);
+            const float vw = measureSize(fontSmall_, 11.5f * S, val).x;
             cdl->AddText(fontSmall_, 11.5f * S, ImVec2(cdx + cdw - vw, cy + 1.0f * S), colInkDim,
                          val);
 
@@ -1685,13 +1985,14 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             ImGui::SetCursorScreenPos(ImVec2(trackX0, trackY - 8.0f * S));
             ImGui::InvisibleButton(id, ImVec2(trackX1 - trackX0, 18.0f * S));
             const bool sHov = ImGui::IsItemHovered();
+            const bool sAct = ImGui::IsItemActive();
             if (!dimHint && sHov && ImGui::IsMouseDoubleClicked(0)) {
                 *v = bwclamp(defaultVal, lo, hi);
             } else if (!dimHint && sHov && ImGui::GetIO().KeyCtrl &&
                        std::fabs(ImGui::GetIO().MouseWheel) > 0.01f) {
                 const float step = (hi - lo) * 0.02f * ImGui::GetIO().MouseWheel;
                 *v = bwclamp(*v + step, lo, hi);
-            } else if (ImGui::IsItemActive() && !dimHint) {
+            } else if (sAct && !dimHint) {
                 const float mxp = ImGui::GetIO().MousePos.x;
                 float t = (mxp - trackX0) / bwmax(1.0f, trackX1 - trackX0);
                 t = bwclamp(t, 0.0f, 1.0f);
@@ -1702,22 +2003,28 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     *v = bwclamp(*v + (hi - lo) * 0.01f, lo, hi);
             }
             const float t = bwclamp((*v - lo) / (hi - lo), 0.0f, 1.0f);
-            cdl->AddRectFilled(ImVec2(trackX0, trackY - 1.5f * S),
-                               ImVec2(trackX1, trackY + 1.5f * S), colLine, 2.0f * S);
+            cdl->AddRectFilled(ImVec2(trackX0, trackY - 1.6f * S),
+                               ImVec2(trackX1, trackY + 1.6f * S), colLine, 2.0f * S);
             if (lo < 0.0f && hi > 0.0f) {
                 const float tz = (0.0f - lo) / (hi - lo);
                 const float xA = trackX0 + (trackX1 - trackX0) * (t < tz ? t : tz);
                 const float xB = trackX0 + (trackX1 - trackX0) * (t > tz ? t : tz);
-                cdl->AddRectFilled(ImVec2(xA, trackY - 1.5f * S), ImVec2(xB, trackY + 1.5f * S),
+                cdl->AddRectFilled(ImVec2(xA, trackY - 1.6f * S), ImVec2(xB, trackY + 1.6f * S),
                                    dimHint ? colInkDim : colInk, 2.0f * S);
             } else {
-                cdl->AddRectFilled(ImVec2(trackX0, trackY - 1.5f * S),
-                                   ImVec2(trackX0 + (trackX1 - trackX0) * t, trackY + 1.5f * S),
+                cdl->AddRectFilled(ImVec2(trackX0, trackY - 1.6f * S),
+                                   ImVec2(trackX0 + (trackX1 - trackX0) * t, trackY + 1.6f * S),
                                    dimHint ? colInkDim : colInk, 2.0f * S);
             }
             const ImVec2 hp(trackX0 + (trackX1 - trackX0) * t, trackY);
-            cdl->AddCircleFilled(hp, 6.0f * S, colWhite, 20);
-            cdl->AddCircle(hp, 6.0f * S, dimHint ? colInkDim : colInk, 20, 1.4f);
+            const bool emph = !dimHint && (sHov || sAct);
+            if (emph) {
+                cdl->AddCircleFilled(hp, 9.0f * S, IM_COL32(255, 212, 38, 60), 20);
+            }
+            const float kr = emph ? 6.8f * S : 5.8f * S;
+            cdl->AddCircleFilled(hp, kr, colWhite, 20);
+            cdl->AddCircle(hp, kr, dimHint ? colInkDim : (emph ? colSelBorder : colInk), 20,
+                           emph ? 1.9f : 1.4f);
             cy += rowH;
         };
 
@@ -1734,11 +2041,12 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             auto hit = cprobe(id, mn, mx);
             cdl->AddRectFilled(mn, mx, hit.first ? JellyU32(theme_.tagBg) : JellyU32(theme_.pillBg),
                                7.0f * S);
-            const char* chev = *openFlag ? "v" : ">";
-            cdl->AddText(fontSmall_, 11.0f * S, ImVec2(mn.x + 10.0f * S, mn.y + 8.0f * S),
-                         colInkDim, chev);
-            cdl->AddText(fontBody_, 12.5f * S, ImVec2(mn.x + 24.0f * S, mn.y + 7.5f * S), colInk,
-                         title);
+            drawChevron(cdl, ImVec2(mn.x + 13.0f * S, (mn.y + mx.y) * 0.5f), 3.6f * S, colInkDim,
+                        *openFlag);
+            cdl->PushClipRect(ImVec2(mn.x + 22.0f * S, mn.y),
+                              ImVec2(mx.x - (hasActive ? 22.0f * S : 8.0f * S), mx.y), true);
+            drawLeftMid(cdl, fontBody_, 12.5f * S, mn.x + 24.0f * S, mn, mx, colInk, title);
+            cdl->PopClipRect();
             if (hasActive) {
                 cdl->AddCircleFilled(ImVec2(mx.x - 12.0f * S, (mn.y + mx.y) * 0.5f), 3.5f * S,
                                      JellyU32(theme_.mintB));
@@ -1807,10 +2115,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
                                  7.0f * S, 0, sel ? 1.5f : 1.0f);
                     const char* lbl = PresetLabelZh(kPresetButtons[i]);
-                    const float lw3 = textW(lbl);
-                    cdl->AddText(fontBody_, 12.5f * S,
-                                 ImVec2(mn.x + (pW - lw3) * 0.5f, mn.y + 9.0f * S),
-                                 sel ? colInk : colInkDim, lbl);
+                    drawCentered(cdl, fontBody_, 12.5f * S, mn, mx, sel ? colInk : colInkDim, lbl);
                     if (hit.second) {
                         ApplyPreset(kPresetButtons[i], ui.params);
                         ui.params.bypass = false;
@@ -1882,9 +2187,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     cdl->AddRectFilled(mn, mx, hit.first ? colSelBg : colWhite, 7.0f * S);
                     cdl->AddRect(mn, mx, hit.first ? colSelBorder : colLine, 7.0f * S, 0, 1.0f);
                     const char* nm = MakeupPresetNameZh(i);
-                    const float tw = textW(nm);
-                    cdl->AddText(fontBody_, 12.5f * S,
-                                 ImVec2(mn.x + (mW - tw) * 0.5f, mn.y + 7.5f * S), colInk, nm);
+                    drawCentered(cdl, fontBody_, 12.5f * S, mn, mx, colInk, nm);
                     if (hit.second) ApplyMakeupPreset(i, ui.params);
                 }
                 cy += 2 * (mH + gGap);
@@ -1894,11 +2197,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cdl->AddRectFilled(cMin, cMax, chit.first ? JellyU32(theme_.tagBg) : colWhite,
                                    6.0f * S);
                 cdl->AddRect(cMin, cMax, chit.first ? colInkDim : colLine, 6.0f * S, 0, 1.0f);
-                const char* clrNm = MakeupPresetNameZh(0);
-                const float cw2 = textW(clrNm);
-                cdl->AddText(fontSmall_, 12.0f * S,
-                             ImVec2(cMin.x + (cdw - cw2) * 0.5f, cMin.y + 7.0f * S), colInkDim,
-                             clrNm);
+                drawCentered(cdl, fontSmall_, 12.0f * S, cMin, cMax, colInkDim,
+                             MakeupPresetNameZh(0));
                 if (chit.second) ApplyMakeupPreset(0, ui.params);
                 cy += 36.0f * S;
             }
@@ -1948,10 +2248,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
                                  6.0f * S, 0, sel ? 1.5f : 1.0f);
                     const char* nm = BlushStyleNameZh(i);
-                    const float tw = textW(nm);
-                    cdl->AddText(fontSmall_, 11.5f * S,
-                                 ImVec2(mn.x + (bW - tw) * 0.5f, mn.y + 7.0f * S),
-                                 sel ? colInk : colInkDim, nm);
+                    drawCentered(cdl, fontSmall_, 11.5f * S, mn, mx, sel ? colInk : colInkDim, nm);
                     if (hit.second) {
                         ui.params.blusherStyle = i;
                         if (ui.params.blusher < 0.5f) ui.params.blusher = 4.0f;
@@ -2049,8 +2346,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cdl->AddRectFilled(impMin, impMax, ihit.first ? JellyU32(theme_.tagBg) : colWhite,
                                    5.0f * S);
                 cdl->AddRect(impMin, impMax, ihit.first ? colInkDim : colLine, 5.0f * S, 0, 1.0f);
-                cdl->AddText(fontSmall_, 11.5f * S, ImVec2(impMin.x + 8.0f * S, impMin.y + 4.0f * S),
-                             colInk, "导入…");
+                drawCentered(cdl, fontSmall_, 11.5f * S, impMin, impMax, colInk, "导入…");
                 if (ihit.second) ui.lutImportRequested = true;
 
                 const ImVec2 refMin(impMin.x - refW - 6.0f * S, cy);
@@ -2059,8 +2355,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cdl->AddRectFilled(refMin, refMax, rhit.first ? JellyU32(theme_.tagBg) : colWhite,
                                    5.0f * S);
                 cdl->AddRect(refMin, refMax, rhit.first ? colInkDim : colLine, 5.0f * S, 0, 1.0f);
-                cdl->AddText(fontSmall_, 11.5f * S, ImVec2(refMin.x + 7.0f * S, refMin.y + 4.0f * S),
-                             colInkDim, "刷新");
+                drawCentered(cdl, fontSmall_, 11.5f * S, refMin, refMax, colInkDim, "刷新");
                 if (rhit.second) ui.lutRefreshRequested = true;
             }
             cy += 28.0f * S;
@@ -2165,10 +2460,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
                 cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
                              6.0f * S, 0, sel ? 1.5f : 1.0f);
-                const float tw = textW(rotLabels[r]);
-                cdl->AddText(fontSmall_, 12.0f * S,
-                             ImVec2(mn.x + (rW - tw) * 0.5f, mn.y + 8.0f * S),
-                             sel ? colInk : colInkDim, rotLabels[r]);
+                drawCentered(cdl, fontSmall_, 12.0f * S, mn, mx, sel ? colInk : colInkDim,
+                             rotLabels[r]);
                 if (hit.second) ui.params.rotation = r;
             }
             cy += rH + 14.0f * S;
@@ -2185,10 +2478,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cdl->AddRectFilled(mn, mx, on ? colSelBg : colWhite, 7.0f * S);
                 cdl->AddRect(mn, mx, on ? colSelBorder : (hit.first ? colInkDim : colLine),
                              7.0f * S, 0, on ? 1.5f : 1.0f);
-                const float lw3 = textW(lbl);
-                cdl->AddText(fontBody_, 12.5f * S,
-                             ImVec2(mn.x + (tw2 - lw3) * 0.5f, mn.y + 9.0f * S),
-                             on ? colInk : colInkDim, lbl);
+                drawCentered(cdl, fontBody_, 12.5f * S, mn, mx, on ? colInk : colInkDim, lbl);
                 if (hit.second) *flag = !*flag;
             };
             toggleTile("##tg_mir", "水平镜像", &ui.params.mirror, 0, 0);
@@ -2217,10 +2507,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
                     cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
                                  6.0f * S, 0, sel ? 1.5f : 1.0f);
-                    const float tw2 = textW(pModes[pm]);
-                    cdl->AddText(fontSmall_, 11.2f * S,
-                                 ImVec2(mn.x + (pmW - tw2) * 0.5f, mn.y + 8.0f * S),
-                                 sel ? colInk : colInkDim, pModes[pm]);
+                    drawCentered(cdl, fontSmall_, 11.2f * S, mn, mx, sel ? colInk : colInkDim,
+                                 pModes[pm]);
                     if (hit.second) ui.params.portraitNative = (pm == 0);
                 }
                 cy += pmH + 8.0f * S;
@@ -2255,10 +2543,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
                              6.0f * S, 0, sel ? 1.5f : 1.0f);
                 const char* nm = OverlayModeNameZh(m);
-                const float tw = textW(nm);
-                cdl->AddText(fontSmall_, 11.5f * S,
-                             ImVec2(mn.x + (mW - tw) * 0.5f, mn.y + 8.0f * S),
-                             sel ? colInk : colInkDim, nm);
+                drawCentered(cdl, fontSmall_, 11.5f * S, mn, mx, sel ? colInk : colInkDim, nm);
                 if (hit.second) ui.params.overlayMode = m;
             }
             cy += 2 * (mH + mGap) + 8.0f * S;
@@ -2278,10 +2563,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
                 cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
                              6.0f * S, 0, sel ? 1.5f : 1.0f);
-                const float tw = textW(bLabels[b]);
-                cdl->AddText(fontSmall_, 11.0f * S,
-                             ImVec2(mn.x + (bW - tw) * 0.5f, mn.y + 8.0f * S),
-                             sel ? colInk : colInkDim, bLabels[b]);
+                drawCentered(cdl, fontSmall_, 11.0f * S, mn, mx, sel ? colInk : colInkDim,
+                             bLabels[b]);
                 if (hit.second) ui.params.overlayBlend = b;
             }
             cy += bH + 12.0f * S;
@@ -2306,8 +2589,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cdl->AddRectFilled(impMin, impMax, ihit.first ? JellyU32(theme_.tagBg) : colWhite,
                                    5.0f * S);
                 cdl->AddRect(impMin, impMax, ihit.first ? colInkDim : colLine, 5.0f * S, 0, 1.0f);
-                cdl->AddText(fontSmall_, 11.5f * S,
-                             ImVec2(impMin.x + 9.0f * S, impMin.y + 4.0f * S), colInk, "导入…");
+                drawCentered(cdl, fontSmall_, 11.5f * S, impMin, impMax, colInk, "导入…");
                 if (ihit.second) ui.overlayImportRequested = true;
 
                 const ImVec2 refMin(impMin.x - refW - 6.0f * S, cy);
@@ -2316,8 +2598,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cdl->AddRectFilled(refMin, refMax, rhit.first ? JellyU32(theme_.tagBg) : colWhite,
                                    5.0f * S);
                 cdl->AddRect(refMin, refMax, rhit.first ? colInkDim : colLine, 5.0f * S, 0, 1.0f);
-                cdl->AddText(fontSmall_, 11.5f * S,
-                             ImVec2(refMin.x + 8.0f * S, refMin.y + 4.0f * S), colInkDim, "刷新");
+                drawCentered(cdl, fontSmall_, 11.5f * S, refMin, refMax, colInkDim, "刷新");
                 if (rhit.second) ui.overlayRefreshRequested = true;
             }
             cy += 28.0f * S;
@@ -2415,10 +2696,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
                     cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
                                  6.0f * S, 0, sel ? 1.5f : 1.0f);
-                    const float tw = textW(kmLbls[km]);
-                    cdl->AddText(fontSmall_, 11.5f * S,
-                                 ImVec2(mn.x + (kmW - tw) * 0.5f, mn.y + 8.0f * S),
-                                 sel ? colInk : colInkDim, kmLbls[km]);
+                    drawCentered(cdl, fontSmall_, 11.5f * S, mn, mx, sel ? colInk : colInkDim,
+                                 kmLbls[km]);
                     if (hit.second) {
                         ui.params.chromaKeyMode = km;
                         if (km == 0) ui.chromaPicking = false;
@@ -2447,9 +2726,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                         cdl->AddRect(mn, mx,
                                      sel ? colSelBorder : (hit.first && !disabled ? colInkDim : colLine),
                                      6.0f * S, 0, sel ? 1.5f : 1.0f);
-                        const float tw = textW(engLbls[eg]);
-                        cdl->AddText(fontSmall_, 11.0f * S,
-                                     ImVec2(mn.x + (egW - tw) * 0.5f, mn.y + 8.0f * S),
+                        drawCentered(cdl, fontSmall_, 11.0f * S, mn, mx,
                                      disabled ? colLine : (sel ? colInk : colInkDim), engLbls[eg]);
                         if (hit.first && disabled)
                             ImGui::SetTooltip("缺少 models\\rvm_mobilenetv3_fp32.onnx");
@@ -2537,10 +2814,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                                                   : (phit.first ? colInkDim : colLine),
                                  7.0f * S, 0, ui.chromaPicking ? 1.5f : 1.0f);
                     const char* pLbl = ui.chromaPicking ? "点击画面中…" : "吸管取色";
-                    const float pw = textW(pLbl);
-                    cdl->AddText(fontBody_, 12.5f * S,
-                                 ImVec2(pMin.x + (bW - pw) * 0.5f, pMin.y + 8.0f * S), colInk,
-                                 pLbl);
+                    drawCentered(cdl, fontBody_, 12.5f * S, pMin, pMax, colInk, pLbl);
                     if (phit.second) ui.chromaPicking = !ui.chromaPicking;
 
                     const ImVec2 aMin(pMax.x + gap, cy);
@@ -2549,11 +2823,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     cdl->AddRectFilled(aMin, aMax, ahit.first ? JellyU32(theme_.tagBg) : colWhite,
                                        7.0f * S);
                     cdl->AddRect(aMin, aMax, ahit.first ? colInkDim : colLine, 7.0f * S, 0, 1.0f);
-                    const char* aLbl = "自动采样";
-                    const float aw = textW(aLbl);
-                    cdl->AddText(fontBody_, 12.5f * S,
-                                 ImVec2(aMin.x + (bW - aw) * 0.5f, aMin.y + 8.0f * S), colInk,
-                                 aLbl);
+                    drawCentered(cdl, fontBody_, 12.5f * S, aMin, aMax, colInk, "自动采样");
                     if (ahit.second) {
                         ui.chromaPicking = false;
                         ui.chromaAutoSampleRequested = true;
@@ -2643,10 +2913,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
                     cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
                                  6.0f * S, 0, sel ? 1.5f : 1.0f);
-                    const float tw = textW(mLbls[m]);
-                    cdl->AddText(fontSmall_, 11.5f * S,
-                                 ImVec2(mn.x + (mW - tw) * 0.5f, mn.y + 8.0f * S),
-                                 sel ? colInk : colInkDim, mLbls[m]);
+                    drawCentered(cdl, fontSmall_, 11.5f * S, mn, mx, sel ? colInk : colInkDim,
+                                 mLbls[m]);
                     if (hit.second) ui.params.chromaBgMode = m;
                 }
                 cy += mH + 10.0f * S;
@@ -2697,9 +2965,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                                        ihit.first ? JellyU32(theme_.tagBg) : colWhite, 5.0f * S);
                     cdl->AddRect(impMin, impMax, ihit.first ? colInkDim : colLine, 5.0f * S, 0,
                                  1.0f);
-                    cdl->AddText(fontSmall_, 11.5f * S,
-                                 ImVec2(impMin.x + 9.0f * S, impMin.y + 4.0f * S), colInk,
-                                 "导入…");
+                    drawCentered(cdl, fontSmall_, 11.5f * S, impMin, impMax, colInk, "导入…");
                     if (ihit.second) ui.bgImportRequested = true;
 
                     const ImVec2 refMin(impMin.x - refW - 6.0f * S, cy);
@@ -2709,9 +2975,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                                        rhit.first ? JellyU32(theme_.tagBg) : colWhite, 5.0f * S);
                     cdl->AddRect(refMin, refMax, rhit.first ? colInkDim : colLine, 5.0f * S, 0,
                                  1.0f);
-                    cdl->AddText(fontSmall_, 11.5f * S,
-                                 ImVec2(refMin.x + 8.0f * S, refMin.y + 4.0f * S), colInkDim,
-                                 "刷新");
+                    drawCentered(cdl, fontSmall_, 11.5f * S, refMin, refMax, colInkDim, "刷新");
                     if (rhit.second) ui.bgRefreshRequested = true;
                 }
                 cy += 28.0f * S;
@@ -2831,8 +3095,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cdl->AddRectFilled(impMin, impMax, ihit.first ? JellyU32(theme_.tagBg) : colWhite,
                                    5.0f * S);
                 cdl->AddRect(impMin, impMax, ihit.first ? colInkDim : colLine, 5.0f * S, 0, 1.0f);
-                cdl->AddText(fontSmall_, 11.5f * S, ImVec2(impMin.x + 8.0f * S, impMin.y + 4.0f * S),
-                             colInk, "导入…");
+                drawCentered(cdl, fontSmall_, 11.5f * S, impMin, impMax, colInk, "导入…");
                 if (ihit.second) ui.stickerImportRequested = true;
 
                 const ImVec2 refMin(impMin.x - refW - 6.0f * S, cy);
@@ -2841,9 +3104,11 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cdl->AddRectFilled(refMin, refMax, rhit.first ? JellyU32(theme_.tagBg) : colWhite,
                                    5.0f * S);
                 cdl->AddRect(refMin, refMax, rhit.first ? colInkDim : colLine, 5.0f * S, 0, 1.0f);
-                cdl->AddText(fontSmall_, 11.5f * S, ImVec2(refMin.x + 7.0f * S, refMin.y + 4.0f * S),
-                             colInkDim, "刷新");
-                if (rhit.second) ui.stickerRefreshRequested = true;
+                drawCentered(cdl, fontSmall_, 11.5f * S, refMin, refMax, colInkDim, "刷新");
+                if (rhit.second) {
+                    ReleaseStickerThumbs();
+                    ui.stickerRefreshRequested = true;
+                }
             }
             cy += 28.0f * S;
 
@@ -2855,32 +3120,90 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
                 cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
                              6.0f * S, 0, sel ? 1.5f : 1.0f);
-                cdl->AddText(fontBody_, 12.5f * S, ImVec2(mn.x + 12.0f * S, mn.y + 7.0f * S),
-                             sel ? colInk : colInkDim, "不使用面部贴纸");
+                drawCentered(cdl, fontBody_, 12.5f * S, mn, mx, sel ? colInk : colInkDim,
+                             "不使用面部贴纸");
                 if (hit.second) ui.params.stickerPath.clear();
-                cy += 36.0f * S;
+                cy += 38.0f * S;
             }
 
+            // 2-column thumbnail preview grid with subtle checkerboard for transparent PNGs
             bool stListed = ui.params.stickerPath.empty();
+            const float stGap = 8.0f * S;
+            const float stW = (cdw - stGap) * 0.5f;
+            const float stH = 88.0f * S;
             for (size_t i = 0; i < ui.stickers.size(); ++i) {
                 const StickerEntry& e = ui.stickers[i];
                 const bool sel = (ui.params.stickerPath == e.fullPath);
                 if (sel) stListed = true;
-                const ImVec2 mn(cdx, cy);
-                const ImVec2 mx(cdx + cdw, cy + 30.0f * S);
+                const int col = (int)(i % 2);
+                const int row = (int)(i / 2);
+                const ImVec2 mn(cdx + col * (stW + stGap), cy + row * (stH + stGap));
+                const ImVec2 mx(mn.x + stW, mn.y + stH);
                 char sid[32];
                 std::snprintf(sid, sizeof(sid), "##st_%zu", i);
                 auto hit = cprobe(sid, mn, mx);
-                cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
+                cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 8.0f * S);
                 cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
-                             6.0f * S, 0, sel ? 1.5f : 1.0f);
-                cdl->AddText(fontBody_, 12.5f * S, ImVec2(mn.x + 12.0f * S, mn.y + 7.0f * S),
-                             sel ? colInk : colInkDim, e.name.c_str());
+                             8.0f * S, 0, sel ? 1.6f : 1.0f);
+
+                // Preview box with light checkerboard so white/gold stickers stand out cleanly
+                const float pad = 5.0f * S;
+                const ImVec2 pMin(mn.x + pad, mn.y + pad);
+                const ImVec2 pMax(mx.x - pad, mn.y + 58.0f * S);
+                cdl->AddRectFilled(pMin, pMax, IM_COL32(246, 248, 251, 255), 5.0f * S);
+                cdl->PushClipRect(pMin, pMax, true);
+                const float cell = 8.0f * S;
+                for (float gy = pMin.y; gy < pMax.y; gy += cell) {
+                    const int ry = (int)((gy - pMin.y) / cell + 0.1f);
+                    for (float gx = pMin.x; gx < pMax.x; gx += cell) {
+                        const int rx = (int)((gx - pMin.x) / cell + 0.1f);
+                        if (((rx + ry) & 1) == 1) {
+                            cdl->AddRectFilled(ImVec2(gx, gy), ImVec2(gx + cell, gy + cell),
+                                               IM_COL32(235, 238, 244, 255));
+                        }
+                    }
+                }
+                const StickerThumb* th = GetOrLoadStickerThumb(e.fullPath);
+                if (th && th->srv && th->w > 0 && th->h > 0) {
+                    const float boxW = bwmax(1.0f, pMax.x - pMin.x - 8.0f * S);
+                    const float boxH = bwmax(1.0f, pMax.y - pMin.y - 6.0f * S);
+                    const float asp = (float)th->w / (float)th->h;
+                    float iw = boxW, ih = iw / asp;
+                    if (ih > boxH) {
+                        ih = boxH;
+                        iw = ih * asp;
+                    }
+                    const ImVec2 iMin((pMin.x + pMax.x - iw) * 0.5f,
+                                      (pMin.y + pMax.y - ih) * 0.5f);
+                    const ImVec2 iMax(iMin.x + iw, iMin.y + ih);
+                    cdl->AddImage((ImTextureID)(intptr_t)th->srv, iMin, iMax);
+                }
+                cdl->PopClipRect();
+
+                if (sel) {
+                    const ImVec2 ck(pMax.x - 9.0f * S, pMin.y + 9.0f * S);
+                    cdl->AddCircleFilled(ck, 7.0f * S, JellyU32(theme_.mintB), 16);
+                    drawCheckmark(cdl, ck, 3.6f * S, colWhite);
+                }
+
+                const ImVec2 lMin(mn.x + 4.0f * S, pMax.y + 1.0f * S);
+                const ImVec2 lMax(mx.x - 4.0f * S, mx.y - 2.0f * S);
+                cdl->PushClipRect(lMin, lMax, true);
+                drawCentered(cdl, fontSmall_, 11.2f * S, lMin, lMax, sel ? colInk : colInkDim,
+                             e.name.c_str());
+                cdl->PopClipRect();
+
+                if (hit.first) {
+                    ImGui::SetTooltip("%s · %s", e.name.c_str(), StickerAnchorHintZh(e.name));
+                }
                 if (hit.second) {
                     ui.params.stickerPath = e.fullPath;
                     ui.params.muteExpr = false;
                 }
-                cy += 36.0f * S;
+            }
+            if (!ui.stickers.empty()) {
+                const int rows = (int)((ui.stickers.size() + 1) / 2);
+                cy += rows * (stH + stGap) + 2.0f * S;
             }
             if (!stListed && !ui.params.stickerPath.empty()) {
                 std::string label = ui.params.stickerPath;
@@ -2890,8 +3213,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 const ImVec2 mx(cdx + cdw, cy + 30.0f * S);
                 cdl->AddRectFilled(mn, mx, colSelBg, 6.0f * S);
                 cdl->AddRect(mn, mx, colSelBorder, 6.0f * S, 0, 1.5f);
-                cdl->AddText(fontBody_, 12.5f * S, ImVec2(mn.x + 12.0f * S, mn.y + 7.0f * S),
-                             colInk, label.c_str());
+                drawLeftMid(cdl, fontBody_, 12.5f * S, mn.x + 12.0f * S, mn, mx, colInk,
+                            label.c_str());
                 cy += 36.0f * S;
             }
             cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx, cy + 2.0f * S), colInkDim,
@@ -3026,9 +3349,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                                    7.0f * S);
                 cdl->AddRect(rMin, rMax, rhit.first ? colInkDim : colLine, 7.0f * S, 0, 1.0f);
                 const char* rLbl = ui.softcamRegistered ? "重新注册虚拟摄像头驱动" : "一键注册虚拟摄像头驱动";
-                const float rw2 = textW(rLbl);
-                cdl->AddText(fontBody_, 12.5f * S,
-                             ImVec2(rMin.x + (cdw - rw2) * 0.5f, rMin.y + 8.0f * S), colInk, rLbl);
+                drawCentered(cdl, fontBody_, 12.5f * S, rMin, rMax, colInk, rLbl);
                 if (rhit.second) ui.registerSoftcamRequested = true;
                 cy += 42.0f * S;
             }
@@ -3083,48 +3404,59 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                         IM_COL32(255, 255, 255, 245), ui.toastText.c_str());
         }
 
-        // Left tool buttons: 弹出窗口 | 快捷键 | 横竖屏
-        auto botPill = [&](const char* id, const char* lbl, float& xCur, bool active,
+        // Left tool buttons: 弹出窗口 | 快捷键 | 横竖屏 (with subtle vector icons + exact centering)
+        auto botPill = [&](const char* id, int iconKind, const char* lbl, float& xCur, bool active,
                            const char* tip) {
-            const float w2 = textW(lbl) + 22.0f * S;
+            const float fsz = 12.5f * S;
+            const ImVec2 ts = measureSize(fontBody_, fsz, lbl);
+            const float iconW = 13.0f * S;
+            const float gapI = 5.0f * S;
+            const float padX = 11.0f * S;
+            const float w2 = padX * 2.0f + iconW + gapI + ts.x;
             const ImVec2 mn(xCur, by + 11.0f * S);
             const ImVec2 mx(xCur + w2, by + bh - 11.0f * S);
             auto hit = probe(id, mn, mx);
             if (active) dl->AddRectFilled(mn, mx, colSelBg, 8.0f * S);
             else if (hit.first) dl->AddRectFilled(mn, mx, JellyU32(theme_.pillBg), 8.0f * S);
-            dl->AddRect(mn, mx, active ? colSelBorder : colLine, 8.0f * S, 0, 1.0f);
-            dl->AddText(fontBody_, 12.5f * S, ImVec2(mn.x + 11.0f * S, mn.y + 7.5f * S),
-                        active ? colInk : colInkDim, lbl);
+            dl->AddRect(mn, mx, active ? colSelBorder : (hit.first ? colInkDim : colLine),
+                        8.0f * S, 0, active ? 1.3f : 1.0f);
+            const ImU32 fg = active ? colInk : colInkDim;
+            const float cyMid = (mn.y + mx.y) * 0.5f;
+            drawBottomIcon(dl, iconKind, ImVec2(mn.x + padX + iconW * 0.5f, cyMid), 5.2f * S, fg);
+            dl->AddText(fontBody_, fsz,
+                        ImVec2(mn.x + padX + iconW + gapI, cyMid - ts.y * 0.5f), fg, lbl);
             if (hit.first && tip) ImGui::SetTooltip("%s", tip);
             xCur += w2 + 8.0f * S;
             return hit;
         };
 
         float bx = 14.0f * S;
-        if (botPill("##bot_pop", ui.popupOpen ? "关闭悬浮窗" : "弹出窗口", bx, ui.popupOpen,
+        if (botPill("##bot_pop", 0, ui.popupOpen ? "关闭悬浮窗" : "弹出窗口", bx, ui.popupOpen,
                     "弹出可置顶悬浮预览小窗（全屏讲 PPT 时随时看画面）")
                 .second) {
             ui.popupToggleRequested = true;
         }
-        bool keysClickedThisFrame = false;
-        if (botPill("##bot_keys", "快捷键", bx, ui.showHotkeysModal, "查看全部课堂快捷键")
+        if (botPill("##bot_keys", 1, "快捷键", bx, ui.showHotkeysModal, "查看全部课堂快捷键")
                 .second) {
             ui.showHotkeysModal = !ui.showHotkeysModal;
-            keysClickedThisFrame = true;
+            if (ui.showHotkeysModal) hotkeysOpenedThisFrame = true;
         }
         const char* oriLbl = ui.params.portrait916 ? "竖屏 9:16" : "横屏 16:9";
-        if (botPill("##bot_ori", oriLbl, bx, ui.params.portrait916,
+        if (botPill("##bot_ori", 2, oriLbl, bx, ui.params.portrait916,
                     "一键切换 16:9 横屏 / 9:16 竖屏直播画幅 (V)")
                 .second) {
             ui.params.portrait916 = !ui.params.portrait916;
             if (ui.params.portrait916) ui.params.crop43 = false;
         }
 
-        // Right group: 分屏 | 镜像 | 拍照 | 按住对比 | 黄色主推流按钮
+        // Right group: 分屏 | 镜像 | 拍照 | 按住对比 | 黄色主推流按钮 (with live status dot)
         const char* pushLbl = !ui.pushEnabled   ? "已暂停推流"
                               : ui.pushConnected ? "推流中 · 已连接"
                                                  : "推流中 · 等待连接";
-        const float pw = textW(pushLbl) + 38.0f * S;
+        const float pushFsz = 13.0f * S;
+        const ImVec2 pushTs = measureSize(fontBody_, pushFsz, pushLbl);
+        const float dotSpace = 14.0f * S;
+        const float pw = pushTs.x + dotSpace + 32.0f * S;
         const ImVec2 pMin(cw - 14.0f * S - pw, by + 9.0f * S);
         const ImVec2 pMax(cw - 14.0f * S, by + bh - 9.0f * S);
         auto phit = probe("##push", pMin, pMax);
@@ -3132,99 +3464,343 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                           : phit.first     ? colAccentHover
                                            : colAccent;
         dl->AddRectFilled(pMin, pMax, pcol, 18.0f * S);
-        dl->AddText(fontBody_, 13.0f * S,
-                    ImVec2(pMin.x + 19.0f * S, (pMin.y + pMax.y) * 0.5f - 8.0f * S),
-                    JellyU32(theme_.ink), pushLbl);
+        if (!ui.pushEnabled) dl->AddRect(pMin, pMax, colLine, 18.0f * S, 0, 1.0f);
+        const float pMidY = (pMin.y + pMax.y) * 0.5f;
+        const float contentW = dotSpace + pushTs.x;
+        const float contentX = pMin.x + (pw - contentW) * 0.5f;
+        const ImU32 pDot = !ui.pushEnabled    ? colInkDim
+                           : ui.pushConnected ? IM_COL32(22, 163, 74, 255)
+                                              : IM_COL32(180, 83, 9, 255);
+        dl->AddCircleFilled(ImVec2(contentX + 4.0f * S, pMidY), 3.8f * S, pDot);
+        dl->AddText(fontBody_, pushFsz, ImVec2(contentX + dotSpace, pMidY - pushTs.y * 0.5f),
+                    !ui.pushEnabled ? colInkDim : JellyU32(theme_.ink), pushLbl);
         if (phit.second) ui.pushEnabled = !ui.pushEnabled;
 
         // Right-aligned compact utility pills next to the yellow streaming pill
         float rx = pMin.x - 10.0f * S;
-        auto rightPill = [&](const char* id, const char* lbl, bool active, const char* tip,
-                             bool* isHeldOut = nullptr) {
-            const float w2 = textW(lbl) + 20.0f * S;
+        auto rightPill = [&](const char* id, int iconKind, const char* lbl, bool active,
+                             const char* tip, bool* isHeldOut = nullptr) {
+            const float fsz = 12.5f * S;
+            const ImVec2 ts = measureSize(fontBody_, fsz, lbl);
+            const float iconW = 13.0f * S;
+            const float gapI = 5.0f * S;
+            const float padX = 10.0f * S;
+            const float w2 = padX * 2.0f + iconW + gapI + ts.x;
             const ImVec2 mn(rx - w2, by + 11.0f * S);
             const ImVec2 mx(rx, by + bh - 11.0f * S);
             auto hit = probe(id, mn, mx);
             if (active) dl->AddRectFilled(mn, mx, colSelBg, 8.0f * S);
             else if (hit.first) dl->AddRectFilled(mn, mx, JellyU32(theme_.pillBg), 8.0f * S);
-            dl->AddRect(mn, mx, active ? colSelBorder : colLine, 8.0f * S, 0, 1.0f);
-            dl->AddText(fontBody_, 12.5f * S, ImVec2(mn.x + 10.0f * S, mn.y + 7.5f * S),
-                        active ? colInk : colInkDim, lbl);
+            dl->AddRect(mn, mx, active ? colSelBorder : (hit.first ? colInkDim : colLine),
+                        8.0f * S, 0, active ? 1.3f : 1.0f);
+            const ImU32 fg = active ? colInk : colInkDim;
+            const float cyMid = (mn.y + mx.y) * 0.5f;
+            drawBottomIcon(dl, iconKind, ImVec2(mn.x + padX + iconW * 0.5f, cyMid), 5.2f * S, fg);
+            dl->AddText(fontBody_, fsz,
+                        ImVec2(mn.x + padX + iconW + gapI, cyMid - ts.y * 0.5f), fg, lbl);
             if (hit.first && tip) ImGui::SetTooltip("%s", tip);
             if (isHeldOut) *isHeldOut = ImGui::IsItemActive();
             rx -= w2 + 8.0f * S;
             return hit;
         };
 
-        rightPill("##bot_hold", "按住对比", ui.params.bypass, "按住查看原画，松开恢复 (Space)",
+        rightPill("##bot_hold", 6, "按住对比", ui.params.bypass, "按住查看原画，松开恢复 (Space)",
                   &btnHold);
-        if (rightPill("##bot_shot", "拍照", false, "保存当前 1080p 高清 PNG 到 screenshots\\ (P)")
+        if (rightPill("##bot_shot", 5, "拍照", false,
+                      "保存当前 1080p 高清 PNG 到 screenshots\\ (P)")
                 .second) {
             ui.snapshotPngRequested = true;
         }
-        if (rightPill("##bot_mir", "镜像", ui.params.mirror, "水平镜像 (M)").second) {
+        if (rightPill("##bot_mir", 4, "镜像", ui.params.mirror, "水平镜像 (M)").second) {
             ui.params.mirror = !ui.params.mirror;
         }
-        if (rightPill("##bot_spl", "分屏", ui.splitCompare, "左右拖动分屏前后对比 (B)").second) {
+        if (rightPill("##bot_spl", 3, "分屏", ui.splitCompare, "左右拖动分屏前后对比 (B)")
+                .second) {
             ui.splitCompare = !ui.splitCompare;
         }
         ui.params.bypass = btnHold || spaceHold;
-
-        // Centered Hotkeys Modal Overlay (when user clicks "快捷键")
-        if (ui.showHotkeysModal) {
-            dl->AddRectFilled(ImVec2(0, 0), ImVec2(cw, ch), IM_COL32(15, 20, 28, 110));
-            const float mw = 376.0f * S;
-            const float mh = 352.0f * S;
-            const ImVec2 mMin((cw - mw) * 0.5f, (ch - mh) * 0.5f);
-            const ImVec2 mMax(mMin.x + mw, mMin.y + mh);
-            dl->AddRectFilled(mMin, mMax, colWhite, 12.0f * S);
-            dl->AddRect(mMin, mMax, colLine, 12.0f * S, 0, 1.2f);
-            textBold(ImVec2(mMin.x + 20.0f * S, mMin.y + 18.0f * S), colInk, 15.0f * S,
-                     "课堂与直播快捷键");
-            const ImVec2 clMin(mMax.x - 42.0f * S, mMin.y + 14.0f * S);
-            const ImVec2 clMax(mMax.x - 16.0f * S, mMin.y + 38.0f * S);
-            auto clHit = probe("##hk_close", clMin, clMax);
-            dl->AddRectFilled(clMin, clMax, clHit.first ? JellyU32(theme_.tagBg) : colWhite,
-                              6.0f * S);
-            dl->AddText(fontBody_, 14.0f * S, ImVec2(clMin.x + 8.0f * S, clMin.y + 4.0f * S),
-                        colInkDim, "x");
-            if (clHit.second ||
-                (!keysClickedThisFrame && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
-                 !ImGui::IsMouseHoveringRect(mMin, mMax))) {
-                ui.showHotkeysModal = false;
-            }
-
-            dl->AddLine(ImVec2(mMin.x + 18.0f * S, mMin.y + 48.0f * S),
-                        ImVec2(mMax.x - 18.0f * S, mMin.y + 48.0f * S), colLine, 1.0f);
-
-            struct HkRow { const char* key; const char* desc; };
-            const HkRow rows[9] = {
-                {"Space（按住）", "临时对比原画，松开恢复"},
-                {"B", "开启 / 关闭左右拖动分屏对比"},
-                {"M", "水平镜像翻转"},
-                {"G", "预览九宫格构图参考线"},
-                {"P", "一键保存 1080p 高清 PNG 截图"},
-                {"V", "一键切换 16:9 横屏 / 9:16 竖屏"},
-                {"Alt + 1~5", "一键快捷切换 1~5 号场景"},
-                {"Ctrl + 滚轮", "悬停滑块时精细微调（双击复位）"},
-                {"Ctrl + S", "保存当前场景与系统偏好"},
-            };
-            float hy = mMin.y + 62.0f * S;
-            for (int i = 0; i < 9; ++i) {
-                const ImVec2 kMin(mMin.x + 20.0f * S, hy);
-                const ImVec2 kMax(mMin.x + 124.0f * S, hy + 24.0f * S);
-                dl->AddRectFilled(kMin, kMax, JellyU32(theme_.pillBg), 5.0f * S);
-                dl->AddText(fontSmall_, 11.5f * S, ImVec2(kMin.x + 8.0f * S, kMin.y + 5.0f * S),
-                            colInk, rows[i].key);
-                dl->AddText(fontSmall_, 12.0f * S, ImVec2(kMax.x + 12.0f * S, hy + 5.0f * S),
-                            colInkDim, rows[i].desc);
-                hy += 30.0f * S;
-            }
-        }
     }
 
     ImGui::End();
     ImGui::PopStyleVar(2);
+
+    // ---- Modern Floating Camera Picker Card Modal (top-most overlay) ---
+    if (showCamPicker) {
+        ImGui::SetNextWindowPos(ImVec2(0, 0));
+        ImGui::SetNextWindowSize(ImVec2(cw, ch));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        ImGui::Begin("##cam_picker_overlay", nullptr,
+                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                         ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
+                         ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBackground |
+                         ImGuiWindowFlags_NoSavedSettings);
+        ImDrawList* mdl = ImGui::GetWindowDrawList();
+
+        // Partition non-Softcam devices into Physical (first) vs Virtual (second)
+        std::vector<int> physIdx;
+        std::vector<int> virtIdx;
+        for (int i = 0; i < (int)ui.devices.size(); ++i) {
+            if (ui.devices[i].find("DirectShow Softcam") != std::string::npos) continue;
+            if (IsVirtualCameraName(ui.devices[i]))
+                virtIdx.push_back(i);
+            else
+                physIdx.push_back(i);
+        }
+
+        const bool hasBoth = !physIdx.empty() && !virtIdx.empty();
+        const int totalRows = (int)(physIdx.size() + virtIdx.size());
+        const float rowH = 44.0f * S;
+        const float rowGap = 6.0f * S;
+        float listH = 0.0f;
+        if (totalRows == 0) {
+            listH = 68.0f * S;
+        } else {
+            if (!physIdx.empty()) listH += 20.0f * S + (float)physIdx.size() * (rowH + rowGap);
+            if (!virtIdx.empty()) listH += 20.0f * S + (float)virtIdx.size() * (rowH + rowGap);
+            if (hasBoth) listH += 6.0f * S;
+        }
+        const float maxListH = bwmin(340.0f * S, ch - 190.0f * S);
+        const float shownListH = bwmin(listH, bwmax(80.0f * S, maxListH));
+
+        const float cardW = bwmin(404.0f * S, cw - 40.0f * S);
+        const float hdrH = 58.0f * S;
+        const float ftrH = 56.0f * S;
+        const float cardH = hdrH + shownListH + ftrH + 16.0f * S;
+        const ImVec2 mMin((cw - cardW) * 0.5f, (ch - cardH) * 0.5f);
+        const ImVec2 mMax(mMin.x + cardW, mMin.y + cardH);
+
+        // Dimmed backdrop + soft multi-layer card drop shadow
+        mdl->AddRectFilled(ImVec2(0, 0), ImVec2(cw, ch), IM_COL32(15, 20, 28, 118));
+        mdl->AddRectFilled(ImVec2(mMin.x - 4.0f * S, mMin.y + 4.0f * S),
+                           ImVec2(mMax.x + 4.0f * S, mMax.y + 12.0f * S),
+                           IM_COL32(15, 23, 42, 22), 16.0f * S);
+        mdl->AddRectFilled(ImVec2(mMin.x - 1.0f * S, mMin.y + 2.0f * S),
+                           ImVec2(mMax.x + 1.0f * S, mMax.y + 6.0f * S),
+                           IM_COL32(15, 23, 42, 34), 14.0f * S);
+
+        // Solid opaque white card
+        mdl->AddRectFilled(mMin, mMax, colWhite, 12.0f * S);
+        mdl->AddRect(mMin, mMax, colLine, 12.0f * S, 0, 1.2f);
+
+        // Header
+        mdl->AddText(fontBody_, 15.5f * S, ImVec2(mMin.x + 20.0f * S, mMin.y + 15.0f * S), colInk,
+                     "选择要加入的摄像头");
+        mdl->AddText(fontBody_, 15.5f * S, ImVec2(mMin.x + 20.7f * S, mMin.y + 15.0f * S), colInk,
+                     "选择要加入的摄像头");
+        mdl->AddText(fontSmall_, 11.5f * S, ImVec2(mMin.x + 20.0f * S, mMin.y + 37.0f * S),
+                     colInkDim, "优先展示本机物理摄像头，点击即加入当前场景");
+
+        // Close button (vector cross)
+        const ImVec2 clMin(mMax.x - 42.0f * S, mMin.y + 14.0f * S);
+        const ImVec2 clMax(mMax.x - 16.0f * S, mMin.y + 40.0f * S);
+        ImGui::SetCursorScreenPos(clMin);
+        ImGui::InvisibleButton("##cp_close", ImVec2(clMax.x - clMin.x, clMax.y - clMin.y));
+        const bool clHov = ImGui::IsItemHovered();
+        const bool clClk = ImGui::IsItemClicked();
+        mdl->AddRectFilled(clMin, clMax, clHov ? JellyU32(theme_.tagBg) : colWhite, 7.0f * S);
+        drawCross(mdl, ImVec2((clMin.x + clMax.x) * 0.5f, (clMin.y + clMax.y) * 0.5f), 4.5f * S,
+                  clHov ? colInk : colInkDim, 1.5f);
+
+        mdl->AddLine(ImVec2(mMin.x + 18.0f * S, mMin.y + hdrH),
+                     ImVec2(mMax.x - 18.0f * S, mMin.y + hdrH), colLine, 1.0f);
+
+        // Scrollable device list body
+        const float bodyX = mMin.x + 16.0f * S;
+        const float bodyW = cardW - 32.0f * S;
+        ImGui::SetCursorScreenPos(ImVec2(bodyX, mMin.y + hdrH + 8.0f * S));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::BeginChild("##cp_list", ImVec2(bodyW, shownListH), false,
+                          ImGuiWindowFlags_NoBackground);
+        ImDrawList* cpl = ImGui::GetWindowDrawList();
+        float rcy = ImGui::GetCursorScreenPos().y;
+
+        auto drawCamGroup = [&](const char* grpTitle, const std::vector<int>& idxs, bool isVirt) {
+            if (idxs.empty()) return;
+            cpl->AddText(fontSmall_, 11.2f * S, ImVec2(bodyX + 4.0f * S, rcy + 2.0f * S),
+                         colInkDim, grpTitle);
+            rcy += 20.0f * S;
+            for (int devIdx : idxs) {
+                const std::string& dname = ui.devices[devIdx];
+                const bool isCur = ui.cameraAdded && (devIdx == ui.deviceIndex);
+                const ImVec2 rMin(bodyX, rcy);
+                const ImVec2 rMax(bodyX + bodyW - 4.0f * S, rcy + rowH);
+                char rid[32];
+                std::snprintf(rid, sizeof(rid), "##cp_dev_%d", devIdx);
+                ImGui::SetCursorScreenPos(rMin);
+                ImGui::InvisibleButton(rid, ImVec2(bwmax(1.0f, rMax.x - rMin.x), rowH));
+                const bool hov = ImGui::IsItemHovered();
+                const bool clk = ImGui::IsItemClicked();
+
+                const ImU32 fillC = isCur ? colSelBg : (hov ? JellyU32(theme_.pillBg) : colWhite);
+                const ImU32 brdC = isCur ? colSelBorder : (hov ? colInkDim : colLine);
+                cpl->AddRectFilled(rMin, rMax, fillC, 9.0f * S);
+                cpl->AddRect(rMin, rMax, brdC, 9.0f * S, 0, isCur ? 1.5f : 1.0f);
+
+                const float midY = (rMin.y + rMax.y) * 0.5f;
+                // Left circular icon badge
+                const ImVec2 icPos(rMin.x + 22.0f * S, midY);
+                cpl->AddCircleFilled(icPos, 13.0f * S,
+                                     isCur ? colAccent : JellyU32(theme_.tagBg), 20);
+                drawCameraGlyph(cpl, icPos, 5.4f * S, isCur ? colInk : colInkDim);
+
+                // Right-side badge ("物理" or "虚拟") + checkmark if active
+                float rightEdge = rMax.x - 10.0f * S;
+                if (isCur) {
+                    const ImVec2 ckC(rightEdge - 7.0f * S, midY);
+                    cpl->AddCircleFilled(ckC, 8.5f * S, JellyU32(theme_.mintB), 16);
+                    drawCheckmark(cpl, ckC, 4.2f * S, colWhite);
+                    rightEdge -= 24.0f * S;
+                }
+                const char* badgeTxt = isVirt ? "虚拟" : "物理";
+                const float badgeW = 34.0f * S;
+                const ImVec2 bMin(rightEdge - badgeW, midY - 10.0f * S);
+                const ImVec2 bMax(rightEdge, midY + 10.0f * S);
+                cpl->AddRectFilled(bMin, bMax,
+                                   isVirt ? JellyU32(theme_.pillBg) : IM_COL32(220, 252, 231, 255),
+                                   5.0f * S);
+                drawCentered(cpl, fontSmall_, 10.5f * S, bMin, bMax,
+                             isVirt ? colInkDim : IM_COL32(22, 101, 52, 255), badgeTxt);
+
+                // Device name (clipped so long driver names never touch badges)
+                const float textX = rMin.x + 44.0f * S;
+                const float textMaxX = bMin.x - 8.0f * S;
+                cpl->PushClipRect(ImVec2(textX, rMin.y), ImVec2(textMaxX, rMax.y), true);
+                drawLeftMid(cpl, fontBody_, 13.0f * S, textX, rMin, rMax, colInk, dname.c_str());
+                cpl->PopClipRect();
+
+                if (hov) ImGui::SetTooltip("%s", dname.c_str());
+                if (clk) {
+                    if (!isCur) {
+                        ui.deviceIndex = devIdx;
+                        ui.deviceChanged = true;
+                    }
+                    showCamPicker = false;
+                }
+                rcy += rowH + rowGap;
+            }
+        };
+
+        if (totalRows == 0) {
+            const ImVec2 eMin(bodyX, rcy + 8.0f * S);
+            const ImVec2 eMax(bodyX + bodyW, rcy + 56.0f * S);
+            cpl->AddRectFilled(eMin, eMax, JellyU32(theme_.pillBg), 8.0f * S);
+            drawCentered(cpl, fontBody_, 13.0f * S, eMin, eMax, colInkDim,
+                         "未检测到可用摄像头，请插入设备后点击下方刷新");
+            rcy += 62.0f * S;
+        } else {
+            drawCamGroup("物理摄像头", physIdx, false);
+            if (hasBoth) rcy += 6.0f * S;
+            drawCamGroup("第三方虚拟摄像头", virtIdx, true);
+        }
+        ImGui::SetCursorScreenPos(ImVec2(bodyX, rcy));
+        ImGui::Dummy(ImVec2(1.0f, 1.0f));
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+
+        // Footer divider + Refresh button
+        const float ftrY = mMax.y - ftrH;
+        mdl->AddLine(ImVec2(mMin.x + 18.0f * S, ftrY),
+                     ImVec2(mMax.x - 18.0f * S, ftrY), colLine, 1.0f);
+        const ImVec2 rfMin(mMin.x + 18.0f * S, ftrY + 11.0f * S);
+        const ImVec2 rfMax(mMax.x - 18.0f * S, mMax.y - 11.0f * S);
+        ImGui::SetCursorScreenPos(rfMin);
+        ImGui::InvisibleButton("##cp_refresh", ImVec2(rfMax.x - rfMin.x, rfMax.y - rfMin.y));
+        const bool rfHov = ImGui::IsItemHovered();
+        const bool rfClk = ImGui::IsItemClicked();
+        mdl->AddRectFilled(rfMin, rfMax, rfHov ? JellyU32(theme_.tagBg) : JellyU32(theme_.pillBg),
+                           8.0f * S);
+        mdl->AddRect(rfMin, rfMax, rfHov ? colInkDim : colLine, 8.0f * S, 0, 1.0f);
+        const char* rfLbl = "刷新摄像头列表";
+        const float rfFsz = 12.8f * S;
+        const ImVec2 rfTs = measureSize(fontBody_, rfFsz, rfLbl);
+        const float rfMidY = (rfMin.y + rfMax.y) * 0.5f;
+        const float rfSpan = 16.0f * S + rfTs.x;
+        const float rfX = (rfMin.x + rfMax.x - rfSpan) * 0.5f;
+        drawRefreshGlyph(mdl, ImVec2(rfX + 5.0f * S, rfMidY), 5.0f * S,
+                         rfHov ? colInk : colInkDim);
+        mdl->AddText(fontBody_, rfFsz, ImVec2(rfX + 16.0f * S, rfMidY - rfTs.y * 0.5f),
+                     rfHov ? colInk : colInkDim, rfLbl);
+        if (rfClk) ui.deviceRefreshRequested = true;
+
+        if (clClk || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+            (!camPickerOpenedThisFrame && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+             !ImGui::IsMouseHoveringRect(mMin, mMax))) {
+            showCamPicker = false;
+        }
+        ImGui::End();
+        ImGui::PopStyleVar(2);
+    }
+
+    // ---- Centered Hotkeys Modal Overlay (top-most overlay) ------------
+    if (ui.showHotkeysModal) {
+        ImGui::SetNextWindowPos(ImVec2(0, 0));
+        ImGui::SetNextWindowSize(ImVec2(cw, ch));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        ImGui::Begin("##hotkeys_overlay", nullptr,
+                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                         ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
+                         ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBackground |
+                         ImGuiWindowFlags_NoSavedSettings);
+        ImDrawList* hdl = ImGui::GetWindowDrawList();
+        hdl->AddRectFilled(ImVec2(0, 0), ImVec2(cw, ch), IM_COL32(15, 20, 28, 110));
+        const float mw = 376.0f * S;
+        const float mh = 352.0f * S;
+        const ImVec2 mMin((cw - mw) * 0.5f, (ch - mh) * 0.5f);
+        const ImVec2 mMax(mMin.x + mw, mMin.y + mh);
+        hdl->AddRectFilled(ImVec2(mMin.x - 3.0f * S, mMin.y + 4.0f * S),
+                           ImVec2(mMax.x + 3.0f * S, mMax.y + 10.0f * S),
+                           IM_COL32(15, 23, 42, 26), 15.0f * S);
+        hdl->AddRectFilled(mMin, mMax, colWhite, 12.0f * S);
+        hdl->AddRect(mMin, mMax, colLine, 12.0f * S, 0, 1.2f);
+        hdl->AddText(fontBody_, 15.0f * S, ImVec2(mMin.x + 20.0f * S, mMin.y + 18.0f * S), colInk,
+                     "课堂与直播快捷键");
+        hdl->AddText(fontBody_, 15.0f * S, ImVec2(mMin.x + 20.7f * S, mMin.y + 18.0f * S), colInk,
+                     "课堂与直播快捷键");
+        const ImVec2 clMin(mMax.x - 42.0f * S, mMin.y + 14.0f * S);
+        const ImVec2 clMax(mMax.x - 16.0f * S, mMin.y + 40.0f * S);
+        ImGui::SetCursorScreenPos(clMin);
+        ImGui::InvisibleButton("##hk_close", ImVec2(clMax.x - clMin.x, clMax.y - clMin.y));
+        const bool clHov = ImGui::IsItemHovered();
+        const bool clClk = ImGui::IsItemClicked();
+        hdl->AddRectFilled(clMin, clMax, clHov ? JellyU32(theme_.tagBg) : colWhite, 6.0f * S);
+        drawCross(hdl, ImVec2((clMin.x + clMax.x) * 0.5f, (clMin.y + clMax.y) * 0.5f), 4.5f * S,
+                  clHov ? colInk : colInkDim, 1.5f);
+        if (clClk || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+            (!hotkeysOpenedThisFrame && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+             !ImGui::IsMouseHoveringRect(mMin, mMax))) {
+            ui.showHotkeysModal = false;
+        }
+
+        hdl->AddLine(ImVec2(mMin.x + 18.0f * S, mMin.y + 48.0f * S),
+                     ImVec2(mMax.x - 18.0f * S, mMin.y + 48.0f * S), colLine, 1.0f);
+
+        struct HkRow { const char* key; const char* desc; };
+        const HkRow rows[9] = {
+            {"Space（按住）", "临时对比原画，松开恢复"},
+            {"B", "开启 / 关闭左右拖动分屏对比"},
+            {"M", "水平镜像翻转"},
+            {"G", "预览九宫格构图参考线"},
+            {"P", "一键保存 1080p 高清 PNG 截图"},
+            {"V", "一键切换 16:9 横屏 / 9:16 竖屏"},
+            {"Alt + 1~5", "一键快捷切换 1~5 号场景"},
+            {"Ctrl + 滚轮", "悬停滑块时精细微调（双击复位）"},
+            {"Ctrl + S", "保存当前场景与系统偏好"},
+        };
+        float hy = mMin.y + 62.0f * S;
+        for (int i = 0; i < 9; ++i) {
+            const ImVec2 kMin(mMin.x + 20.0f * S, hy);
+            const ImVec2 kMax(mMin.x + 124.0f * S, hy + 24.0f * S);
+            hdl->AddRectFilled(kMin, kMax, JellyU32(theme_.pillBg), 5.0f * S);
+            drawCentered(hdl, fontSmall_, 11.5f * S, kMin, kMax, colInk, rows[i].key);
+            drawLeftMid(hdl, fontSmall_, 12.0f * S, kMax.x + 12.0f * S, kMin, kMax, colInkDim,
+                        rows[i].desc);
+            hy += 30.0f * S;
+        }
+        ImGui::End();
+        ImGui::PopStyleVar(2);
+    }
 
     ImGui::Render();
 
@@ -3268,6 +3844,7 @@ void PreviewWindow::Destroy() {
         imguiReady_ = false;
     }
 
+    ReleaseStickerThumbs();
     if (rawSrv_) { rawSrv_->Release(); rawSrv_ = nullptr; }
     if (rawTexture_) { rawTexture_->Release(); rawTexture_ = nullptr; }
     if (frameSrv_) { frameSrv_->Release(); frameSrv_ = nullptr; }

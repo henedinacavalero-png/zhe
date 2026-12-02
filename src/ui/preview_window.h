@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "beauty/animated_fx_filter.h"
@@ -149,6 +150,15 @@ private:
     void UpdateTexture(const uint8_t* rgba, int width, int height);
     bool EnsureRawTexture(int width, int height);
     void UpdateRawTexture(const uint8_t* rgba, int width, int height);
+    struct StickerThumb {
+        ID3D11Texture2D* tex = nullptr;
+        ID3D11ShaderResourceView* srv = nullptr;
+        int w = 0;
+        int h = 0;
+        bool tried = false;
+    };
+    const StickerThumb* GetOrLoadStickerThumb(const std::string& utf8Path);
+    void ReleaseStickerThumbs();
     void LoadFonts(float scale);
     void HandleResize();
     void AddTrayIcon();
@@ -189,4 +199,6 @@ private:
     ImFont*                     fontBody_ = nullptr;
     ImFont*                     fontSmall_ = nullptr;
     ImFont*                     fontTitle_ = nullptr;
+    std::vector<uint16_t>       glyphRanges_;
+    std::unordered_map<std::string, StickerThumb> stickerThumbs_;
 };

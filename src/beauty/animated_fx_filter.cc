@@ -462,7 +462,24 @@ bool AnimatedFxFilter::SetStickerFile(const std::string& utf8Path) {
     stickerW_ = w;
     stickerH_ = h;
     stickerLoaded_ = true;
-    Logf("[FX] loaded face sticker '%s' (%dx%d)", utf8Path.c_str(), w, h);
+    // Smart automatic face anchor zone based on sticker filename:
+    //   1 = EyeBridge (sunglasses / eye-corner gems)
+    //   2 = Cheeks    (cheek blush hearts)
+    //   0 = HeadTop   (crowns / ears / bows / hats / custom)
+    stickerAnchorMode_ = 0;
+    if (utf8Path.find("墨镜") != std::string::npos ||
+        utf8Path.find("眼镜") != std::string::npos ||
+        utf8Path.find("眼角") != std::string::npos ||
+        utf8Path.find("glasses") != std::string::npos ||
+        utf8Path.find("sunglass") != std::string::npos) {
+        stickerAnchorMode_ = 1;
+    } else if (utf8Path.find("腮红") != std::string::npos ||
+               utf8Path.find("脸颊") != std::string::npos ||
+               utf8Path.find("cheek") != std::string::npos) {
+        stickerAnchorMode_ = 2;
+    }
+    Logf("[FX] loaded face sticker '%s' (%dx%d, anchor=%d)", utf8Path.c_str(), w, h,
+         stickerAnchorMode_);
     return true;
 }
 
@@ -517,16 +534,35 @@ void AnimatedFxFilter::Update(const FaceLandmarks& lm, const TransformParams& xf
         anchorX = 0.5f * (eyeLx + eyeRx);
         anchorY = 0.5f * (eyeLy + eyeRy);
 
-        // Sticker placement above forehead, scaled by IOD and sticker aspect
+        // Smart sticker placement scaled by IOD and sticker aspect:
+        //   anchorMode 0: HeadTop (forehead + upward shift)
+        //   anchorMode 1: EyeBridge (centered on eyes, ideal for sunglasses & eye gems)
+        //   anchorMode 2: Cheeks (centered on upper cheekbones, ideal for cheek hearts)
         const float sAsp = (float)stickerW_ / (float)std::max(1, stickerH_);
-        const float wNorm = iod * 2.35f * std::max(0.35f, std::min(2.5f, p.stickerScale));
+        const float baseWidthMult =
+            (stickerAnchorMode_ == 1) ? 2.15f : ((stickerAnchorMode_ == 2) ? 2.25f : 2.35f);
+        const float wNorm = iod * baseWidthMult * std::max(0.35f, std::min(2.5f, p.stickerScale));
         stHalfX = wNorm * 0.5f;
         stHalfY = (wNorm / std::max(0.25f, sAsp)) * 0.5f;
         const float upDirX = std::sin(faceAng);
         const float upDirY = -std::cos(faceAng);
-        const float shift = iod * (0.45f - p.stickerOffsetY * 1.4f);
-        stCx = fx + (upDirX * shift) / aspect;
-        stCy = fy + upDirY * shift;
+        if (stickerAnchorMode_ == 1) {
+            const float shift = iod * (-p.stickerOffsetY * 1.2f);
+            stCx = anchorX + (upDirX * shift) / aspect;
+            stCy = anchorY + upDirY * shift;
+        } else if (stickerAnchorMode_ == 2) {
+            float nx, ny;
+            pt(4, nx, ny);  // nose tip
+            const float ckX = anchorX * 0.48f + nx * 0.52f;
+            const float ckY = anchorY * 0.48f + ny * 0.52f;
+            const float shift = iod * (-p.stickerOffsetY * 1.2f);
+            stCx = ckX + (upDirX * shift) / aspect;
+            stCy = ckY + upDirY * shift;
+        } else {
+            const float shift = iod * (0.45f - p.stickerOffsetY * 1.4f);
+            stCx = fx + (upDirX * shift) / aspect;
+            stCy = fy + upDirY * shift;
+        }
 
         // ---- 468-pt micro-expression metrics (0 extra AI models!) ----
         const bool anyExpr = p.exprSmile || p.exprMouth || p.exprWink || p.exprBrow;
