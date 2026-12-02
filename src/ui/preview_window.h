@@ -95,6 +95,7 @@ struct UiState {
     std::string presetExportPath;
     bool presetImportRequested = false;
     bool cameraReconnecting = false;      // USB auto-reconnect active
+    std::string cameraError;              // last camera open/stream error shown on standby card
     bool softcamRegistered = true;
     bool registerSoftcamRequested = false;
     std::vector<LutEntry> luts;

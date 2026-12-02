@@ -112,7 +112,8 @@ struct DShowCapture::Impl : public ISampleGrabberCBX {
     bool ready = false;
     bool failed = false;
     bool comInitialised = false;
-    bool running = false;
+    std::atomic<bool> running{false};
+    std::atomic<bool> gotFirstFrame{false};
 
     std::atomic<int> width{0};
     std::atomic<int> height{0};
@@ -157,6 +158,9 @@ struct DShowCapture::Impl : public ISampleGrabberCBX {
         }
         f.captureTickMs = (int64_t)GetTickCount64();
 
+        if (!gotFirstFrame.exchange(true)) {
+            readyCv.notify_all();
+        }
         FrameCallback cb;
         {
             std::lock_guard<std::mutex> lock(mtx);
@@ -201,7 +205,8 @@ struct DShowCapture::Impl : public ISampleGrabberCBX {
             graph->Release();
             graph = nullptr;
         }
-        running = false;
+        running.store(false);
+        gotFirstFrame.store(false);
         ready = false;
     }
 };
@@ -382,7 +387,8 @@ bool DShowCapture::Start(int deviceIndex, const CaptureConfig& cfg, FrameCallbac
     Impl& d = *impl_;
 
     const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    d.comInitialised = SUCCEEDED(co) || (co == RPC_E_CHANGED_MODE);
+    d.comInitialised = SUCCEEDED(co);
+    d.gotFirstFrame.store(false);
     {
         std::lock_guard<std::mutex> lock(d.readyMtx);
         d.ready = false;
@@ -461,9 +467,10 @@ bool DShowCapture::Start(int deviceIndex, const CaptureConfig& cfg, FrameCallbac
             break;
         }
 
-        // Optional format selection (off by default: see BEAUTY_DSHOW_SETFORMAT).
+        // Pick best matching capture pin format (preferring requested size/MJPEG,
+        // else 720p) unless explicitly disabled via BEAUTY_DSHOW_NO_SETFORMAT.
         CaptureFormat chosenFormat = CaptureFormat::Auto;
-        if (getenv("BEAUTY_DSHOW_SETFORMAT")) {
+        if (getenv("BEAUTY_DSHOW_NO_SETFORMAT") == nullptr) {
             IPin* pin = nullptr;
             if (SUCCEEDED(d.builder->FindPin(d.cam, PINDIR_OUTPUT, &PIN_CATEGORY_CAPTURE,
                                              &MEDIATYPE_Video, TRUE, 0, &pin)) &&
@@ -471,7 +478,11 @@ bool DShowCapture::Start(int deviceIndex, const CaptureConfig& cfg, FrameCallbac
                 IAMStreamConfig* sc = nullptr;
                 if (SUCCEEDED(pin->QueryInterface(IID_PPV_ARGS(&sc))) && sc) {
                     int count = 0, size = 0;
-                    if (SUCCEEDED(sc->GetNumberOfCapabilities(&count, &size))) {
+                    if (SUCCEEDED(sc->GetNumberOfCapabilities(&count, &size)) && count > 0) {
+                        int bestIdx = -1;
+                        long long bestScore = -1;
+                        CaptureFormat bestFmt = CaptureFormat::Auto;
+                        int bestW = 0, bestH = 0, bestFps = 0;
                         for (int i = 0; i < count; ++i) {
                             BYTE* caps = new (std::nothrow) BYTE[size > 0 ? size : 1];
                             if (!caps) break;
@@ -480,28 +491,50 @@ bool DShowCapture::Start(int deviceIndex, const CaptureConfig& cfg, FrameCallbac
                                 if (pmt->pbFormat && pmt->formattype == FORMAT_VideoInfo) {
                                     const VIDEOINFOHEADER* vih = (const VIDEOINFOHEADER*)pmt->pbFormat;
                                     const int w = (int)vih->bmiHeader.biWidth;
-                                    const int h = (int)vih->bmiHeader.biHeight;
+                                    const int h = std::abs((int)vih->bmiHeader.biHeight);
                                     const int fps = ReadFps(vih);
                                     const CaptureFormat f = FormatFromSubtype(pmt->subtype);
-                                    const bool sizeOk = (w == cfg.width && h == cfg.height);
-                                    const bool fmtOk = (cfg.format == CaptureFormat::Auto)
-                                                           ? (f != CaptureFormat::Auto)
-                                                           : (f == cfg.format);
-                                    if (sizeOk && fmtOk && fps >= 15 && sc->SetFormat(pmt) == S_OK) {
-                                        chosenFormat = f;
-                                        d.applied.width = w;
-                                        d.applied.height = h;
-                                        d.applied.fpsNum = fps;
-                                        if (pmt->pbFormat) CoTaskMemFree(pmt->pbFormat);
-                                        CoTaskMemFree(pmt);
-                                        delete[] caps;
-                                        break;
+                                    if (f != CaptureFormat::Auto && w >= 640 && h >= 360 && fps >= 15) {
+                                        long long score = 0;
+                                        if (w == cfg.width && h == cfg.height) score += 1000000;
+                                        else if (w == 1280 && h == 720) score += 500000;
+                                        else if (w <= cfg.width && h <= cfg.height) score += 200000;
+                                        if (fps >= 28) score += 100000;
+                                        else score += fps * 1000;
+                                        if (f == CaptureFormat::Mjpeg) score += 40000;
+                                        else if (f == CaptureFormat::Nv12) score += 30000;
+                                        else if (f == CaptureFormat::Yuy2) score += 20000;
+                                        if (score > bestScore) {
+                                            bestScore = score;
+                                            bestIdx = i;
+                                            bestFmt = f;
+                                            bestW = w;
+                                            bestH = h;
+                                            bestFps = fps;
+                                        }
                                     }
                                 }
                                 if (pmt->pbFormat) CoTaskMemFree(pmt->pbFormat);
                                 CoTaskMemFree(pmt);
                             }
                             delete[] caps;
+                        }
+                        if (bestIdx >= 0) {
+                            BYTE* caps = new (std::nothrow) BYTE[size > 0 ? size : 1];
+                            if (caps) {
+                                AM_MEDIA_TYPE* pmt = nullptr;
+                                if (SUCCEEDED(sc->GetStreamCaps(bestIdx, &pmt, caps)) && pmt) {
+                                    if (sc->SetFormat(pmt) == S_OK) {
+                                        chosenFormat = bestFmt;
+                                        d.applied.width = bestW;
+                                        d.applied.height = bestH;
+                                        d.applied.fpsNum = bestFps;
+                                    }
+                                    if (pmt->pbFormat) CoTaskMemFree(pmt->pbFormat);
+                                    CoTaskMemFree(pmt);
+                                }
+                                delete[] caps;
+                            }
                         }
                     }
                     sc->Release();
@@ -604,7 +637,7 @@ bool DShowCapture::Start(int deviceIndex, const CaptureConfig& cfg, FrameCallbac
             break;
         }
 
-        d.running = true;
+        d.running.store(true);
         {
             std::lock_guard<std::mutex> lock(d.readyMtx);
             d.ready = true;
@@ -635,9 +668,17 @@ bool DShowCapture::Start(int deviceIndex, const CaptureConfig& cfg, FrameCallbac
 
 bool DShowCapture::WaitReady(int timeoutMs) {
     std::unique_lock<std::mutex> lock(impl_->readyMtx);
-    impl_->readyCv.wait_for(lock, std::chrono::milliseconds(timeoutMs),
-                            [this] { return impl_->ready || impl_->failed; });
-    return impl_->ready;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    impl_->readyCv.wait_until(lock, deadline,
+                              [this] { return impl_->gotFirstFrame.load() || impl_->failed; });
+    if (!impl_->gotFirstFrame.load() && impl_->ready) {
+        impl_->lastError = "DirectShow graph running but no video frames arrived";
+    }
+    return impl_->ready && impl_->gotFirstFrame.load();
+}
+
+bool DShowCapture::IsStreaming() const {
+    return impl_->running.load();
 }
 
 void DShowCapture::Stop() {

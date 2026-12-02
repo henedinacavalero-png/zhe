@@ -159,9 +159,147 @@ bool UseDShow() {
     return g_backend != CaptureBackend::Mf;
 }
 
+// ResilientCapture: tries Media Foundation first (with its internal 6-profile
+// HW/SW/720p/uncompressed fallback ladder + first-frame verification), and if
+// MF still cannot deliver a single frame on a picky PC/driver, automatically
+// falls back to DirectShow matched by the device's friendly name.
+class ResilientCapture : public ICaptureSource {
+public:
+    ~ResilientCapture() override { Stop(); }
+
+    bool Start(int deviceIndex, int reqWidth, int reqHeight, int reqFps,
+               FrameCallback callback) override {
+        CaptureConfig cfg;
+        cfg.width = reqWidth;
+        cfg.height = reqHeight;
+        cfg.fps = reqFps;
+        return Start(deviceIndex, cfg, std::move(callback));
+    }
+
+    bool Start(int deviceIndex, const CaptureConfig& cfg, FrameCallback callback) override {
+        Stop();
+        lastIndex_ = deviceIndex;
+        lastCfg_ = cfg;
+        lastCb_ = std::move(callback);
+        lastError_.clear();
+        targetName_.clear();
+        std::vector<std::string> mfNames;
+        if (MfCapture::EnumerateDevices(mfNames) > 0 && deviceIndex >= 0 &&
+            deviceIndex < (int)mfNames.size()) {
+            targetName_ = mfNames[(size_t)deviceIndex];
+        }
+        active_.reset(new MfCapture());
+        return active_->Start(deviceIndex, cfg, lastCb_);
+    }
+
+    bool WaitReady(int timeoutMs) override {
+        if (!active_) return false;
+        if (active_->WaitReady(timeoutMs)) return true;
+
+        const std::string mfErr = active_->LastError();
+        if (targetName_.empty()) targetName_ = active_->DeviceName();
+        active_->Stop();
+        active_.reset();
+
+        Logf("[CAM] MF failed for '%s' (%s); trying DirectShow fallback...",
+             targetName_.c_str(), mfErr.c_str());
+
+        std::vector<std::string> dsNames;
+        DShowCapture::EnumerateDevices(dsNames);
+        int dsIdx = -1;
+        if (!targetName_.empty()) {
+            for (int i = 0; i < (int)dsNames.size(); ++i) {
+                if (dsNames[(size_t)i] == targetName_) {
+                    dsIdx = i;
+                    break;
+                }
+            }
+            if (dsIdx < 0) {
+                for (int i = 0; i < (int)dsNames.size(); ++i) {
+                    if (dsNames[(size_t)i].find(targetName_) != std::string::npos ||
+                        targetName_.find(dsNames[(size_t)i]) != std::string::npos) {
+                        dsIdx = i;
+                        break;
+                    }
+                }
+            }
+        }
+        if (dsIdx < 0 && lastIndex_ >= 0 && lastIndex_ < (int)dsNames.size()) {
+            dsIdx = lastIndex_;
+        }
+
+        if (dsIdx >= 0) {
+            std::unique_ptr<DShowCapture> ds(new DShowCapture());
+            if (ds->Start(dsIdx, lastCfg_, lastCb_) && ds->WaitReady(4500)) {
+                Logf("[CAM] DirectShow fallback succeeded: '%s' %dx%d",
+                     ds->DeviceName().c_str(), ds->Width(), ds->Height());
+                active_ = std::move(ds);
+                return true;
+            }
+            const std::string dsErr = ds->LastError();
+            ds->Stop();
+            lastError_ = "MF(" + mfErr + ") | DShow(" + dsErr + ")";
+            Logf("[CAM] DirectShow fallback also failed: %s", dsErr.c_str());
+        } else {
+            lastError_ = "MF(" + mfErr + ") | DShow(device not found)";
+        }
+        return false;
+    }
+
+    void Stop() override {
+        if (active_) {
+            active_->Stop();
+            active_.reset();
+        }
+    }
+
+    int Width() const override { return active_ ? active_->Width() : 0; }
+    int Height() const override { return active_ ? active_->Height() : 0; }
+    const std::string& DeviceName() const override {
+        return active_ ? active_->DeviceName() : targetName_;
+    }
+    const std::string& LastError() const override {
+        if (active_ && !active_->LastError().empty()) return active_->LastError();
+        return lastError_;
+    }
+    bool IsStreaming() const override { return active_ && active_->IsStreaming(); }
+    CameraProps* Props() override { return active_ ? active_->Props() : nullptr; }
+    const AppliedCapture& Applied() const override {
+        if (active_) return active_->Applied();
+        static const AppliedCapture kNone;
+        return kNone;
+    }
+    int EnumerateFormats(std::vector<NativeFormat>& out) const override {
+        return active_ ? active_->EnumerateFormats(out) : 0;
+    }
+
+private:
+    std::unique_ptr<ICaptureSource> active_;
+    int lastIndex_ = 0;
+    CaptureConfig lastCfg_;
+    FrameCallback lastCb_;
+    std::string targetName_;
+    std::string lastError_;
+};
+
+std::string FriendlyCameraErrorZh(const std::string& rawErr) {
+    if (rawErr.find("0x80070005") != std::string::npos) {
+        return "权限被拒：请检查系统「相机隐私」或安全软件拦截 (0x80070005)";
+    }
+    if (rawErr.find("0xC00D3704") != std::string::npos ||
+        rawErr.find("0xC00D3E8E") != std::string::npos ||
+        rawErr.find("0x8007001F") != std::string::npos) {
+        return "设备被占用或 USB 供电不足，建议换主板后置 USB 口";
+    }
+    if (rawErr.empty()) return "无法读取摄像头画面（可能被其他程序占用）";
+    std::string shortErr = rawErr;
+    if (shortErr.size() > 54) shortErr = shortErr.substr(0, 52) + "..";
+    return "读帧失败：" + shortErr;
+}
+
 std::unique_ptr<ICaptureSource> CreateCaptureSource() {
     if (UseDShow()) return std::unique_ptr<ICaptureSource>(new DShowCapture());
-    return std::unique_ptr<ICaptureSource>(new MfCapture());
+    return std::unique_ptr<ICaptureSource>(new ResilientCapture());
 }
 
 int EnumerateCaptureDevices(std::vector<std::string>& names) {
@@ -3197,6 +3335,7 @@ int main(int argc, char** argv) {
         activeCameraName.clear();
         ui.cameraAdded = false;
         ui.cameraReconnecting = false;
+        ui.cameraError.clear();
         ui.deviceIndex = -1;
         ui.captureAlive = false;
         ui.props = nullptr;
@@ -3232,12 +3371,14 @@ int main(int argc, char** argv) {
         splitW = splitH = 0;
 
         capture.Start(idx, g_capCfg, frameCallback);
-        if (!capture.WaitReady(10000)) {
-            Logf("[ERR] camera attach failed: %s", capture.LastError().c_str());
+        if (!capture.WaitReady(14000)) {
+            const std::string rawErr = capture.LastError();
+            Logf("[ERR] camera attach failed: %s", rawErr.c_str());
             if (!ui.cameraReconnecting) {
                 detachCameraNow(true);
-                ui.toastText = "无法打开摄像头（可能被其他程序占用）";
-                ui.toastUntilMs = NowMs() + 3200.0;
+                ui.cameraError = FriendlyCameraErrorZh(rawErr);
+                ui.toastText = ui.cameraError;
+                ui.toastUntilMs = NowMs() + 4000.0;
             }
             return false;
         }
@@ -3250,6 +3391,7 @@ int main(int argc, char** argv) {
         cameraAttachedAtMs = NowMs();
         ui.cameraAdded = true;
         ui.cameraReconnecting = false;
+        ui.cameraError.clear();
         ui.deviceIndex = idx;
         ui.captureAlive = true;
         ui.props = capture.Props();
@@ -3351,12 +3493,16 @@ int main(int argc, char** argv) {
             attachCameraNow(ui.deviceIndex, true);
         }
 
-        // ---- USB camera auto-reconnect (every 2s if physical device dropped) ----
+        // ---- USB camera auto-reconnect (every 2.5s if physical device dropped) ----
         if (ui.cameraAdded && !capture.IsStreaming()) {
+            if (!ui.cameraReconnecting) {
+                Logf("[CAM] stream interrupted for '%s': %s", activeCameraName.c_str(),
+                     capture.LastError().c_str());
+            }
             ui.cameraReconnecting = true;
             const double nowR = NowMs();
             if (nowR >= nextReconnectMs) {
-                nextReconnectMs = nowR + 2000.0;
+                nextReconnectMs = nowR + 2500.0;
                 EnumerateCaptureDevices(devices);
                 ui.devices = devices;
                 int foundIdx = -1;

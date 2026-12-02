@@ -1012,8 +1012,9 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         // Standby canvas: camera is NOT auto-invoked on startup or in new default scenes.
         const float cx = (canvasX0 + canvasX1) * 0.5f;
         const float cy = (canvasY0 + canvasY1) * 0.5f;
-        const float cardW = bwmin(340.0f * S, bwmax(220.0f * S, (canvasX1 - canvasX0) - 48.0f * S));
-        const float cardH = ui.cameraAdded ? 128.0f * S : 176.0f * S;
+        const bool hasErr = !ui.cameraAdded && !ui.cameraError.empty();
+        const float cardW = bwmin(380.0f * S, bwmax(240.0f * S, (canvasX1 - canvasX0) - 48.0f * S));
+        const float cardH = ui.cameraAdded ? 128.0f * S : (hasErr ? 204.0f * S : 176.0f * S);
         const ImVec2 cMin(cx - cardW * 0.5f, cy - cardH * 0.5f);
         const ImVec2 cMax(cx + cardW * 0.5f, cy + cardH * 0.5f);
         dl->AddRectFilled(cMin, cMax, IM_COL32(28, 32, 41, 235), 14.0f * S);
@@ -1031,18 +1032,29 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
 
         const std::string curScene = ui.activeUserPreset.empty() ? "场景1" : ui.activeUserPreset;
         if (!ui.cameraAdded) {
-            const char* title = "当前场景未添加摄像头";
-            const float tw =
-                fontBody_ ? fontBody_->CalcTextSizeA(15.5f * S, 10000.0f, 0.0f, title).x : 160.0f;
+            const char* title = hasErr ? "摄像头打开失败" : "当前场景未添加摄像头";
+            const float tw = measureSize(fontBody_, 15.5f * S, title).x;
             dl->AddText(fontBody_, 15.5f * S, ImVec2(cx - tw * 0.5f, cMin.y + 62.0f * S),
-                        IM_COL32(245, 247, 252, 245), title);
+                        hasErr ? IM_COL32(252, 165, 165, 250) : IM_COL32(245, 247, 252, 245),
+                        title);
 
-            std::string sub = "请自主选择摄像头加入「" + curScene + "」";
-            const float sw =
-                fontSmall_ ? fontSmall_->CalcTextSizeA(12.0f * S, 10000.0f, 0.0f, sub.c_str()).x
-                           : 180.0f;
-            dl->AddText(fontSmall_, 12.0f * S, ImVec2(cx - sw * 0.5f, cMin.y + 88.0f * S),
-                        IM_COL32(168, 177, 194, 235), sub.c_str());
+            std::string sub = hasErr ? ui.cameraError
+                                     : ("请自主选择摄像头加入「" + curScene + "」");
+            const float sw = measureSize(fontSmall_, 12.0f * S, sub.c_str()).x;
+            dl->PushClipRect(ImVec2(cMin.x + 14.0f * S, cMin.y + 84.0f * S),
+                             ImVec2(cMax.x - 14.0f * S, cMin.y + 132.0f * S), true);
+            dl->AddText(fontSmall_, 12.0f * S,
+                        ImVec2(bwmax(cMin.x + 16.0f * S, cx - sw * 0.5f), cMin.y + 88.0f * S),
+                        hasErr ? IM_COL32(253, 224, 71, 235) : IM_COL32(168, 177, 194, 235),
+                        sub.c_str());
+            if (hasErr) {
+                const char* logHint = "请检查占用/USB口，详细原因见 logs\\beauty_vcam.log";
+                const float lhw = measureSize(fontSmall_, 11.0f * S, logHint).x;
+                dl->AddText(fontSmall_, 11.0f * S,
+                            ImVec2(bwmax(cMin.x + 16.0f * S, cx - lhw * 0.5f), cMin.y + 110.0f * S),
+                            IM_COL32(148, 163, 184, 225), logHint);
+            }
+            dl->PopClipRect();
 
             const float bw = 166.0f * S;
             const float bh = 36.0f * S;

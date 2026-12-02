@@ -14,8 +14,11 @@
 #include <shlwapi.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
+
+#include "log.h"
 
 namespace {
 
@@ -109,11 +112,24 @@ int FormatRank(CaptureFormat f) {
     }
 }
 
+// Alternate rank when MJPEG decoder MFT is broken/missing on the host PC.
+int FormatRankRawFirst(CaptureFormat f) {
+    switch (f) {
+        case CaptureFormat::Nv12: return 0;
+        case CaptureFormat::Yuy2: return 1;
+        case CaptureFormat::Rgb32: return 2;
+        case CaptureFormat::Mjpeg: return 3;
+        default: return 4;
+    }
+}
+
 struct NativeEntry {
     IMFMediaType* type = nullptr;
     int width = 0;
     int height = 0;
     int fps = 0;
+    UINT32 fpsNum = 0;
+    UINT32 fpsDen = 1;
     CaptureFormat format = CaptureFormat::Auto;
 };
 
@@ -132,6 +148,8 @@ int ReadNativeEntries(IMFSourceReader* reader, std::vector<NativeEntry>& out) {
         MFGetAttributeRatio(t, MF_MT_FRAME_RATE, &num, &den);
         e.width = (int)w;
         e.height = (int)h;
+        e.fpsNum = num;
+        e.fpsDen = den ? den : 1;
         e.fps = (den != 0) ? (int)(num / den) : 0;
         out.push_back(e);
     }
@@ -238,7 +256,7 @@ CaptureConfig MfCapture::Recommend(const std::vector<NativeFormat>& formats) {
 }
 
 bool MfCapture::ApplyCaptureConfig(IMFSourceReader* reader, const CaptureConfig& cfg,
-                                   std::string& why) {
+                                   bool preferUncompressed, std::string& why) {
     const DWORD stream = (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM;
 
     IMFSourceReaderEx* readerEx = nullptr;
@@ -260,14 +278,19 @@ bool MfCapture::ApplyCaptureConfig(IMFSourceReader* reader, const CaptureConfig&
         for (int i = 0; i < (int)entries.size(); ++i) {
             const NativeEntry& e = entries[i];
             if (e.format == CaptureFormat::Auto) continue;
-            if (honourFormat && cfg.format != CaptureFormat::Auto && e.format != cfg.format) continue;
+            if (preferUncompressed && e.format == CaptureFormat::Mjpeg && honourFormat) continue;
+            if (!preferUncompressed && honourFormat && cfg.format != CaptureFormat::Auto &&
+                e.format != cfg.format)
+                continue;
 
             long long score = 0;
             if (e.width == cfg.width && e.height == cfg.height) score += 1000000;
+            else if (e.width <= cfg.width && e.height <= cfg.height) score += 200000;
             if (e.fps == cfg.fps) score += 100000;
             else if (e.fps > cfg.fps) score += 50000;
             else score += e.fps * 100;
-            score += (10 - FormatRank(e.format)) * 1000;
+            const int rk = preferUncompressed ? FormatRankRawFirst(e.format) : FormatRank(e.format);
+            score += (10 - rk) * 1000;
             score += ((long long)e.width * e.height) / 1000;
             if (score > bestScore) {
                 bestScore = score;
@@ -339,16 +362,28 @@ bool MfCapture::ApplyCaptureConfig(IMFSourceReader* reader, const CaptureConfig&
     native->Release();
     readerEx->Release();
 
-    // Ask for RGB32 at the native size; the reader inserts the decoder/converters.
+    // Ask for RGB32 at the native size; preserve the camera's exact native frame rate
+    // (avoiding fractional-rate mismatches like 30000/1001 on Logitech UVC cameras).
     IMFMediaType* out = nullptr;
     MFCreateMediaType(&out);
     out->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     out->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
     MFSetAttributeSize(out, MF_MT_FRAME_SIZE, (UINT32)sel.width, (UINT32)sel.height);
-    MFSetAttributeRatio(out, MF_MT_FRAME_RATE, (UINT32)cfg.fps, 1);
+    if (sel.fpsNum > 0 && sel.fpsDen > 0) {
+        MFSetAttributeRatio(out, MF_MT_FRAME_RATE, sel.fpsNum, sel.fpsDen);
+    }
     MFSetAttributeRatio(out, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
     hr = reader->SetCurrentMediaType(stream, nullptr, out);
     out->Release();
+    if (FAILED(hr)) {
+        // Retry with minimal RGB32 output type (let MF infer frame size & rate from native type).
+        IMFMediaType* outMin = nullptr;
+        MFCreateMediaType(&outMin);
+        outMin->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        outMin->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+        hr = reader->SetCurrentMediaType(stream, nullptr, outMin);
+        outMin->Release();
+    }
     if (FAILED(hr)) {
         ReleaseNativeEntries(entries);
         why = "SetCurrentMediaType(RGB32) failed " + HrToText(hr);
@@ -439,6 +474,86 @@ void MfCapture::Stop() {
     if (thread_.joinable()) thread_.join();
 }
 
+void MfCapture::RefreshCurrentFormat(IMFSourceReader* reader) {
+    if (!reader) return;
+    IMFMediaType* current = nullptr;
+    if (SUCCEEDED(reader->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &current)) &&
+        current) {
+        UINT32 w = 0, h = 0;
+        MFGetAttributeSize(current, MF_MT_FRAME_SIZE, &w, &h);
+        UINT32 stride = 0;
+        if (FAILED(current->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride))) {
+            stride = w * 4;
+        }
+        int s = static_cast<int>(static_cast<INT32>(stride));
+        if (s == 0 && w > 0) s = static_cast<int>(w * 4);
+        if (w > 0 && h > 0) {
+            curStride_ = s;
+            width_.store(static_cast<int>(w));
+            height_.store(static_cast<int>(h));
+        }
+        current->Release();
+    }
+}
+
+bool MfCapture::DeliverSample(IMFSample* sample, long long timestamp) {
+    if (!sample) return false;
+    IMFMediaBuffer* buffer = nullptr;
+    if (FAILED(sample->ConvertToContiguousBuffer(&buffer)) || !buffer) return false;
+
+    BYTE* ptr = nullptr;
+    DWORD maxLen = 0, curLen = 0;
+    bool delivered = false;
+    if (SUCCEEDED(buffer->Lock(&ptr, &maxLen, &curLen)) && ptr && curLen > 0) {
+        const int w = width_.load();
+        const int h = height_.load();
+        int srcStride = curStride_;
+        if (srcStride == 0) srcStride = w * 4;
+        const int absStride = srcStride >= 0 ? srcStride : -srcStride;
+        const size_t minNeeded =
+            (w > 0 && h > 0 && absStride >= w * 4)
+                ? ((size_t)(h - 1) * (size_t)absStride + (size_t)w * 4)
+                : 0;
+
+        if (w > 0 && h > 0 && minNeeded > 0 && (size_t)curLen >= minNeeded) {
+            Frame frame;
+            const bool captureOnly = getenv("BEAUTY_VCAM_CAPTURE_ONLY") != nullptr;
+            if (captureOnly) {
+                frame.width = w;
+                frame.height = h;
+                frame.stride = w * 4;
+            } else {
+                frame.Allocate(w, h, PixelFormat::BGRA);
+            }
+
+            if (!captureOnly) {
+                const uint8_t* src = ptr;
+                if (srcStride > 0) {
+                    for (int y = 0; y < h; ++y) {
+                        std::memcpy(frame.data.data() + (size_t)y * frame.stride,
+                                    src + (size_t)y * srcStride, (size_t)frame.stride);
+                    }
+                } else {
+                    for (int y = 0; y < h; ++y) {
+                        std::memcpy(frame.data.data() + (size_t)y * frame.stride,
+                                    src + (size_t)(h - 1 - y) * absStride, (size_t)frame.stride);
+                    }
+                }
+            }
+
+            frame.timestampNs = timestamp * 100;
+            frame.captureTickMs = GetTickCount64();
+            buffer->Unlock();
+            if (callback_) callback_(frame);
+            delivered = true;
+        } else {
+            buffer->Unlock();
+        }
+    }
+    buffer->Release();
+    return delivered;
+}
+
 void MfCapture::ThreadMain() {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     bool needUninit = SUCCEEDED(hr);
@@ -453,22 +568,109 @@ void MfCapture::ThreadMain() {
         return;
     }
 
-    if (OpenInternal()) {
+    // Cross-PC compatibility ladder:
+    // Many classroom/office PCs (especially with Logitech C930c MJPEG 1080p) accept
+    // SetCurrentMediaType(RGB32) with hardware transforms enabled, then fail on the
+    // very first ReadSample(). Probe until the FIRST real frame arrives and step
+    // down automatically to software VP / FrameServer default / 720p / uncompressed.
+    const OpenProfile profiles[] = {
+        {"mf-hw-native",      true,  true,  true,  false, false, 0,    0},
+        {"mf-sw-vp-native",   false, false, true,  false, false, 0,    0},
+        {"mf-sw-default-req", false, false, false, false, false, 0,    0},
+        {"mf-sw-720p-auto",   false, false, true,  false, false, 1280, 720},
+        {"mf-sw-720p-raw",    false, false, true,  true,  false, 1280, 720},
+        {"mf-sw-any-default", false, false, false, false, true,  0,    0},
+    };
+
+    bool openedAndVerified = false;
+    std::string firstFailure;
+    DWORD streamIndex = static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+
+    for (const OpenProfile& prof : profiles) {
+        if (!running_.load()) break;
+        if (prof.overrideW == 1280 && prof.overrideH == 720 && !prof.preferUncompressed &&
+            cfg_.width == 1280 && cfg_.height == 720) {
+            continue;
+        }
+
+        if (!OpenInternal(prof)) {
+            if (firstFailure.empty()) firstFailure = lastError_;
+            Logf("[CAM][MF] profile '%s' open failed: %s", prof.name, lastError_.c_str());
+            CloseInternal();
+            Sleep(50);
+            continue;
+        }
+
+        // Verify that ReadSample actually delivers a real frame before signalling ready.
+        bool gotFirstFrame = false;
+        const auto probeStart = std::chrono::steady_clock::now();
+        for (int attempt = 0; attempt < 24 && running_.load(); ++attempt) {
+            DWORD flags = 0;
+            LONGLONG timestamp = 0;
+            IMFSample* sample = nullptr;
+            hr = reader_->ReadSample(streamIndex, 0, nullptr, &flags, &timestamp, &sample);
+            if (FAILED(hr)) {
+                SetError(std::string(prof.name) + " ReadSample failed " + HrToText(hr));
+                if (firstFailure.empty()) firstFailure = lastError_;
+                Logf("[CAM][MF] profile '%s' first-frame error: %s (flags=0x%lX)", prof.name,
+                     HrToText(hr).c_str(), (unsigned long)flags);
+                break;
+            }
+            if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+                RefreshCurrentFormat(reader_);
+            }
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+                SetError(std::string(prof.name) + " end of stream on first frame");
+                if (firstFailure.empty()) firstFailure = lastError_;
+                Logf("[CAM][MF] profile '%s' EOS on first frame", prof.name);
+                if (sample) sample->Release();
+                break;
+            }
+            if (sample) {
+                const bool ok = DeliverSample(sample, timestamp);
+                sample->Release();
+                if (ok) {
+                    gotFirstFrame = true;
+                    break;
+                }
+            }
+            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now() - probeStart)
+                                       .count();
+            if (elapsedMs > 2000) {
+                SetError(std::string(prof.name) + " first frame timeout");
+                if (firstFailure.empty()) firstFailure = lastError_;
+                Logf("[CAM][MF] profile '%s' first frame timeout (%lld ms)", prof.name, elapsedMs);
+                break;
+            }
+        }
+
+        if (gotFirstFrame) {
+            openedAndVerified = true;
+            Logf("[CAM][MF] streaming via '%s' %dx%d (%s)", prof.name, width_.load(),
+                 height_.load(), applied_.note.c_str());
+            break;
+        }
+
+        CloseInternal();
+        Sleep(60);
+    }
+
+    if (openedAndVerified) {
         streaming_.store(true);
         ready_.store(true);
         readyCv_.notify_all();
     } else {
+        if (lastError_.empty() && !firstFailure.empty()) SetError(firstFailure);
         openFailed_.store(true);
         readyCv_.notify_all();
         streaming_.store(false);
-    CloseInternal();
+        CloseInternal();
         if (needUninit) CoUninitialize();
         return;
     }
 
     IMFSourceReader* reader = reader_;
-    DWORD streamIndex = static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
-
     while (running_.load()) {
         DWORD flags = 0;
         LONGLONG timestamp = 0;
@@ -477,65 +679,23 @@ void MfCapture::ThreadMain() {
         hr = reader->ReadSample(streamIndex, 0, nullptr, &flags, &timestamp, &sample);
         if (FAILED(hr)) {
             SetError("ReadSample failed " + HrToText(hr));
+            Logf("[CAM][MF] ReadSample stopped: %s", HrToText(hr).c_str());
             break;
+        }
+
+        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+            RefreshCurrentFormat(reader);
         }
 
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
             SetError("camera reported end of stream");
+            Logf("[CAM][MF] camera reported end of stream");
+            if (sample) sample->Release();
             break;
         }
 
         if (sample) {
-            IMFMediaBuffer* buffer = nullptr;
-            if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buffer))) {
-                BYTE* ptr = nullptr;
-                DWORD maxLen = 0, curLen = 0;
-                if (SUCCEEDED(buffer->Lock(&ptr, &maxLen, &curLen))) {
-                    Frame frame;
-                    const int w = width_.load();
-                    const int h = height_.load();
-                    const int srcStride = curStride_;
-
-                    // Diagnostic: measure MF delivery cadence without the per-frame
-                    // copy/allocation, to tell a camera problem from a copy problem.
-                    const bool captureOnly = getenv("BEAUTY_VCAM_CAPTURE_ONLY") != nullptr;
-                    if (captureOnly) {
-                        frame.width = w;
-                        frame.height = h;
-                        frame.stride = w * 4;
-                    } else {
-                        frame.Allocate(w, h, PixelFormat::BGRA);
-                    }
-
-                    if (captureOnly) {
-                        // no pixel copy
-                    } else if (srcStride > 0) {
-                        const uint8_t* src = ptr;
-                        for (int y = 0; y < h; ++y) {
-                            std::memcpy(frame.data.data() + (size_t)y * frame.stride,
-                                        src + (size_t)y * srcStride,
-                                        (size_t)frame.stride);
-                        }
-                    } else {
-                        // bottom-up buffer: flip while copying
-                        const uint8_t* src = ptr;
-                        const int absStride = -srcStride;
-                        for (int y = 0; y < h; ++y) {
-                            std::memcpy(frame.data.data() + (size_t)y * frame.stride,
-                                        src + (size_t)(h - 1 - y) * absStride,
-                                        (size_t)frame.stride);
-                        }
-                    }
-
-                    frame.timestampNs = timestamp * 100;
-                    frame.captureTickMs = GetTickCount64();
-
-                    buffer->Unlock();
-
-                    if (callback_) callback_(frame);
-                }
-                buffer->Release();
-            }
+            DeliverSample(sample, timestamp);
             sample->Release();
         }
     }
@@ -549,7 +709,7 @@ void MfCapture::ThreadMain() {
     if (needUninit) CoUninitialize();
 }
 
-bool MfCapture::OpenInternal() {
+bool MfCapture::OpenInternal(const OpenProfile& prof) {
     IMFAttributes* attrs = nullptr;
     HRESULT hr = MFCreateAttributes(&attrs, 2);
     if (FAILED(hr)) {
@@ -619,8 +779,13 @@ bool MfCapture::OpenInternal() {
     IMFAttributes* readerAttrs = nullptr;
     MFCreateAttributes(&readerAttrs, 2);
     if (readerAttrs) {
-        readerAttrs->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
-        readerAttrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+        if (prof.advancedVp) {
+            readerAttrs->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
+        } else {
+            readerAttrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+        }
+        readerAttrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+                               prof.hwTransforms ? TRUE : FALSE);
     }
 
     hr = MFCreateSourceReaderFromMediaSource(source_, readerAttrs, &reader_);
@@ -636,79 +801,74 @@ bool MfCapture::OpenInternal() {
         reader_->SetStreamSelection((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
     }
 
-    // 2B: select the native type first (MJPEG 1080p, NV12, ...) and only then
-    // ask the reader for RGB32 at that size. Everything below is the V1
-    // behaviour, kept as a fallback so a picky driver can never stop the app
-    // from opening the camera.
+    CaptureConfig effCfg = cfg_;
+    if (prof.overrideW > 0 && prof.overrideH > 0) {
+        effCfg.width = prof.overrideW;
+        effCfg.height = prof.overrideH;
+    }
+
     std::string applyWhy;
-    // Escape hatch: forcing a native type is not smooth on every UVC stack
-    // (this HP camera delivers MJPEG in bursts when the type is pinned), so the
-    // behaviour can be disabled for A/B testing without a rebuild.
-    const bool skipNativeType = getenv("BEAUTY_VCAM_NO_NATIVE_TYPE") != nullptr;
-    if (skipNativeType) applyWhy = "native type selection disabled by environment";
-    if (skipNativeType || !ApplyCaptureConfig(reader_, cfg_, applyWhy)) {
-        printf("[CAM][WARN] native type selection failed (%s); using legacy RGB32 request\n",
-               applyWhy.c_str());
-        fflush(stdout);
+    const bool skipNativeType =
+        !prof.useNativeType || (getenv("BEAUTY_VCAM_NO_NATIVE_TYPE") != nullptr);
+    if (skipNativeType) applyWhy = prof.name;
+    if (skipNativeType || !ApplyCaptureConfig(reader_, effCfg, prof.preferUncompressed, applyWhy)) {
         applied_ = AppliedCapture{};
-        applied_.note = "legacy: " + applyWhy;
+        applied_.note = std::string(prof.name) + ": " + applyWhy;
 
-        IMFMediaType* type = nullptr;
-        MFCreateMediaType(&type);
-        type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-        MFSetAttributeSize(type, MF_MT_FRAME_SIZE, reqWidth_, reqHeight_);
-        MFSetAttributeRatio(type, MF_MT_FRAME_RATE, reqFps_, 1);
-        MFSetAttributeRatio(type, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-
-        hr = reader_->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, type);
-        type->Release();
+        hr = E_FAIL;
+        if (!prof.acceptDefaultSize) {
+            IMFMediaType* type = nullptr;
+            MFCreateMediaType(&type);
+            type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+            MFSetAttributeSize(type, MF_MT_FRAME_SIZE, effCfg.width, effCfg.height);
+            MFSetAttributeRatio(type, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+            hr = reader_->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr,
+                                              type);
+            type->Release();
+        }
 
         if (FAILED(hr)) {
-            // Fall back to whatever the camera prefers; the reader still converts to RGB32.
+            // Minimal RGB32 subtype request: accept camera's native size & fps.
+            IMFMediaType* typeMin = nullptr;
+            MFCreateMediaType(&typeMin);
+            typeMin->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            typeMin->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+            hr = reader_->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr,
+                                              typeMin);
+            typeMin->Release();
+        }
+
+        if (FAILED(hr)) {
             IMFMediaType* native = nullptr;
             if (SUCCEEDED(reader_->GetNativeMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0,
                                                       &native))) {
                 native->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-                hr = reader_->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr,
-                                                  native);
+                hr = reader_->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                                                  nullptr, native);
                 native->Release();
             }
             if (FAILED(hr)) {
-                SetError("camera rejected RGB32 output " + HrToText(hr));
+                SetError(std::string(prof.name) + " rejected RGB32 output " + HrToText(hr));
                 return false;
             }
         }
-    }
-
-    IMFMediaType* current = nullptr;
-    if (SUCCEEDED(reader_->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &current))) {
-        UINT32 w = 0, h = 0;
-        MFGetAttributeSize(current, MF_MT_FRAME_SIZE, &w, &h);
-        UINT32 stride = 0;
-        if (FAILED(current->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride))) {
-            stride = w * 4;
-        }
-        curStride_ = static_cast<int>(static_cast<INT32>(stride));
-        if (curStride_ == 0) curStride_ = static_cast<int>(w * 4);
-
-        width_.store(static_cast<int>(w));
-        height_.store(static_cast<int>(h));
-        current->Release();
     } else {
-        width_.store(reqWidth_);
-        height_.store(reqHeight_);
-        curStride_ = reqWidth_ * 4;
+        applied_.note = std::string(prof.name) + " " + applied_.note;
     }
+
+    width_.store(effCfg.width);
+    height_.store(effCfg.height);
+    curStride_ = effCfg.width * 4;
+    RefreshCurrentFormat(reader_);
 
     if (applied_.width == 0) {
-        // legacy path: report what actually got opened
         applied_.width = width_.load();
         applied_.height = height_.load();
-        applied_.fpsNum = reqFps_;
+        applied_.fpsNum = effCfg.fps;
         applied_.fpsDen = 1;
         applied_.format = CaptureFormat::Rgb32;
-        applied_.note = "legacy RGB32 request";
+        if (applied_.note.empty()) applied_.note = prof.name;
     }
 
     return true;

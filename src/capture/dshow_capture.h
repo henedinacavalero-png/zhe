@@ -34,6 +34,7 @@ public:
     int Height() const override;
     const std::string& DeviceName() const override;
     const std::string& LastError() const override;
+    bool IsStreaming() const override;
     CameraProps* Props() override;
     const AppliedCapture& Applied() const override;
     int EnumerateFormats(std::vector<NativeFormat>& out) const override;

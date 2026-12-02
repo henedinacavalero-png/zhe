@@ -14,6 +14,7 @@
 #include "capture/icapture_source.h"
 
 struct IMFMediaType;
+struct IMFSample;
 
 struct IMFSourceReader;
 struct IMFMediaSource;
@@ -49,14 +50,28 @@ public:
     static CaptureConfig Recommend(const std::vector<NativeFormat>& formats);
 
 private:
+    struct OpenProfile {
+        const char* name = "";
+        bool hwTransforms = true;
+        bool advancedVp = true;
+        bool useNativeType = true;
+        bool preferUncompressed = false;
+        bool acceptDefaultSize = false;
+        int overrideW = 0;
+        int overrideH = 0;
+    };
+
     void ThreadMain();
-    bool OpenInternal();
+    bool OpenInternal(const OpenProfile& prof);
     void CloseInternal();
     void SetError(const std::string& msg);
+    void RefreshCurrentFormat(IMFSourceReader* reader);
+    bool DeliverSample(IMFSample* sample, long long timestamp);
 
     // Picks the native media type matching cfg (with a documented fallback
     // chain) and configures the reader for RGB32 output at that size.
-    bool ApplyCaptureConfig(IMFSourceReader* reader, const CaptureConfig& cfg, std::string& why);
+    bool ApplyCaptureConfig(IMFSourceReader* reader, const CaptureConfig& cfg,
+                            bool preferUncompressed, std::string& why);
 
     std::thread             thread_;
     std::atomic<bool>       running_{false};
