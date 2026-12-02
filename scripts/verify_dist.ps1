@@ -75,6 +75,7 @@ $required = @(
     'models\face_detection_yunet_2023mar.onnx',
     'models\face_landmark_468.onnx',
     'models\selfie_segmentation_landscape.onnx',
+    'models\rvm_mobilenetv3_fp32.onnx',
     'config.json',
     'install.bat',
     'uninstall.bat',

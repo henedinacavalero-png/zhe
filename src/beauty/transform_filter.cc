@@ -26,6 +26,12 @@ const char* kTransformFragmentShader = R"(
     uniform int rotation;
     uniform float crop43;
     uniform float portrait916;
+    uniform float swapRB;
+
+    vec4 sampleIn(vec2 coord) {
+        vec4 s = texture2D(inputImageTexture, coord);
+        return (swapRB > 0.5) ? s.bgra : s;
+    }
 
     void main() {
         vec2 outUv = textureCoordinate;
@@ -46,7 +52,7 @@ const char* kTransformFragmentShader = R"(
 
         // Fast exact identity passthrough when no transform is active.
         if (zoom <= 1.001 && mirror < 0.5 && flipV < 0.5 && rotation == 0) {
-            gl_FragColor = texture2D(inputImageTexture, outUv);
+            gl_FragColor = sampleIn(outUv);
             return;
         }
 
@@ -84,7 +90,7 @@ const char* kTransformFragmentShader = R"(
             }
         }
 
-        gl_FragColor = texture2D(inputImageTexture, clamp(uv, vec2(0.0), vec2(1.0)));
+        gl_FragColor = sampleIn(clamp(uv, vec2(0.0), vec2(1.0)));
     }
 )";
 
@@ -132,7 +138,8 @@ void TransformFilter::SetParams(const TransformParams& p) {
     const bool changed = !uploaded_ || Diff(p.zoom, params_.zoom) || Diff(p.panX, params_.panX) ||
                          Diff(p.panY, params_.panY) || p.mirror != params_.mirror ||
                          p.flipV != params_.flipV || p.rotation != params_.rotation ||
-                         p.crop43 != params_.crop43 || p.portrait916 != params_.portrait916;
+                         p.crop43 != params_.crop43 || p.portrait916 != params_.portrait916 ||
+                         p.swapRB != params_.swapRB;
     if (!changed) return;
 
     params_ = p;
@@ -149,6 +156,7 @@ void TransformFilter::SetParams(const TransformParams& p) {
         prog->SetUniformValue("rotation", params_.rotation & 3);
         prog->SetUniformValue("crop43", params_.crop43 ? 1.0f : 0.0f);
         prog->SetUniformValue("portrait916", params_.portrait916 ? 1.0f : 0.0f);
+        prog->SetUniformValue("swapRB", params_.swapRB ? 1.0f : 0.0f);
     });
 }
 

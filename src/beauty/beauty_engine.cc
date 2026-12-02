@@ -108,6 +108,8 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
     if (!chromaOk) Logf("[ENGINE] chroma key filter unavailable");
     const bool warpOk = warp_.Init();
     if (!warpOk) Logf("[ENGINE] face warp filter unavailable");
+    const bool freqSkinOk = freqSkin_.Init();
+    if (!freqSkinOk) Logf("[ENGINE] frequency-separation skin filter unavailable, falling back to BeautyFace");
     const bool makeupOk = makeup_.Init();
     if (!makeupOk) Logf("[ENGINE] natural makeup filter unavailable");
     const bool colorOk = color_.Init();
@@ -126,9 +128,11 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
         lipstick_ = gpupixel::LipstickFilter::Create();
         blusher_ = gpupixel::BlusherFilter::Create();
     }
-    // Head of the skin chain (after optional TransformFilter & FaceWarpFilter).
+    // Head of the skin chain: prefer single-pass GPU Frequency Separation skin
+    // filter (saves 3 GPUPixel blur FBO passes & keeps real skin micro-texture).
     std::shared_ptr<gpupixel::Filter> head = beauty_;
     std::shared_ptr<gpupixel::Filter> tail = beauty_;
+    freqSkinActive_ = false;
     if (reshape_ && lipstick_ && blusher_) {
         reshape_->AddSink(beauty_);
         beauty_->AddSink(lipstick_);
@@ -139,6 +143,12 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
         reshape_.reset();
         lipstick_.reset();
         blusher_.reset();
+        if (freqSkinOk && freqSkin_.Shared()) {
+            head = freqSkin_.Shared();
+            tail = freqSkin_.Shared();
+            freqSkinActive_ = true;
+            Logf("[ENGINE] Frequency Separation skin engine active (single-pass GPU)");
+        }
     }
     if (warpOk && warp_.Shared()) {
         warp_.Shared()->AddSink(head);
@@ -202,6 +212,7 @@ void BeautyEngine::Shutdown() {
     transform_.Shutdown();
     chroma_.Shutdown();
     warp_.Shutdown();
+    freqSkin_.Shutdown();
     makeup_.Shutdown();
     color_.Shutdown();
     animFx_.Shutdown();
@@ -210,6 +221,8 @@ void BeautyEngine::Shutdown() {
     brightness_.reset();
     sink_.reset();
     rgbaScratch_.clear();
+    portraitScratch_.clear();
+    freqSkinActive_ = false;
     inited_ = false;
     outputBuffer_ = nullptr;
     outputWidth_ = 0;
@@ -272,115 +285,119 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         toneStyleV = 0;
     }
 
-    // BGRA -> RGBA (GPUPixel expects RGBA), optional horizontal mirror.
-    // Ruddy runs inside ColorEffectFilter on the GPU when available, so normal
-    // presets stay on the 32-bit swizzle fast path instead of scalar CPU math.
-    const size_t needed = (size_t)in.width * in.height * 4;
-    if (rgbaScratch_.size() != needed) rgbaScratch_.resize(needed);
-
-    const int outStride = in.width * 4;
+    // Zero-copy GPU BGRA->RGBA fast path: when TransformFilter and ColorEffectFilter
+    // are both ready and input rows are tightly packed, hand the BGRA frame straight
+    // to OpenGL and let TransformFilter do `.bgra` swizzle at zero CPU cost (saves
+    // an 8.3 MB/frame read + write loop on every 1080p frame).
     const float ruddyMapped = MapRuddy(ruddy);
     const int ruddyFixed = color_.Ready() ? 0 : (int)(ruddyMapped * 256.0f);
-    // When TransformFilter is active it handles mirror on the GPU, so CPU
-    // conversion always stays on the fastest linear forward 32-bit swizzle.
-    const bool cpuMirror = params.mirror && !transform_.Ready();
-    auto swizzle32 = [](uint32_t p) -> uint32_t {
-        return ((p & 0x00FF0000u) >> 16) | (p & 0x0000FF00u) | ((p & 0x000000FFu) << 16) |
-               (p & 0xFF000000u);
-    };
-    if (ruddyFixed == 0) {
-        if (!cpuMirror) {
-            for (int y = 0; y < in.height; ++y) {
-                const uint8_t* s = in.data.data() + (size_t)y * in.stride;
-                uint8_t* d = rgbaScratch_.data() + (size_t)y * outStride;
-                int x = 0;
-                for (; x + 4 <= in.width; x += 4) {
-                    uint32_t p0, p1, p2, p3;
-                    std::memcpy(&p0, s + 0, 4);
-                    std::memcpy(&p1, s + 4, 4);
-                    std::memcpy(&p2, s + 8, 4);
-                    std::memcpy(&p3, s + 12, 4);
-                    const uint32_t q0 = swizzle32(p0);
-                    const uint32_t q1 = swizzle32(p1);
-                    const uint32_t q2 = swizzle32(p2);
-                    const uint32_t q3 = swizzle32(p3);
-                    std::memcpy(d + 0, &q0, 4);
-                    std::memcpy(d + 4, &q1, 4);
-                    std::memcpy(d + 8, &q2, 4);
-                    std::memcpy(d + 12, &q3, 4);
-                    s += 16;
-                    d += 16;
+    const bool useGpuSwizzle =
+        transform_.Ready() && (ruddyFixed == 0) && (in.stride == in.width * 4);
+
+    if (!useGpuSwizzle) {
+        const size_t needed = (size_t)in.width * in.height * 4;
+        if (rgbaScratch_.size() != needed) rgbaScratch_.resize(needed);
+
+        const int outStride = in.width * 4;
+        const bool cpuMirror = params.mirror && !transform_.Ready();
+        auto swizzle32 = [](uint32_t p) -> uint32_t {
+            return ((p & 0x00FF0000u) >> 16) | (p & 0x0000FF00u) | ((p & 0x000000FFu) << 16) |
+                   (p & 0xFF000000u);
+        };
+        if (ruddyFixed == 0) {
+            if (!cpuMirror) {
+                for (int y = 0; y < in.height; ++y) {
+                    const uint8_t* s = in.data.data() + (size_t)y * in.stride;
+                    uint8_t* d = rgbaScratch_.data() + (size_t)y * outStride;
+                    int x = 0;
+                    for (; x + 4 <= in.width; x += 4) {
+                        uint32_t p0, p1, p2, p3;
+                        std::memcpy(&p0, s + 0, 4);
+                        std::memcpy(&p1, s + 4, 4);
+                        std::memcpy(&p2, s + 8, 4);
+                        std::memcpy(&p3, s + 12, 4);
+                        const uint32_t q0 = swizzle32(p0);
+                        const uint32_t q1 = swizzle32(p1);
+                        const uint32_t q2 = swizzle32(p2);
+                        const uint32_t q3 = swizzle32(p3);
+                        std::memcpy(d + 0, &q0, 4);
+                        std::memcpy(d + 4, &q1, 4);
+                        std::memcpy(d + 8, &q2, 4);
+                        std::memcpy(d + 12, &q3, 4);
+                        s += 16;
+                        d += 16;
+                    }
+                    for (; x < in.width; ++x) {
+                        d[0] = s[2];
+                        d[1] = s[1];
+                        d[2] = s[0];
+                        d[3] = s[3];
+                        s += 4;
+                        d += 4;
+                    }
                 }
-                for (; x < in.width; ++x) {
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = s[3];
-                    s += 4;
-                    d += 4;
+            } else {
+                for (int y = 0; y < in.height; ++y) {
+                    const uint8_t* srcRow = in.data.data() + (size_t)y * in.stride;
+                    uint8_t* d = rgbaScratch_.data() + (size_t)y * outStride;
+                    int x = 0;
+                    for (; x + 4 <= in.width; x += 4) {
+                        const uint8_t* s = srcRow + (size_t)(in.width - x - 4) * 4;
+                        uint32_t p0, p1, p2, p3;
+                        std::memcpy(&p0, s + 12, 4);
+                        std::memcpy(&p1, s + 8, 4);
+                        std::memcpy(&p2, s + 4, 4);
+                        std::memcpy(&p3, s + 0, 4);
+                        const uint32_t q0 = swizzle32(p0);
+                        const uint32_t q1 = swizzle32(p1);
+                        const uint32_t q2 = swizzle32(p2);
+                        const uint32_t q3 = swizzle32(p3);
+                        std::memcpy(d + 0, &q0, 4);
+                        std::memcpy(d + 4, &q1, 4);
+                        std::memcpy(d + 8, &q2, 4);
+                        std::memcpy(d + 12, &q3, 4);
+                        d += 16;
+                    }
+                    for (; x < in.width; ++x) {
+                        const uint8_t* s = srcRow + (size_t)(in.width - 1 - x) * 4;
+                        d[0] = s[2];
+                        d[1] = s[1];
+                        d[2] = s[0];
+                        d[3] = s[3];
+                        d += 4;
+                    }
                 }
             }
         } else {
             for (int y = 0; y < in.height; ++y) {
                 const uint8_t* srcRow = in.data.data() + (size_t)y * in.stride;
-                uint8_t* d = rgbaScratch_.data() + (size_t)y * outStride;
-                int x = 0;
-                for (; x + 4 <= in.width; x += 4) {
-                    const uint8_t* s = srcRow + (size_t)(in.width - x - 4) * 4;
-                    uint32_t p0, p1, p2, p3;
-                    std::memcpy(&p0, s + 12, 4);
-                    std::memcpy(&p1, s + 8, 4);
-                    std::memcpy(&p2, s + 4, 4);
-                    std::memcpy(&p3, s + 0, 4);
-                    const uint32_t q0 = swizzle32(p0);
-                    const uint32_t q1 = swizzle32(p1);
-                    const uint32_t q2 = swizzle32(p2);
-                    const uint32_t q3 = swizzle32(p3);
-                    std::memcpy(d + 0, &q0, 4);
-                    std::memcpy(d + 4, &q1, 4);
-                    std::memcpy(d + 8, &q2, 4);
-                    std::memcpy(d + 12, &q3, 4);
-                    d += 16;
-                }
-                for (; x < in.width; ++x) {
-                    const uint8_t* s = srcRow + (size_t)(in.width - 1 - x) * 4;
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = s[3];
-                    d += 4;
-                }
-            }
-        }
-    } else {
-        for (int y = 0; y < in.height; ++y) {
-            const uint8_t* srcRow = in.data.data() + (size_t)y * in.stride;
-            uint8_t* dst = rgbaScratch_.data() + (size_t)y * outStride;
-            if (cpuMirror) {
-                for (int x = 0; x < in.width; ++x) {
-                    const uint8_t* s = srcRow + (size_t)(in.width - 1 - x) * 4;
-                    uint8_t* d = dst + (size_t)x * 4;
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = s[3];
-                    ApplyRuddy(d, ruddyFixed);
-                }
-            } else {
-                for (int x = 0; x < in.width; ++x) {
-                    const uint8_t* s = srcRow + (size_t)x * 4;
-                    uint8_t* d = dst + (size_t)x * 4;
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = s[3];
-                    ApplyRuddy(d, ruddyFixed);
+                uint8_t* dst = rgbaScratch_.data() + (size_t)y * outStride;
+                if (cpuMirror) {
+                    for (int x = 0; x < in.width; ++x) {
+                        const uint8_t* s = srcRow + (size_t)(in.width - 1 - x) * 4;
+                        uint8_t* d = dst + (size_t)x * 4;
+                        d[0] = s[2];
+                        d[1] = s[1];
+                        d[2] = s[0];
+                        d[3] = s[3];
+                        ApplyRuddy(d, ruddyFixed);
+                    }
+                } else {
+                    for (int x = 0; x < in.width; ++x) {
+                        const uint8_t* s = srcRow + (size_t)x * 4;
+                        uint8_t* d = dst + (size_t)x * 4;
+                        d[0] = s[2];
+                        d[1] = s[1];
+                        d[2] = s[0];
+                        d[3] = s[3];
+                        ApplyRuddy(d, ruddyFixed);
+                    }
                 }
             }
         }
     }
 
-    // Front framing pass (zoom / pan / mirror / flip / rotation / 4:3).
+    // Front framing pass (zoom / pan / mirror / flip / rotation / 4:3 / 9:16).
     // Kept active during `bypass` so "hold to compare" compares beauty ON vs OFF
     // at the exact same framing without violently jumping zoom/mirror.
     TransformParams tp;
@@ -392,6 +409,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     tp.rotation = params.rotation & 3;
     tp.crop43 = params.crop43 && !params.portrait916;
     tp.portrait916 = params.portrait916;
+    tp.swapRB = useGpuSwizzle;
     if (transform_.Ready()) {
         transform_.SetImageSize(in.width, in.height);
         transform_.SetParams(tp);
@@ -445,11 +463,18 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         warp_.Update(landmarks_, tp, wp);
     }
 
-    beauty_->SetBlurAlpha(MapSmooth(smooth));
-    beauty_->SetWhite(MapWhite(white));
-    // Independent USM sharpen lives in ColorEffectFilter so sharpen works even
-    // when smooth == 0; fall back to GPUPixel's sharpen only if ColorEffectFilter failed.
-    beauty_->SetSharpen(color_.Ready() ? 0.0f : MapSharpen(sharpen));
+    if (freqSkinActive_) {
+        freqSkin_.SetImageSize(in.width, in.height);
+        FreqSkinParams fsp;
+        fsp.smooth = MapSmooth(smooth);
+        fsp.textureKeep = Clamp01(params.skinTexture / 10.0f);
+        fsp.white = Clamp01(white / 10.0f);
+        freqSkin_.SetParams(fsp);
+    } else {
+        beauty_->SetBlurAlpha(MapSmooth(smooth));
+        beauty_->SetWhite(MapWhite(white));
+        beauty_->SetSharpen(color_.Ready() ? 0.0f : MapSharpen(sharpen));
+    }
     if (brightnessActive_) brightness_->setBrightness(brightness);
 
     // Single-pass exact-polygon natural makeup & skin-detail retouch.
@@ -650,8 +675,8 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         reshape_->SetEyeZoomLevel(MapFace(bigEyeV) * kEyeZoomScale * k);
     }
 
-    auto src =
-        gpupixel::SourceImage::CreateFromBuffer(in.width, in.height, 4, rgbaScratch_.data());
+    const uint8_t* uploadPtr = useGpuSwizzle ? in.data.data() : rgbaScratch_.data();
+    auto src = gpupixel::SourceImage::CreateFromBuffer(in.width, in.height, 4, uploadPtr);
     if (!src) {
         lastError_ = "SourceImage::CreateFromBuffer failed";
         return false;
@@ -664,6 +689,8 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         src->AddSink(warp_.Shared());
     else if (reshape_)
         src->AddSink(reshape_);
+    else if (freqSkinActive_)
+        src->AddSink(freqSkin_.Shared());
     else
         src->AddSink(beauty_);
     // Feed secondary texture slots (Background + LUT + Overlay) before firing
@@ -679,8 +706,85 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         lastError_ = "SinkRawData returned no buffer";
         return false;
     }
+    const int rawW = sink_->GetWidth();
+    const int rawH = sink_->GetHeight();
+    if (rawW <= 0 || rawH <= 0) return false;
+
+    // True native 9:16 vertical stream (1080x1920 at 1080p, 720x1280 at 720p):
+    // extracts the centered 9:16 strip and bilinear-scales cleanly with zero
+    // pillarbox black bars for Douyin / WeChat Channels / OBS vertical mode.
+    if (params.portrait916 && params.portraitNative) {
+        int cropW = (int)std::lround((double)rawH * 9.0 / 16.0);
+        if (cropW < 16) cropW = 16;
+        if (cropW > rawW) cropW = rawW;
+        const int cropX0 = (rawW - cropW) / 2;
+        int dstW = 0, dstH = 0;
+        if (rawH >= 1000) {
+            dstW = 1080;
+            dstH = 1920;
+        } else if (rawH >= 700) {
+            dstW = 720;
+            dstH = 1280;
+        } else {
+            dstW = (cropW + 3) & ~3;
+            dstH = rawH & ~3;
+            if (dstW < 16) dstW = 16;
+            if (dstH < 16) dstH = 16;
+        }
+        portraitScratch_.resize((size_t)dstW * dstH * 4);
+        std::vector<int> x0Lut((size_t)dstW);
+        std::vector<int> x1Lut((size_t)dstW);
+        std::vector<int> wxLut((size_t)dstW);  // 0..256 fixed point
+        const float xScale = (float)cropW / (float)dstW;
+        for (int dx = 0; dx < dstW; ++dx) {
+            float sx = (float)cropX0 + ((float)dx + 0.5f) * xScale - 0.5f;
+            if (sx < (float)cropX0) sx = (float)cropX0;
+            if (sx > (float)(cropX0 + cropW - 1)) sx = (float)(cropX0 + cropW - 1);
+            int ix = (int)sx;
+            int ix1 = ix + 1;
+            if (ix1 >= cropX0 + cropW) ix1 = cropX0 + cropW - 1;
+            x0Lut[(size_t)dx] = ix * 4;
+            x1Lut[(size_t)dx] = ix1 * 4;
+            wxLut[(size_t)dx] = (int)((sx - (float)ix) * 256.0f + 0.5f);
+        }
+        const float yScale = (float)rawH / (float)dstH;
+        for (int dy = 0; dy < dstH; ++dy) {
+            float sy = ((float)dy + 0.5f) * yScale - 0.5f;
+            if (sy < 0.0f) sy = 0.0f;
+            if (sy > (float)(rawH - 1)) sy = (float)(rawH - 1);
+            const int iy = (int)sy;
+            const int iy1 = (iy + 1 < rawH) ? (iy + 1) : (rawH - 1);
+            const int wy = (int)((sy - (float)iy) * 256.0f + 0.5f);
+            const int iwy = 256 - wy;
+            const uint8_t* row0 = out + (size_t)iy * rawW * 4;
+            const uint8_t* row1 = out + (size_t)iy1 * rawW * 4;
+            uint8_t* dst = portraitScratch_.data() + (size_t)dy * dstW * 4;
+            for (int dx = 0; dx < dstW; ++dx) {
+                const int o0 = x0Lut[(size_t)dx];
+                const int o1 = x1Lut[(size_t)dx];
+                const int wx = wxLut[(size_t)dx];
+                const int iwx = 256 - wx;
+                const uint8_t* p00 = row0 + o0;
+                const uint8_t* p10 = row0 + o1;
+                const uint8_t* p01 = row1 + o0;
+                const uint8_t* p11 = row1 + o1;
+                for (int c = 0; c < 3; ++c) {
+                    const int top = p00[c] * iwx + p10[c] * wx;
+                    const int bot = p01[c] * iwx + p11[c] * wx;
+                    dst[c] = (uint8_t)((top * iwy + bot * wy + 32768) >> 16);
+                }
+                dst[3] = 255;
+                dst += 4;
+            }
+        }
+        outputBuffer_ = portraitScratch_.data();
+        outputWidth_ = dstW;
+        outputHeight_ = dstH;
+        return true;
+    }
+
     outputBuffer_ = out;
-    outputWidth_ = sink_->GetWidth();
-    outputHeight_ = sink_->GetHeight();
-    return outputWidth_ > 0 && outputHeight_ > 0;
+    outputWidth_ = rawW;
+    outputHeight_ = rawH;
+    return true;
 }

@@ -25,6 +25,7 @@ struct TransformParams {
     int rotation = 0;         // 0=0, 1=90 CW, 2=180, 3=270 CW
     bool crop43 = false;      // 4:3 broadcast pillarbox inside 16:9 frame
     bool portrait916 = false; // 9:16 vertical livestream framing inside 16:9 frame
+    bool swapRB = false;      // GPU BGRA->RGBA swizzle (avoids 8.3 MB/frame CPU copy)
 };
 
 class TransformFilter {

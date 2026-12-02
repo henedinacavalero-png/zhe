@@ -20,6 +20,7 @@
 #include "beauty/chroma_key_filter.h"
 #include "beauty/color_effect_filter.h"
 #include "beauty/face_warp_filter.h"
+#include "beauty/freq_skin_filter.h"
 #include "beauty/natural_makeup_filter.h"
 #include "beauty/overlay_filter.h"
 #include "beauty/transform_filter.h"
@@ -45,7 +46,8 @@ LipColor LipstickColor(int index);  // 0 豆沙 / 1 珊瑚 / 2 橘粉 / 3 正红
 struct BeautyParams {
     // Defaults are all zero on purpose: a fresh install must look exactly like
     // the camera sees it ("原画"). The presets apply values in one click.
-    float smooth = 0.0f;      // 磨皮 0..10 (non-linear curve, see beauty_engine.cc)
+    float smooth = 0.0f;      // 磨皮 0..10 (Frequency Separation low-freq smooth)
+    float skinTexture = 6.0f; // 质感保留 0..10 (Frequency Separation high-freq texture retention)
     float white = 0.0f;       // 美白 0..10
     float brightness = 0.0f;  // 亮度 -1..1 (additive, after beauty)
     bool mirror = false;      // 水平镜像
@@ -96,6 +98,7 @@ struct BeautyParams {
     int rotation = 0;            // 0=0° / 1=90° / 2=180° / 3=270°
     bool crop43 = false;         // 4:3 直播画幅
     bool portrait916 = false;    // 9:16 竖屏直播画幅
+    bool portraitNative = true;  // true=原生竖屏流(1080x1920), false=16:9画布加黑边兼容
 
     // Pure GPU Ambient Animations, Micro-Expression Triggers & Face Stickers.
     int animStyle = 0;           // 0=无, 1..6 见 AnimStyleNameZh
@@ -130,6 +133,7 @@ struct BeautyParams {
     // Smart Matting pass (ChromaKeyFilter): AI Portrait Matting + Green/Blue Screen.
     bool chromaEnabled = false;
     int chromaKeyMode = 0;           // 0 = AI 前景抠图（无绿幕）, 1 = 绿/蓝幕抠图
+    int chromaAiModel = 0;           // 0 = 流畅模式(MediaPipe 256x144), 1 = 发丝高清(RVM 时序)
     float chromaKeyR = 0.13f;        // 0..1 幕布背景色（默认标准绿幕）
     float chromaKeyG = 0.70f;
     float chromaKeyB = 0.30f;
@@ -191,18 +195,21 @@ private:
     TransformFilter transform_;       // front framing pass (zoom/pan/mirror/flip/rot/4:3)
     ChromaKeyFilter chroma_;          // YCbCr green/blue screen key + background replacement
     FaceWarpFilter warp_;             // restrained local reshape (slim/eye/nose/chin)
-    NaturalMakeupFilter makeup_;      // exact-polygon lips / blush / brightEye / teeth
+    FreqSkinFilter freqSkin_;         // single-pass GPU Frequency Separation skin retouching
+    NaturalMakeupFilter makeup_;      // exact-polygon lips / blush / eyeshadow / brightEye / teeth
     ColorEffectFilter color_;         // portrait light / colour / 3D LUT pass
     AnimatedFxFilter animFx_;         // GPU ambient animations / expression bursts / face stickers
     OverlayFilter overlay_;           // tail PNG frame / glow mask / logo pass
     double animClockStartMs_ = 0.0;
     double animLastTickMs_ = 0.0;
     bool brightnessActive_ = true;  // false when the colour pass owns the trim
+    bool freqSkinActive_ = false;   // true when FreqSkinFilter replaces GPUPixel BeautyFaceFilter
     std::shared_ptr<gpupixel::FaceReshapeFilter> reshape_;
     std::shared_ptr<gpupixel::LipstickFilter> lipstick_;
     std::shared_ptr<gpupixel::BlusherFilter> blusher_;
 
     std::vector<uint8_t> rgbaScratch_;
+    std::vector<uint8_t> portraitScratch_;
 
     const uint8_t* outputBuffer_ = nullptr;
     int outputWidth_ = 0;

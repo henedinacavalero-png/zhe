@@ -1,5 +1,5 @@
 // ------------------------------------------------------------------
-// person_segmenter.cc
+// person_segmenter.cc - Dual-Engine AI Portrait Matting (MediaPipe + RVM HD)
 // ------------------------------------------------------------------
 #include "face/person_segmenter.h"
 
@@ -24,6 +24,10 @@
 
 namespace {
 
+constexpr int kRvmWidth = 448;
+constexpr int kRvmHeight = 252;
+constexpr float kRvmDownsampleRatio = 0.5f;
+
 std::wstring NarrowPathToWide(const std::string& s) {
     if (s.empty()) return {};
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(), (int)s.size(), nullptr, 0);
@@ -43,9 +47,8 @@ double NowMs() {
     return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
 }
 
-// Exact CPU counterpart of TransformFilter's inverse UV mapping so the 256x144
-// AI matte aligns to the exact pixel with ChromaKeyFilter's slot 0 under any
-// mirror, flip, zoom, pan, 90/180/270 rotation, or 4:3 crop.
+// Exact CPU counterpart of TransformFilter's inverse UV mapping so both 256x144
+// (MediaPipe) and 512x288 (RVM HD) align pixel-for-pixel with ChromaKeyFilter slot 0.
 void SampleTransformedPlanarRgb(const uint8_t* bgra, int w, int h, int stride,
                                 const TransformParams& xf, int dstW, int dstH,
                                 std::vector<float>& outNchw) {
@@ -92,11 +95,8 @@ void SampleTransformedPlanarRgb(const uint8_t* bgra, int w, int h, int stride,
                 } else if (xf.rotation == 1 || xf.rotation == 3) {
                     const float dx = (u - 0.5f) * aspect;
                     const float dy = v - 0.5f;
-                    float rx = (xf.rotation == 1) ? dy : -dy;
-                    float ry = (xf.rotation == 1) ? -dx : dx;
-                    rx *= aspect;
-                    ry *= aspect;
-                    rx /= aspect;
+                    const float rx = (xf.rotation == 1) ? dy : -dy;
+                    const float ry = ((xf.rotation == 1) ? -dx : dx) * aspect;
                     u = rx + 0.5f;
                     v = ry + 0.5f;
                     if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) {
@@ -110,7 +110,6 @@ void SampleTransformedPlanarRgb(const uint8_t* bgra, int w, int h, int stride,
                 v = std::max(0.0f, std::min(1.0f, v));
             }
 
-            // Bilinear sample from BGRA source -> RGB 0..1
             const float fx = std::max(0.0f, std::min((float)(w - 1), u * (float)w - 0.5f));
             const float fy = std::max(0.0f, std::min((float)(h - 1), v * (float)h - 0.5f));
             const int x0 = (int)fx;
@@ -144,18 +143,34 @@ void SampleTransformedPlanarRgb(const uint8_t* bgra, int w, int h, int stride,
 }  // namespace
 
 struct PersonSegmenter::Impl {
+    std::string modelDir;
     std::unique_ptr<Ort::Env> env;
-    std::unique_ptr<Ort::Session> sess;
-    std::string inName;
-    std::string outName;
-    bool inputNchw = true;
-    int inW = PortraitMask::kWidth;
-    int inH = PortraitMask::kHeight;
+
+    // Fast MediaPipe session (256x144)
+    std::unique_ptr<Ort::Session> fastSess;
+    std::string fastInName;
+    std::string fastOutName;
+    bool fastInputNchw = true;
+    int fastW = PortraitMask::kDefaultWidth;
+    int fastH = PortraitMask::kDefaultHeight;
+
+    // RVM HD Hair session (512x288, lazy-loaded when selected)
+    std::unique_ptr<Ort::Session> rvmSess;
+    bool rvmAvailableOnDisk = false;
+    bool rvmLoadAttempted = false;
+    std::vector<float> rvmRec[4];
+    std::vector<int64_t> rvmRecShape[4];
+
+    std::atomic<int> requestedEngine{0};  // 0 = FastMediaPipe, 1 = RvmHairHd
+    std::atomic<float> recentMs{0.0f};
 
     // Pending single-slot submission
     mutable std::mutex inMu;
     std::condition_variable inCv;
     std::vector<float> pendingInput;
+    int pendingW = 0;
+    int pendingH = 0;
+    int pendingEngine = 0;
     uint64_t pendingSeq = 0;
     bool hasPending = false;
     bool busy = false;
@@ -167,7 +182,7 @@ struct PersonSegmenter::Impl {
     mutable std::condition_variable outCv;
     PortraitMask latest;
 
-    // Worker-owned temporal EMA buffer
+    // Worker-owned temporal EMA buffer (used for MediaPipe; RVM has native r1..r4)
     std::vector<float> emaAlpha;
     bool emaPrimed = false;
 
@@ -180,24 +195,66 @@ struct PersonSegmenter::Impl {
     std::thread worker;
     std::atomic<bool> ready{false};
 
+    void ResetRvmRecurrent() {
+        for (int i = 0; i < 4; ++i) {
+            rvmRec[i].assign(1, 0.0f);
+            rvmRecShape[i] = {1, 1, 1, 1};
+        }
+    }
+
+    bool EnsureRvmLoaded() {
+        if (rvmSess) return true;
+        if (rvmLoadAttempted || !rvmAvailableOnDisk) return false;
+        rvmLoadAttempted = true;
+        const std::string path = modelDir + "\\rvm_mobilenetv3_fp32.onnx";
+        const std::wstring wpath = NarrowPathToWide(path);
+        try {
+            Ort::SessionOptions opt;
+            opt.SetIntraOpNumThreads(6);
+            opt.SetInterOpNumThreads(1);
+            opt.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+            opt.AddConfigEntry("session.intra_op.allow_spinning", "0");
+            rvmSess = std::make_unique<Ort::Session>(*env, wpath.c_str(), opt);
+            ResetRvmRecurrent();
+            Logf("[SEG] RVM HD Hair model ready (%dx%d, downsample=%.2f)", kRvmWidth, kRvmHeight,
+                 kRvmDownsampleRatio);
+            return true;
+        } catch (const std::exception& e) {
+            Logf("[SEG] failed to load RVM HD model: %s", e.what());
+            rvmSess.reset();
+            return false;
+        }
+    }
+
     void RunLoop() {
         auto mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
         std::vector<float> localIn;
         std::vector<float> nhwcScratch;
-        std::vector<uint8_t> rgbaOut((size_t)PortraitMask::kWidth * PortraitMask::kHeight * 4, 255);
-        const char* inNames[1] = {inName.c_str()};
-        const char* outNames[1] = {outName.c_str()};
-        const std::vector<int64_t> nchwDims = {1, 3, inH, inW};
-        const std::vector<int64_t> nhwcDims = {1, inH, inW, 3};
+        std::vector<uint8_t> rgbaOut;
+        int lastEngineUsed = -1;
+
+        const char* fastInNames[1] = {fastInName.c_str()};
+        const char* fastOutNames[1] = {fastOutName.c_str()};
+        const std::vector<int64_t> fastNchwDims = {1, 3, fastH, fastW};
+        const std::vector<int64_t> fastNhwcDims = {1, fastH, fastW, 3};
+
+        const char* rvmInNames[6] = {"src", "r1i", "r2i", "r3i", "r4i", "downsample_ratio"};
+        const char* rvmOutNames[6] = {"fgr", "pha", "r1o", "r2o", "r3o", "r4o"};
+        float dsVal = kRvmDownsampleRatio;
+        const int64_t dsDims[1] = {1};
 
         for (;;) {
             uint64_t seq = 0;
+            int w = 0, h = 0, eng = 0;
             bool doReset = false;
             {
                 std::unique_lock<std::mutex> lk(inMu);
                 inCv.wait(lk, [&] { return stop || hasPending; });
                 if (stop) break;
                 localIn.swap(pendingInput);
+                w = pendingW;
+                h = pendingH;
+                eng = pendingEngine;
                 seq = pendingSeq;
                 hasPending = false;
                 doReset = resetTemporalReq;
@@ -205,72 +262,137 @@ struct PersonSegmenter::Impl {
                 busy = true;
             }
 
-            if (doReset) emaPrimed = false;
+            if (doReset || eng != lastEngineUsed) {
+                emaPrimed = false;
+                ResetRvmRecurrent();
+            }
+            lastEngineUsed = eng;
+
+            const bool useRvm = (eng == (int)MatteEngine::RvmHairHd && w == kRvmWidth &&
+                                 h == kRvmHeight && EnsureRvmLoaded());
 
             const double t0 = NowMs();
             bool ok = false;
             double fgRatio = 0.0;
+            int outW = w;
+            int outH = h;
 
             try {
-                float* tensorPtr = localIn.data();
-                const std::vector<int64_t>* dimsPtr = &nchwDims;
-                if (!inputNchw) {
-                    const size_t n = (size_t)inW * inH;
-                    nhwcScratch.resize(n * 3);
-                    const float* rp = localIn.data();
-                    const float* gp = localIn.data() + n;
-                    const float* bp = localIn.data() + n * 2;
-                    for (size_t i = 0; i < n; ++i) {
-                        nhwcScratch[i * 3 + 0] = rp[i];
-                        nhwcScratch[i * 3 + 1] = gp[i];
-                        nhwcScratch[i * 3 + 2] = bp[i];
+                if (useRvm) {
+                    const std::vector<int64_t> srcDims = {1, 3, h, w};
+                    std::vector<Ort::Value> ins;
+                    ins.reserve(6);
+                    ins.push_back(Ort::Value::CreateTensor<float>(
+                        mem, localIn.data(), localIn.size(), srcDims.data(), srcDims.size()));
+                    for (int r = 0; r < 4; ++r) {
+                        ins.push_back(Ort::Value::CreateTensor<float>(
+                            mem, rvmRec[r].data(), rvmRec[r].size(), rvmRecShape[r].data(),
+                            rvmRecShape[r].size()));
                     }
-                    tensorPtr = nhwcScratch.data();
-                    dimsPtr = &nhwcDims;
-                }
+                    ins.push_back(Ort::Value::CreateTensor<float>(mem, &dsVal, 1, dsDims, 1));
 
-                Ort::Value inTensor = Ort::Value::CreateTensor<float>(
-                    mem, tensorPtr, (size_t)inW * inH * 3, dimsPtr->data(), dimsPtr->size());
-                auto outs = sess->Run(Ort::RunOptions{nullptr}, inNames, &inTensor, 1, outNames, 1);
+                    auto outs = rvmSess->Run(Ort::RunOptions{nullptr}, rvmInNames, ins.data(), 6,
+                                             rvmOutNames, 6);
 
-                const auto& info = outs[0].GetTensorTypeAndShapeInfo();
-                const size_t total = info.GetElementCount();
-                const float* raw = outs[0].GetTensorData<float>();
-                const size_t pixCount = (size_t)PortraitMask::kWidth * PortraitMask::kHeight;
-
-                if (raw && (total == pixCount || total == pixCount * 2)) {
-                    const bool twoCh = (total == pixCount * 2);
-                    if (emaAlpha.size() != pixCount) {
-                        emaAlpha.assign(pixCount, 0.0f);
-                        emaPrimed = false;
-                    }
-
-                    double fgAccum = 0.0;
-                    for (size_t i = 0; i < pixCount; ++i) {
-                        float a = twoCh ? raw[i * 2 + 1] : raw[i];
-                        if (a < 0.0f) a = 0.0f;
-                        if (a > 1.0f) a = 1.0f;
-
-                        float sm = a;
-                        if (emaPrimed) {
-                            const float prev = emaAlpha[i];
-                            const float diff = std::fabs(a - prev);
-                            // Motion-adaptive EMA: calm hair when still, instant follow on movement.
-                            const float w = std::min(1.0f, 0.58f + diff * 1.85f);
-                            sm = prev + w * (a - prev);
+                    // Save recurrent states r1o..r4o -> r1..r4 for the next frame.
+                    for (int r = 0; r < 4; ++r) {
+                        const auto& rInfo = outs[2 + r].GetTensorTypeAndShapeInfo();
+                        rvmRecShape[r] = rInfo.GetShape();
+                        const size_t cnt = rInfo.GetElementCount();
+                        const float* rPtr = outs[2 + r].GetTensorData<float>();
+                        if (rPtr && cnt > 0) {
+                            rvmRec[r].assign(rPtr, rPtr + cnt);
                         }
-                        emaAlpha[i] = sm;
-                        fgAccum += sm;
-
-                        const uint8_t q = (uint8_t)std::max(0, std::min(255, (int)(sm * 255.0f + 0.5f)));
-                        rgbaOut[i * 4 + 0] = q;
-                        rgbaOut[i * 4 + 1] = q;
-                        rgbaOut[i * 4 + 2] = q;
-                        rgbaOut[i * 4 + 3] = 255;
                     }
-                    emaPrimed = true;
-                    fgRatio = fgAccum / (double)pixCount;
-                    ok = true;
+
+                    const auto& phaInfo = outs[1].GetTensorTypeAndShapeInfo();
+                    const size_t pixCount = (size_t)w * h;
+                    const float* pha = outs[1].GetTensorData<float>();
+                    if (pha && phaInfo.GetElementCount() == pixCount) {
+                        rgbaOut.resize(pixCount * 4);
+                        double fgAccum = 0.0;
+                        for (size_t i = 0; i < pixCount; ++i) {
+                            float a = pha[i];
+                            if (a < 0.0f) a = 0.0f;
+                            if (a > 1.0f) a = 1.0f;
+                            fgAccum += a;
+                            const uint8_t q =
+                                (uint8_t)std::max(0, std::min(255, (int)(a * 255.0f + 0.5f)));
+                            rgbaOut[i * 4 + 0] = q;
+                            rgbaOut[i * 4 + 1] = q;
+                            rgbaOut[i * 4 + 2] = q;
+                            rgbaOut[i * 4 + 3] = 255;
+                        }
+                        fgRatio = fgAccum / (double)pixCount;
+                        outW = w;
+                        outH = h;
+                        ok = true;
+                    }
+                } else if (fastSess && w == fastW && h == fastH) {
+                    float* tensorPtr = localIn.data();
+                    const std::vector<int64_t>* dimsPtr = &fastNchwDims;
+                    if (!fastInputNchw) {
+                        const size_t n = (size_t)fastW * fastH;
+                        nhwcScratch.resize(n * 3);
+                        const float* rp = localIn.data();
+                        const float* gp = localIn.data() + n;
+                        const float* bp = localIn.data() + n * 2;
+                        for (size_t i = 0; i < n; ++i) {
+                            nhwcScratch[i * 3 + 0] = rp[i];
+                            nhwcScratch[i * 3 + 1] = gp[i];
+                            nhwcScratch[i * 3 + 2] = bp[i];
+                        }
+                        tensorPtr = nhwcScratch.data();
+                        dimsPtr = &fastNhwcDims;
+                    }
+
+                    Ort::Value inTensor = Ort::Value::CreateTensor<float>(
+                        mem, tensorPtr, (size_t)fastW * fastH * 3, dimsPtr->data(),
+                        dimsPtr->size());
+                    auto outs = fastSess->Run(Ort::RunOptions{nullptr}, fastInNames, &inTensor, 1,
+                                              fastOutNames, 1);
+
+                    const auto& info = outs[0].GetTensorTypeAndShapeInfo();
+                    const size_t total = info.GetElementCount();
+                    const float* raw = outs[0].GetTensorData<float>();
+                    const size_t pixCount = (size_t)fastW * fastH;
+
+                    if (raw && (total == pixCount || total == pixCount * 2)) {
+                        const bool twoCh = (total == pixCount * 2);
+                        if (emaAlpha.size() != pixCount) {
+                            emaAlpha.assign(pixCount, 0.0f);
+                            emaPrimed = false;
+                        }
+                        rgbaOut.resize(pixCount * 4);
+                        double fgAccum = 0.0;
+                        for (size_t i = 0; i < pixCount; ++i) {
+                            float a = twoCh ? raw[i * 2 + 1] : raw[i];
+                            if (a < 0.0f) a = 0.0f;
+                            if (a > 1.0f) a = 1.0f;
+
+                            float sm = a;
+                            if (emaPrimed) {
+                                const float prev = emaAlpha[i];
+                                const float diff = std::fabs(a - prev);
+                                const float blend = std::min(1.0f, 0.58f + diff * 1.85f);
+                                sm = prev + blend * (a - prev);
+                            }
+                            emaAlpha[i] = sm;
+                            fgAccum += sm;
+
+                            const uint8_t q =
+                                (uint8_t)std::max(0, std::min(255, (int)(sm * 255.0f + 0.5f)));
+                            rgbaOut[i * 4 + 0] = q;
+                            rgbaOut[i * 4 + 1] = q;
+                            rgbaOut[i * 4 + 2] = q;
+                            rgbaOut[i * 4 + 3] = 255;
+                        }
+                        emaPrimed = true;
+                        fgRatio = fgAccum / (double)pixCount;
+                        outW = fastW;
+                        outH = fastH;
+                        ok = true;
+                    }
                 }
             } catch (const std::exception& e) {
                 static bool loggedErr = false;
@@ -281,10 +403,14 @@ struct PersonSegmenter::Impl {
             }
 
             const double dt = NowMs() - t0;
+            const float prevMs = recentMs.load();
+            recentMs.store(prevMs <= 0.01f ? (float)dt : (prevMs * 0.8f + (float)dt * 0.2f));
 
             if (ok) {
                 {
                     std::lock_guard<std::mutex> lk(outMu);
+                    latest.width = outW;
+                    latest.height = outH;
                     latest.rgba = rgbaOut;
                     latest.valid = true;
                     latest.seq = seq;
@@ -312,14 +438,19 @@ PersonSegmenter::~PersonSegmenter() { Shutdown(); }
 bool PersonSegmenter::Init(const std::string& modelDir, std::string& err) {
     Shutdown();
 
-    const std::string path = modelDir + "\\selfie_segmentation_landscape.onnx";
-    const std::wstring wpath = NarrowPathToWide(path);
-    if (GetFileAttributesW(wpath.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        err = "missing portrait matting model: " + path;
+    const std::string fastPath = modelDir + "\\selfie_segmentation_landscape.onnx";
+    const std::wstring wFastPath = NarrowPathToWide(fastPath);
+    if (GetFileAttributesW(wFastPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        err = "missing portrait matting model: " + fastPath;
         return false;
     }
 
     auto impl = std::make_unique<Impl>();
+    impl->modelDir = modelDir;
+    const std::wstring wRvmPath = NarrowPathToWide(modelDir + "\\rvm_mobilenetv3_fp32.onnx");
+    impl->rvmAvailableOnDisk = (GetFileAttributesW(wRvmPath.c_str()) != INVALID_FILE_ATTRIBUTES);
+    impl->ResetRvmRecurrent();
+
     try {
         impl->env = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "beauty_vcam_seg");
         Ort::SessionOptions opt;
@@ -328,21 +459,21 @@ bool PersonSegmenter::Init(const std::string& modelDir, std::string& err) {
         opt.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
         opt.AddConfigEntry("session.intra_op.allow_spinning", "0");
 
-        impl->sess = std::make_unique<Ort::Session>(*impl->env, wpath.c_str(), opt);
+        impl->fastSess = std::make_unique<Ort::Session>(*impl->env, wFastPath.c_str(), opt);
         Ort::AllocatorWithDefaultOptions alloc;
-        impl->inName = impl->sess->GetInputNameAllocated(0, alloc).get();
-        impl->outName = impl->sess->GetOutputNameAllocated(0, alloc).get();
+        impl->fastInName = impl->fastSess->GetInputNameAllocated(0, alloc).get();
+        impl->fastOutName = impl->fastSess->GetOutputNameAllocated(0, alloc).get();
 
-        auto shape = impl->sess->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+        auto shape = impl->fastSess->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
         if (shape.size() == 4) {
             if (shape[1] == 3) {
-                impl->inputNchw = true;
-                if (shape[2] > 0) impl->inH = (int)shape[2];
-                if (shape[3] > 0) impl->inW = (int)shape[3];
+                impl->fastInputNchw = true;
+                if (shape[2] > 0) impl->fastH = (int)shape[2];
+                if (shape[3] > 0) impl->fastW = (int)shape[3];
             } else if (shape[3] == 3) {
-                impl->inputNchw = false;
-                if (shape[1] > 0) impl->inH = (int)shape[1];
-                if (shape[2] > 0) impl->inW = (int)shape[2];
+                impl->fastInputNchw = false;
+                if (shape[1] > 0) impl->fastH = (int)shape[1];
+                if (shape[2] > 0) impl->fastW = (int)shape[2];
             }
         }
     } catch (const std::exception& e) {
@@ -353,8 +484,9 @@ bool PersonSegmenter::Init(const std::string& modelDir, std::string& err) {
     impl->ready.store(true);
     impl->worker = std::thread([p = impl.get()] { p->RunLoop(); });
     impl_ = std::move(impl);
-    Logf("[SEG] ready (%s %dx%d %s)", impl_->inName.c_str(), impl_->inW, impl_->inH,
-         impl_->inputNchw ? "NCHW" : "NHWC");
+    Logf("[SEG] ready (%s %dx%d %s, rvm_hd=%s)", impl_->fastInName.c_str(), impl_->fastW,
+         impl_->fastH, impl_->fastInputNchw ? "NCHW" : "NHWC",
+         impl_->rvmAvailableOnDisk ? "available" : "missing");
     return true;
 }
 
@@ -374,6 +506,30 @@ bool PersonSegmenter::Ready() const {
     return impl_ && impl_->ready.load();
 }
 
+bool PersonSegmenter::HasRvmModel() const {
+    return impl_ && impl_->rvmAvailableOnDisk;
+}
+
+void PersonSegmenter::SetEngine(MatteEngine engine) {
+    if (!impl_) return;
+    const int target = (engine == MatteEngine::RvmHairHd && impl_->rvmAvailableOnDisk)
+                           ? (int)MatteEngine::RvmHairHd
+                           : (int)MatteEngine::FastMediaPipe;
+    if (impl_->requestedEngine.exchange(target) != target) {
+        impl_->recentMs.store(0.0f);
+        ResetTemporal();
+    }
+}
+
+MatteEngine PersonSegmenter::Engine() const {
+    if (!impl_) return MatteEngine::FastMediaPipe;
+    return (MatteEngine)impl_->requestedEngine.load();
+}
+
+float PersonSegmenter::RecentMs() const {
+    return impl_ ? impl_->recentMs.load() : 0.0f;
+}
+
 void PersonSegmenter::ResetTemporal() {
     if (!impl_) return;
     std::lock_guard<std::mutex> lk(impl_->inMu);
@@ -384,14 +540,23 @@ void PersonSegmenter::Submit(const uint8_t* bgra, int width, int height, int str
                              const TransformParams& xf) {
     if (!impl_ || !bgra || width <= 0 || height <= 0 || stride <= 0) return;
 
-    // Downscale directly into a tiny 256x144 planar RGB buffer (~0.15 ms) so
-    // the render thread never memcpys an entire 8 MB 1080p frame.
+    const int eng = impl_->requestedEngine.load();
+    const int dstW = (eng == (int)MatteEngine::RvmHairHd && impl_->rvmAvailableOnDisk)
+                         ? kRvmWidth
+                         : impl_->fastW;
+    const int dstH = (eng == (int)MatteEngine::RvmHairHd && impl_->rvmAvailableOnDisk)
+                         ? kRvmHeight
+                         : impl_->fastH;
+
     std::vector<float> buf;
-    SampleTransformedPlanarRgb(bgra, width, height, stride, xf, impl_->inW, impl_->inH, buf);
+    SampleTransformedPlanarRgb(bgra, width, height, stride, xf, dstW, dstH, buf);
 
     {
         std::lock_guard<std::mutex> lk(impl_->inMu);
         impl_->pendingInput.swap(buf);
+        impl_->pendingW = dstW;
+        impl_->pendingH = dstH;
+        impl_->pendingEngine = eng;
         impl_->pendingSeq = seq;
         impl_->hasPending = true;
     }

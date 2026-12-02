@@ -127,3 +127,36 @@ bool DeleteUserPresetFile(const std::string& pathUtf8) {
     if (wp.empty()) return false;
     return DeleteFileW(wp.c_str()) != 0;
 }
+
+bool RenameUserPresetFile(const std::string& presetsDirUtf8, const std::string& oldPathUtf8,
+                          const std::string& newNameUtf8, std::string& outNewPathUtf8,
+                          std::string& outCleanNameUtf8, std::string& err) {
+    const std::string clean = SanitizePresetName(newNameUtf8);
+    if (clean.empty()) {
+        err = "scene name is empty";
+        return false;
+    }
+    const std::string newPath = presetsDirUtf8 + "\\" + clean + ".json";
+    const std::wstring wOld = Utf8ToWide(oldPathUtf8);
+    const std::wstring wNew = Utf8ToWide(newPath);
+    if (wOld.empty() || wNew.empty()) {
+        err = "invalid path";
+        return false;
+    }
+    if (_wcsicmp(wOld.c_str(), wNew.c_str()) == 0) {
+        outNewPathUtf8 = newPath;
+        outCleanNameUtf8 = clean;
+        return true;
+    }
+    if (GetFileAttributesW(wNew.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        err = "target scene name already exists";
+        return false;
+    }
+    if (!MoveFileW(wOld.c_str(), wNew.c_str())) {
+        err = "MoveFileW failed";
+        return false;
+    }
+    outNewPathUtf8 = newPath;
+    outCleanNameUtf8 = clean;
+    return true;
+}

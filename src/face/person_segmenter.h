@@ -1,15 +1,12 @@
 // ------------------------------------------------------------------
-// person_segmenter.h - Real-time AI Portrait Matting (No Green Screen)
+// person_segmenter.h - Dual-Engine Real-time AI Portrait Matting
 //
-// Runs MediaPipe Selfie Segmentation Landscape (256x144, Apache-2.0, ~2.1 ms
-// on CPU via delay-loaded ONNX Runtime) on its own worker thread:
-//   - Submit() downscales & mirrors/zooms the live BGRA frame directly into
-//     a 256x144 planar RGB tensor (~0.15 ms, matching TransformFilter UV
-//     mapping bit-for-bit) into a single pending slot (never queues).
-//   - Worker runs ONNX inference + motion-adaptive temporal EMA smoothing
-//     (zero hair flicker when still, zero trailing ghosting on fast motion).
-//   - WaitLatest(seq, maxWaitMs) synchronises the alpha matte to the exact
-//     frame in ~2-3 ms while keeping a hard latency bound for 30 fps.
+// Supports two selectable local ONNX engines (zero internet):
+//   - FastMediaPipe (0): MediaPipe Selfie Segmentation Landscape (256x144,
+//     ~2.5 ms CPU) + motion-adaptive temporal EMA smoothing.
+//   - RvmHairHd (1): Robust Video Matting MobileNetV3 (512x288 Guided Filter
+//     output with 4-layer recurrent temporal states r1..r4) for razor-sharp
+//     hair strands, thin glasses rims & zero flicker during motion.
 // ------------------------------------------------------------------
 #pragma once
 
@@ -20,10 +17,17 @@
 
 #include "beauty/transform_filter.h"
 
+enum class MatteEngine : int {
+    FastMediaPipe = 0,
+    RvmHairHd = 1,
+};
+
 struct PortraitMask {
-    static constexpr int kWidth = 256;
-    static constexpr int kHeight = 144;
-    std::vector<uint8_t> rgba;  // kWidth * kHeight * 4 (R=G=B=alpha 0..255, A=255)
+    static constexpr int kDefaultWidth = 256;
+    static constexpr int kDefaultHeight = 144;
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> rgba;  // width * height * 4 (R=G=B=alpha 0..255, A=255)
     bool valid = false;
     uint64_t seq = 0;
 };
@@ -33,12 +37,22 @@ public:
     PersonSegmenter();
     ~PersonSegmenter();
 
-    // Loads models/selfie_segmentation_landscape.onnx and starts the worker.
+    // Loads FastMediaPipe immediately and detects/lazy-loads RVM HD model on demand.
     bool Init(const std::string& modelDir, std::string& err);
     void Shutdown();
     bool Ready() const;
 
-    // Resets temporal EMA history (e.g. after switching camera or re-enabling).
+    // Checks whether models/rvm_mobilenetv3_fp32.onnx is installed on disk.
+    bool HasRvmModel() const;
+
+    // Switches between FastMediaPipe (0) and RvmHairHd (1) seamlessly on worker.
+    void SetEngine(MatteEngine engine);
+    MatteEngine Engine() const;
+
+    // Recent smoothed inference duration in milliseconds (for UI telemetry).
+    float RecentMs() const;
+
+    // Resets temporal EMA & RVM recurrent states (camera switch / mode change).
     void ResetTemporal();
 
     // Downscales one BGRA frame with TransformFilter UV parity and wakes worker.
@@ -48,7 +62,7 @@ public:
     // Non-blocking latest smoothed matte.
     PortraitMask Latest() const;
 
-    // Bounded wait for matte >= targetSeq (usually returns in ~2-3 ms).
+    // Bounded wait for matte >= targetSeq.
     PortraitMask WaitLatest(uint64_t targetSeq, int maxWaitMs) const;
 
     // Blocks until any pending submission is processed (for deterministic tests).

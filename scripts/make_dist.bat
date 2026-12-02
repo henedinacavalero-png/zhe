@@ -51,6 +51,7 @@ rem broken HF weight (4.9 MB) used to get swept in and shipped.
 copy /y "%APP%\models\face_detection_yunet_2023mar.onnx"     "%DIST%\models\" >nul || goto :failcopy
 copy /y "%APP%\models\face_landmark_468.onnx"               "%DIST%\models\" >nul || goto :failcopy
 copy /y "%APP%\models\selfie_segmentation_landscape.onnx"   "%DIST%\models\" >nul || goto :failcopy
+copy /y "%APP%\models\rvm_mobilenetv3_fp32.onnx"            "%DIST%\models\" >nul || goto :failcopy
 xcopy /y /q "%APP%\res\*" "%DIST%\res\" >nul || goto :failcopy
 if exist "%ROOT%\luts" (
     if not exist "%DIST%\luts" md "%DIST%\luts"

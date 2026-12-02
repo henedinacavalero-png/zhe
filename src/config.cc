@@ -394,6 +394,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     GetInt(json, "height", cfg.height);
     GetInt(json, "fps", cfg.fps);
     GetFloat(json, "smooth", cfg.beauty.smooth);
+    GetFloat(json, "skin_texture", cfg.beauty.skinTexture);
     GetFloat(json, "white", cfg.beauty.white);
     GetFloat(json, "brightness", cfg.beauty.brightness);
     GetFloat(json, "sharpen", cfg.beauty.sharpen);
@@ -446,6 +447,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     GetInt(json, "rotation", cfg.beauty.rotation);
     GetBool(json, "crop_43", cfg.beauty.crop43);
     GetBool(json, "portrait_916", cfg.beauty.portrait916);
+    GetBool(json, "portrait_native", cfg.beauty.portraitNative);
 
     // GPU ambient animations, micro-expression triggers & face stickers
     GetInt(json, "anim_style", cfg.beauty.animStyle);
@@ -470,6 +472,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     // Smart Matting (AI Portrait Matting + Green/Blue Screen + Bokeh Blur)
     GetBool(json, "chroma_enabled", cfg.beauty.chromaEnabled);
     GetInt(json, "chroma_key_mode", cfg.beauty.chromaKeyMode);
+    GetInt(json, "chroma_ai_model", cfg.beauty.chromaAiModel);
     GetFloat(json, "chroma_key_r", cfg.beauty.chromaKeyR);
     GetFloat(json, "chroma_key_g", cfg.beauty.chromaKeyG);
     GetFloat(json, "chroma_key_b", cfg.beauty.chromaKeyB);
@@ -512,6 +515,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     if (cfg.beauty.ruddy < 0.0f) cfg.beauty.ruddy = 0.0f;
     if (cfg.beauty.ruddy > 10.0f) cfg.beauty.ruddy = 10.0f;
     auto clamp01 = [](float& v) { if (v < 0.0f) v = 0.0f; if (v > 10.0f) v = 10.0f; };
+    clamp01(cfg.beauty.skinTexture);
     clamp01(cfg.beauty.slimFace);
     clamp01(cfg.beauty.bigEye);
     clamp01(cfg.beauty.noseSlim);
@@ -570,6 +574,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     if (cfg.beauty.overlayMargin > 0.12f) cfg.beauty.overlayMargin = 0.12f;
     auto clampUnit = [](float& v) { if (v < 0.0f) v = 0.0f; if (v > 1.0f) v = 1.0f; };
     cfg.beauty.chromaKeyMode = (cfg.beauty.chromaKeyMode == 1) ? 1 : 0;
+    cfg.beauty.chromaAiModel = (cfg.beauty.chromaAiModel == 1) ? 1 : 0;
     clampUnit(cfg.beauty.chromaKeyR);
     clampUnit(cfg.beauty.chromaKeyG);
     clampUnit(cfg.beauty.chromaKeyB);
@@ -596,6 +601,8 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     sprintf_s(buf, sizeof(buf), "  \"fps\": %d,\n", cfg.fps);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"smooth\": %.2f,\n", cfg.beauty.smooth);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"skin_texture\": %.2f,\n", cfg.beauty.skinTexture);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"white\": %.2f,\n", cfg.beauty.white);
     out += buf;
@@ -680,6 +687,9 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     sprintf_s(buf, sizeof(buf), "  \"portrait_916\": %s,\n",
               cfg.beauty.portrait916 ? "true" : "false");
     out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"portrait_native\": %s,\n",
+              cfg.beauty.portraitNative ? "true" : "false");
+    out += buf;
     sprintf_s(buf, sizeof(buf), "  \"anim_style\": %d,\n", cfg.beauty.animStyle);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"anim_strength\": %.2f,\n", cfg.beauty.animStrength);
@@ -718,6 +728,8 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
               cfg.beauty.chromaEnabled ? "true" : "false");
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"chroma_key_mode\": %d,\n", cfg.beauty.chromaKeyMode);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"chroma_ai_model\": %d,\n", cfg.beauty.chromaAiModel);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"chroma_key_r\": %.3f,\n", cfg.beauty.chromaKeyR);
     out += buf;

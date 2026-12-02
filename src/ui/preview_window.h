@@ -52,6 +52,8 @@ struct UiState {
     int frameSubTab = 0;     // 0 = 构图, 1 = 遮罩边框
     int faceTrackState = 0;  // 0=未加载 1=加载中 2=就绪(已检测到人脸) 3=就绪(未检测到) 4=失败
     int segState = 0;        // 0=未加载 1=加载中 2=已就绪 3=失败 (AI 前景抠图)
+    bool hasRvmModel = false;    // models/rvm_mobilenetv3_fp32.onnx available on disk
+    float segAvgMs = 0.0f;       // smoothed AI matting inference ms
     ExpressionLiveState liveExpr;
     std::vector<StickerEntry> stickers;
     bool stickerRefreshRequested = false;
@@ -80,11 +82,20 @@ struct UiState {
     std::string presetSaveName;
     bool presetCreateRequested = false;   // "+" adds a brand-new scene using clean default config
     std::string presetCreateName;
+    bool presetDuplicateRequested = false; // "复" clones current scene into a new scene
+    std::string presetDuplicateName;
+    bool presetRenameRequested = false;   // rename an existing scene
+    std::string presetRenameOldPath;
+    std::string presetRenameOldName;
+    std::string presetRenameNewName;
     std::string presetLoadPath;
     std::string presetLoadName;
     std::string presetDeletePath;
     std::string presetExportPath;
     bool presetImportRequested = false;
+    bool cameraReconnecting = false;      // USB auto-reconnect active
+    std::string healthHint;               // non-intrusive lighting/fps diagnostic hint
+    bool healthHintDismissed = false;
     bool softcamRegistered = true;
     bool registerSoftcamRequested = false;
     std::vector<LutEntry> luts;

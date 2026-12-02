@@ -35,3 +35,8 @@ bool ExportUserPresetFile(const std::string& pathUtf8, const BeautyParams& param
 
 // Deletes a user preset file (UTF-8 path).
 bool DeleteUserPresetFile(const std::string& pathUtf8);
+
+// Renames a user preset file within presetsDir (UTF-8 paths).
+bool RenameUserPresetFile(const std::string& presetsDirUtf8, const std::string& oldPathUtf8,
+                          const std::string& newNameUtf8, std::string& outNewPathUtf8,
+                          std::string& outCleanNameUtf8, std::string& err);

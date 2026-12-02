@@ -137,6 +137,8 @@ const char* kChromaKeyFragmentShader = R"(
     uniform float keyOn;        // 1.0 = matting enabled, 0.0 = exact passthrough
     uniform float keyMode;      // 0.0 = AI portrait matting, 1.0 = green/blue chroma key
     uniform float maskReady;    // 1.0 = valid AI matte bound on slot 2
+    uniform float maskStepX;    // 1.0 / maskWidth (256 for MediaPipe, 512 for RVM HD)
+    uniform float maskStepY;    // 1.0 / maskHeight (144 for MediaPipe, 288 for RVM HD)
     uniform float keyR;
     uniform float keyG;
     uniform float keyB;
@@ -224,7 +226,8 @@ const char* kChromaKeyFragmentShader = R"(
                 return;
             }
             vec2 muv = textureCoordinate2;
-            vec2 mstep = vec2(1.0 / 256.0, 1.0 / 144.0);
+            vec2 mstep = vec2(maskStepX > 0.0001 ? maskStepX : (1.0 / 256.0),
+                              maskStepY > 0.0001 ? maskStepY : (1.0 / 144.0));
             float mC = texture2D(inputImageTexture2, muv).r;
             float mL = texture2D(inputImageTexture2, clamp(muv + vec2(-mstep.x, 0.0), vec2(0.0), vec2(1.0))).r;
             float mR = texture2D(inputImageTexture2, clamp(muv + vec2( mstep.x, 0.0), vec2(0.0), vec2(1.0))).r;
@@ -489,8 +492,10 @@ bool ChromaKeyFilter::SetBackgroundFile(const std::string& utf8Path) {
 
 void ChromaKeyFilter::SetPortraitMask(const PortraitMask& mask) {
     if (!filter_) return;
-    const size_t expected = (size_t)PortraitMask::kWidth * PortraitMask::kHeight * 4;
-    if (!mask.valid || mask.rgba.size() != expected) {
+    const int mw = mask.width;
+    const int mh = mask.height;
+    const size_t expected = (mw > 0 && mh > 0) ? (size_t)mw * mh * 4 : 0;
+    if (!mask.valid || expected == 0 || mask.rgba.size() != expected) {
         if (maskValid_) {
             maskValid_ = false;
             lastMaskSeq_ = 0;
@@ -501,13 +506,22 @@ void ChromaKeyFilter::SetPortraitMask(const PortraitMask& mask) {
     }
     if (maskValid_ && mask.seq == lastMaskSeq_ && maskSource_) return;
 
-    auto src = gpupixel::SourceImage::CreateFromBuffer(PortraitMask::kWidth, PortraitMask::kHeight,
-                                                       4, mask.rgba.data());
+    auto src = gpupixel::SourceImage::CreateFromBuffer(mw, mh, 4, mask.rgba.data());
     if (!src) return;
     src->AddSink(filter_, 2);
     maskSource_ = src;
     maskValid_ = true;
     lastMaskSeq_ = mask.seq;
+
+    const float sx = 1.0f / (float)mw;
+    const float sy = 1.0f / (float)mh;
+    gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
+        gpupixel::GPUPixelGLProgram* prog = filter_->GetGlProgram();
+        if (prog) {
+            prog->SetUniformValue("maskStepX", sx);
+            prog->SetUniformValue("maskStepY", sy);
+        }
+    });
 }
 
 void ChromaKeyFilter::SetParams(const ChromaKeyParams& p) {
