@@ -57,15 +57,6 @@ if exist "%ROOT%\luts" (
     if not exist "%DIST%\luts" md "%DIST%\luts"
     xcopy /y /q "%ROOT%\luts\*.cube" "%DIST%\luts\" >nul 2>&1
 )
-if exist "%ROOT%\ar_effects" (
-    if not exist "%DIST%\ar_effects" md "%DIST%\ar_effects"
-    xcopy /y /q "%ROOT%\ar_effects\*.png" "%DIST%\ar_effects\" >nul 2>&1
-    xcopy /y /q "%ROOT%\ar_effects\*.jpg" "%DIST%\ar_effects\" >nul 2>&1
-)
-if exist "%ROOT%\docs\MediaPipe_468_UV_Template.png" (
-    if not exist "%DIST%\docs" md "%DIST%\docs"
-    copy /y "%ROOT%\docs\MediaPipe_468_UV_Template.png" "%DIST%\docs\" >nul 2>&1
-)
 if exist "%ROOT%\backgrounds" (
     if not exist "%DIST%\backgrounds" md "%DIST%\backgrounds"
     xcopy /y /q "%ROOT%\backgrounds\*.png" "%DIST%\backgrounds\" >nul 2>&1

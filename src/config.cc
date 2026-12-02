@@ -195,7 +195,6 @@ void ApplyPreset(Preset p, BeautyParams& params) {
         params.contactShade = 0;
         params.brightEye = 0.0f;
         params.whitenTeeth = 0.0f;
-        params.arEffectPath.clear();
         params.videoFxStyle = 0;
         params.lutPath.clear();
         params.lutStrength = 0.0f;
@@ -529,7 +528,6 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     GetFloat(json, "sticker_offset_y", cfg.beauty.stickerOffsetY);
 
     // Overlay / PNG border & mask pass
-    GetString(json, "ar_effect_path", cfg.beauty.arEffectPath);
     GetString(json, "overlay_path", cfg.beauty.overlayPath);
     GetInt(json, "overlay_mode", cfg.beauty.overlayMode);
     GetInt(json, "overlay_blend", cfg.beauty.overlayBlend);
@@ -866,9 +864,6 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"portrait_native\": %s,\n",
               cfg.beauty.portraitNative ? "true" : "false");
-    out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"ar_effect_path\": \"%s\",\n",
-              EscapeJson(cfg.beauty.arEffectPath).c_str());
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"video_fx_style\": %d,\n", cfg.beauty.videoFxStyle);
     out += buf;

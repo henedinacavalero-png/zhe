@@ -113,8 +113,6 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
     if (!freqSkinOk) Logf("[ENGINE] frequency-separation skin filter unavailable, falling back to BeautyFace");
     const bool makeupOk = makeup_.Init();
     if (!makeupOk) Logf("[ENGINE] natural makeup filter unavailable");
-    const bool arMeshOk = arMesh_.Init();
-    if (!arMeshOk) Logf("[ENGINE] AR 468-vertex face mesh filter unavailable");
     const bool colorOk = color_.Init();
     if (!colorOk) Logf("[ENGINE] color effect unavailable, chain stays classical");
     const bool animFxOk = animFx_.Init();
@@ -172,11 +170,6 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
         tail->AddSink(makeup_.Shared());
         tail = makeup_.Shared();
     }
-    if (arMeshOk && arMesh_.Shared()) {
-        // Explicit slot 0: slot 1 receives the GPU-rasterized 468-vertex UV mesh FBO.
-        tail->AddSink(arMesh_.Shared(), 0);
-        tail = arMesh_.Shared();
-    }
 
     // Colour pass sits between the skin smoothing and the final overlay/readback.
     std::shared_ptr<gpupixel::Filter> afterColor;
@@ -222,7 +215,6 @@ void BeautyEngine::Shutdown() {
     warp_.Shutdown();
     freqSkin_.Shutdown();
     makeup_.Shutdown();
-    arMesh_.Shutdown();
     color_.Shutdown();
     animFx_.Shutdown();
     overlay_.Shutdown();
@@ -519,14 +511,6 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         mp.eyebrow = MapFace(eyebrowV);
         mp.browColor = params.browColor;
         makeup_.Update(downstreamLm, downstreamTp, mp);
-    }
-
-    // OpenGL 468-vertex 3D AR Face Mesh UV texture pass (locked to post-warp landmarks).
-    const bool arMeshActive =
-        arMesh_.Ready() && !params.bypass && !params.muteAnim && !params.arEffectPath.empty();
-    if (arMesh_.Ready()) {
-        arMesh_.SetImageSize(in.width, in.height);
-        arMesh_.SetEffectFile(arMeshActive ? params.arEffectPath : std::string{});
     }
 
     // Colour / light / 3D LUT pass. Slider ranges are mapped here so the shader
@@ -877,7 +861,6 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     if (chroma_.Ready()) chroma_.RenderBackgroundInput();
     if (color_.Ready()) color_.RenderLutInput();
     if (warp_.Ready()) warp_.RenderDispInput();
-    if (arMesh_.Ready()) arMesh_.RenderMeshInput(downstreamLm, downstreamTp, arMeshActive);
     if (animFx_.Ready()) animFx_.RenderStickerInput();
     if (overlay_.Ready()) overlay_.RenderOverlayInput();
     src->Render();
