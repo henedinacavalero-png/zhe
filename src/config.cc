@@ -393,6 +393,33 @@ Preset PresetFromKey(const std::string& key) {
     return Preset::Custom;
 }
 
+// Restrained, unisex everyday light-beauty baseline for initial 场景1 & "恢复推荐默认":
+// Clean smooth skin with high micro-texture retention, subtle brightening/ruddy,
+// gentle under-eye lift, very restrained slimFace/bigEye + glasses protection ON,
+// zero makeup / zero filter tint / zero stickers.
+void ApplyRecommendedBeauty(BeautyParams& params) {
+    params.smooth = 3.0f;
+    params.skinTexture = 6.5f;
+    params.white = 2.0f;
+    params.sharpen = 1.8f;
+    params.ruddy = 1.2f;
+    params.darkCircle = 2.0f;
+    params.nasolabial = 1.2f;
+    params.slimFace = 1.5f;
+    params.bigEye = 1.0f;
+    params.chin = 0.0f;
+    params.noseSlim = 0.8f;
+    params.smile = 0.0f;
+    params.forehead = 0.0f;
+    params.sculpt = FaceWarpParams{};
+    params.sculpt.slimFace = 0.15f;
+    params.sculpt.bigEye = 0.10f;
+    params.sculpt.noseSlim = 0.08f;
+    params.sculpt.glassesProtect = true;
+    params.muteSkin = false;
+    params.muteWarp = false;
+}
+
 Preset MatchPreset(const BeautyParams& params) {
     const Preset candidates[] = {Preset::Natural, Preset::Fresh, Preset::Backlight, Preset::Original};
     for (Preset p : candidates) {

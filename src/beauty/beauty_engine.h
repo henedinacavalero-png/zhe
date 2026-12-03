@@ -183,6 +183,13 @@ public:
     // Portrait alpha matte from PersonSegmenter (used when chromaKeyMode == 0).
     void SetPortraitMask(const PortraitMask& mask) { portraitMask_ = mask; }
 
+    struct FrameLightDiag {
+        bool valid = false;
+        bool tooDark = false;
+        bool strongBlueCast = false;
+    };
+    FrameLightDiag LightDiag() const { return lightDiag_; }
+
     // Resets the temporal EMA state of auto WB + backlight WDR alignment
     // (call when attaching or switching cameras so it converges immediately).
     void ResetAutoColorAlign() {
@@ -192,6 +199,8 @@ public:
         autoExp_ = 1.0f;
         autoWdr_ = 0.0f;
         autoAlignFrames_ = 0;
+        lightDiag_ = FrameLightDiag{};
+        lightDiagTick_ = 0;
     }
 
     // Live 468-pt micro-expression status for UI trigger lights.
@@ -246,6 +255,8 @@ private:
     float autoExp_ = 1.0f;
     float autoWdr_ = 0.0f;
     int autoAlignFrames_ = 0;
+    FrameLightDiag lightDiag_{};
+    int lightDiagTick_ = 0;
     bool inited_ = false;
     std::string lastError_;
 };

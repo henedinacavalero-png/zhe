@@ -155,8 +155,10 @@ public:
     const FaceLandmarks& WarpedScreenLandmarks() const { return warpedScreenLm_; }
 
 private:
-    static constexpr int kGridW = 160;
-    static constexpr int kGridH = 90;
+    // 256x144 16-bit dense displacement grid (2.56x denser than 160x90 for silky
+    // sub-pixel eye, nose-wing, lip and glasses-frame contours; O(1) on GPU).
+    static constexpr int kGridW = 256;
+    static constexpr int kGridH = 144;
     static constexpr float kMaxDisp = 0.12f;
 
     std::shared_ptr<gpupixel::Filter> filter_;

@@ -97,13 +97,13 @@ void ResizeToPlanarRgb(const uint8_t* bgra, int w, int h, int stride, int dstW, 
     }
 }
 
-// One-Euro filter: smooth when slow, near-zero lag when moving.
-// Coordinates are normalised 0..1, so beta must be ~20-30 for head motion
-// (velocity ~0.05..0.3 / s) to open cutoff immediately without trailing.
+// One-Euro filter: ultra-stable when sitting still (low minCutoff suppresses
+// low-light / glasses micro-jitter), while high beta opens cutoff immediately
+// on head turns or blinks for near-zero lag.
 struct OneEuro {
-    float minCutoff = 4.0f;
-    float beta = 25.0f;
-    float dCutoff = 2.0f;
+    float minCutoff = 1.6f;
+    float beta = 32.0f;
+    float dCutoff = 1.5f;
     float xPrev = 0.0f;
     float dxPrev = 0.0f;
     double tPrev = 0.0;
@@ -500,16 +500,34 @@ bool FaceTracker::Impl::RunOnce(const uint8_t* bgra, int w, int h, int stride, u
     static std::vector<float> meshBuf;
     const int mw = meshW, mh = meshH;
     meshBuf.assign((size_t)mw * mh * 3, 0.0f);
+    // True bilinear ROI sampling into 192x192 FaceMesh input: eliminates
+    // nearest-neighbor sub-pixel spatial aliasing and reduces landmark jitter.
+    const float stepY = (float)rh / (float)mh;
+    const float stepX = (float)rw / (float)mw;
     for (int y = 0; y < mh; ++y) {
-        const int sy = std::max(0, std::min(h - 1, (int)std::floor(ry + (y + 0.5f) * (float)rh / (float)mh)));
-        const uint8_t* row = bgra + (size_t)sy * stride;
+        const float fy = std::max(0.0f, std::min((float)(h - 1), ry + (y + 0.5f) * stepY - 0.5f));
+        const int y0 = (int)fy;
+        const int y1 = std::min(h - 1, y0 + 1);
+        const float wy = fy - (float)y0;
+        const float iwy = 1.0f - wy;
+        const uint8_t* row0 = bgra + (size_t)y0 * stride;
+        const uint8_t* row1 = bgra + (size_t)y1 * stride;
         for (int x = 0; x < mw; ++x) {
-            const int sx = std::max(0, std::min(w - 1, (int)std::floor(rx + (x + 0.5f) * (float)rw / (float)mw)));
-            const uint8_t* px = row + (size_t)sx * 4;
+            const float fx =
+                std::max(0.0f, std::min((float)(w - 1), rx + (x + 0.5f) * stepX - 0.5f));
+            const int x0 = (int)fx;
+            const int x1 = std::min(w - 1, x0 + 1);
+            const float wx = fx - (float)x0;
+            const float iwx = 1.0f - wx;
+            const uint8_t* p00 = row0 + (size_t)x0 * 4;
+            const uint8_t* p01 = row0 + (size_t)x1 * 4;
+            const uint8_t* p10 = row1 + (size_t)x0 * 4;
+            const uint8_t* p11 = row1 + (size_t)x1 * 4;
+            const float w00 = iwx * iwy, w01 = wx * iwy, w10 = iwx * wy, w11 = wx * wy;
             float* d = meshBuf.data() + ((size_t)y * mw + x) * 3;
-            d[0] = (float)px[2] / 255.0f;  // MediaPipe: RGB 0..1
-            d[1] = (float)px[1] / 255.0f;
-            d[2] = (float)px[0] / 255.0f;
+            d[0] = (p00[2] * w00 + p01[2] * w01 + p10[2] * w10 + p11[2] * w11) * (1.0f / 255.0f);
+            d[1] = (p00[1] * w00 + p01[1] * w01 + p10[1] * w10 + p11[1] * w11) * (1.0f / 255.0f);
+            d[2] = (p00[0] * w00 + p01[0] * w01 + p10[0] * w10 + p11[0] * w11) * (1.0f / 255.0f);
         }
     }
 

@@ -15,14 +15,14 @@ USB Camera (MF 6-tier fallback / DirectShow fallback)
    │  BGRA 1080p@30fps
    ▼
 [Async AI Workers — ONNX Runtime (Delay-Loaded)]
-   ├─ FaceTracker: YuNet + MediaPipe 468-pt FaceMesh (ROI tracking, warped landmark sync)
+   ├─ FaceTracker: YuNet + MediaPipe 468-pt FaceMesh (Bilinear ROI, One-Euro stabilized, warped sync)
    └─ PersonSegmenter: MediaPipe Selfie 256p (~3-4ms) / RVM MobileNetV3 448p (~15-20ms)
    │
    ▼
 [OpenGL GPU Filter Chain (GLSL 1.20)]
    1. TransformFilter        — BGRA->RGBA GPU swizzle, zoom/pan/mirror/flip/rotate, 4:3 / 9:16
    2. ChromaKeyFilter        — AI portrait matting (JBU upsample) / YCbCr chroma key / bokeh blur
-   3. FaceWarpFilter         — 160x90 16-bit dense displacement map, 7-zone sculpt + glasses guard
+   3. FaceWarpFilter         — 256x144 16-bit dense displacement map, 7-zone sculpt + glasses guard
    4. FreqSkinFilter         — single-pass frequency-separation smooth + high-freq texture retention
    5. NaturalMakeupFilter    — 468-pt aligned lip/eyeshadow/aegyo-sal/contacts/blush/contour/brow/teeth
    6. ColorEffectFilter      — portrait light, tone styles, trilinear .cube 3D LUT, optional auto-WB/WDR
@@ -44,7 +44,7 @@ SinkRawData (RGBA readback) + SSSE3 RGBA->BGR24
   - `gpupixel.dll`、`softcam.dll`、`onnxruntime.dll`、`mf*.dll` 均采用 `/DELAYLOAD` 延迟加载，降低进程启动与摄像头初始化干扰。
 - **GPU 人像美颜与五官精修**
   - **高低频分离美肤**：单 Pass 实现低频肤色均匀化与高频皮肤质感保留，辅以美白、锐化、红润、祛黑眼圈与淡化法令纹。
-  - **稠密位移场五官整形**：基于 `160×90` 16-bit 位移场贴图实现 `O(1)` 采样形变，涵盖比例、脸型、眼睛、鼻子、嘴巴、眉毛及其他 7 大类（含单侧微调与眼镜防畸变保护），四边严格锁定零背景拉扯，并将形变后 468 点坐标同步至下游美妆与贴纸管线。
+  - **稠密位移场五官整形**：基于 `256×144` 16-bit 位移场贴图实现 `O(1)` 亚像素采样形变，结合双线性 FaceMesh ROI 采样与 One-Euro 抗抖滤波，涵盖比例、脸型、眼睛、鼻子、嘴巴、眉毛及其他 7 大类（含单侧微调与眼镜防畸变保护），四边严格锁定零背景拉扯，并将形变后 468 点坐标同步至下游美妆与贴纸管线。
 - **468 点对齐美妆与面部贴纸**
   - 美妆支持 6 套一键主题搭配及单项微调（8 色号 × 3 质感口红、6 色系双层眼影、卧蚕、4 色虹膜美瞳、亮眼、4 风格腮红、立体修容与鼻梁高光、4 色雾眉、美牙）。
   - 面部贴纸内置 12 款透明 PNG，按头顶/眼部/脸颊自动锚定并跟随头部旋转，支持自定义导入并持久化至 `stickers\`。
@@ -53,7 +53,7 @@ SinkRawData (RGBA readback) + SSSE3 RGBA->BGR24
   - 抠图支持无绿幕 AI 前景分割（流畅 256p / RVM 时序 448p 双引擎）与绿/蓝幕色度键（吸管取色、溢色抑制），背景支持纯色、前景感知背景虚化及自定义图片（导入自动持久化至 `backgrounds\`）。
 - **虚拟摄像头输出与工程化细节**
   - 支持 `16:9` 横屏、`4:3` 裁切及 `9:16` 竖屏（支持原生 `1080×1920` 竖屏流与 `16:9` 兼容黑边模式）。
-  - 首次启动自动免管理员完成 `HKCU` 32/64 位 Softcam COM 注册（另提供 `install.bat /S` 静默系统级注册脚本）；支持多场景 JSON 管理、图层树独立开关、托盘后台常驻及单实例唤醒。
+  - 首次启动自动免管理员完成 `HKCU` 32/64 位 Softcam COM 注册（另提供 `install.bat /S` 静默系统级注册脚本）；支持默认「场景1」自动拉起首个物理摄像头与轻美颜预设、参数防抖自动保存、界面内免管理员开机自启开关、多场景 JSON 管理、图层树独立开关、托盘后台常驻及单实例唤醒。
 
 ---
 

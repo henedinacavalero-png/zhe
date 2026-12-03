@@ -26,6 +26,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -75,6 +76,160 @@ std::string ExeDirUtf8() {
 double NowMs() {
     using namespace std::chrono;
     return (double)duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count() / 1000.0;
+}
+
+bool IsVirtualCameraName(const std::string& name) {
+    std::string lo;
+    lo.reserve(name.size());
+    for (unsigned char c : name) lo.push_back((char)std::tolower(c));
+    static const char* const kTokens[] = {
+        "softcam", "virtual", "obs ", "obs-", "yy", "manycam", "splitcam",
+        "xsplit", "snap camera", "droidcam", "iriun", "epoccam", "nvidia broadcast",
+        "ndi", "prism", "e2esoft", "ivcam", "camo", "mmhmm",
+    };
+    for (const char* tok : kTokens) {
+        if (lo.find(tok) != std::string::npos) return true;
+    }
+    if (name.find("虚拟") != std::string::npos) return true;
+    return false;
+}
+
+bool IsAutoStartEnabledW() {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ,
+                      &hKey) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0;
+    DWORD cb = 0;
+    const LONG rc = RegQueryValueExW(hKey, L"BeautyVCam", nullptr, &type, nullptr, &cb);
+    RegCloseKey(hKey);
+    return rc == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && cb > sizeof(wchar_t);
+}
+
+bool SetAutoStartEnabledW(bool enable) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE,
+                      &hKey) != ERROR_SUCCESS) {
+        return false;
+    }
+    LONG rc = ERROR_SUCCESS;
+    if (enable) {
+        wchar_t exeW[MAX_PATH * 2] = {};
+        const DWORD len =
+            GetModuleFileNameW(nullptr, exeW, (DWORD)(sizeof(exeW) / sizeof(exeW[0])));
+        if (len == 0) {
+            RegCloseKey(hKey);
+            return false;
+        }
+        std::wstring cmd = L"\"";
+        cmd += exeW;
+        cmd += L"\" --minimized";
+        rc = RegSetValueExW(hKey, L"BeautyVCam", 0, REG_SZ,
+                            reinterpret_cast<const BYTE*>(cmd.c_str()),
+                            (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
+    } else {
+        rc = RegDeleteValueW(hKey, L"BeautyVCam");
+        if (rc == ERROR_FILE_NOT_FOUND) rc = ERROR_SUCCESS;
+    }
+    RegCloseKey(hKey);
+    return rc == ERROR_SUCCESS;
+}
+
+uint64_t ParamsDigest(const BeautyParams& p) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mixBytes = [&](const void* data, size_t n) {
+        const uint8_t* b = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= (uint64_t)b[i];
+            h *= 1099511628211ULL;
+        }
+    };
+    auto mixF = [&](float v) {
+        if (v == 0.0f) v = 0.0f;  // normalize -0.0f
+        mixBytes(&v, sizeof(v));
+    };
+    auto mixI = [&](int v) { mixBytes(&v, sizeof(v)); };
+    auto mixB = [&](bool v) {
+        const uint8_t b = v ? 1 : 0;
+        mixBytes(&b, 1);
+    };
+    auto mixS = [&](const std::string& s) {
+        const uint32_t sz = (uint32_t)s.size();
+        mixBytes(&sz, sizeof(sz));
+        if (!s.empty()) mixBytes(s.data(), s.size());
+    };
+    mixF(p.smooth);
+    mixF(p.skinTexture);
+    mixF(p.white);
+    mixF(p.brightness);
+    mixB(p.mirror);
+    mixF(p.sharpen);
+    mixF(p.ruddy);
+    mixF(p.slimFace);
+    mixF(p.bigEye);
+    mixF(p.chin);
+    mixF(p.noseSlim);
+    mixF(p.smile);
+    mixF(p.forehead);
+    mixBytes(&p.sculpt, sizeof(p.sculpt));
+    mixF(p.darkCircle);
+    mixF(p.nasolabial);
+    mixF(p.eyebrow);
+    mixI(p.browColor);
+    mixF(p.lipstick);
+    mixI(p.lipstickColor);
+    mixI(p.lipFinish);
+    mixF(p.blusher);
+    mixI(p.blusherStyle);
+    mixF(p.contour);
+    mixF(p.eyeshadow);
+    mixI(p.eyeshadowColor);
+    mixF(p.aegyoSal);
+    mixF(p.contactLens);
+    mixI(p.contactShade);
+    mixF(p.brightEye);
+    mixF(p.whitenTeeth);
+    mixB(p.autoColorAlign);
+    mixF(p.shadowLift);
+    mixF(p.highlightRoll);
+    mixF(p.faceLight);
+    mixF(p.softGlow);
+    mixF(p.contrast);
+    mixF(p.vibrance);
+    mixF(p.warmth);
+    mixF(p.tint);
+    mixI(p.toneStyle);
+    mixF(p.toneStrength);
+    mixS(p.lutPath);
+    mixF(p.lutStrength);
+    mixF(p.zoom);
+    mixF(p.panX);
+    mixF(p.panY);
+    mixB(p.flipV);
+    mixI(p.rotation);
+    mixB(p.crop43);
+    mixB(p.portrait916);
+    mixB(p.portraitNative);
+    mixS(p.stickerPath);
+    mixF(p.stickerScale);
+    mixF(p.stickerOffsetY);
+    mixB(p.chromaEnabled);
+    mixI(p.chromaKeyMode);
+    mixI(p.chromaAiModel);
+    mixF(p.chromaKeyR);
+    mixF(p.chromaKeyG);
+    mixF(p.chromaKeyB);
+    mixF(p.chromaSimilarity);
+    mixF(p.chromaSmoothness);
+    mixF(p.chromaSpill);
+    mixF(p.chromaBgBlur);
+    mixI(p.chromaBgMode);
+    mixI(p.chromaSolidIndex);
+    mixS(p.chromaBgPath);
+    return h;
 }
 
 double PrivateBytesMB() {
@@ -3471,12 +3626,15 @@ int main(int argc, char** argv) {
     const std::string presetsDir = rootUtf8 + "\\presets";
     ui.userPresets = ScanUserPresets(presetsDir);
     ui.softcamRegistered = IsSoftcamRegistered();
+    ui.autoStartEnabled = IsAutoStartEnabledW();
     {
         const std::wstring rvmW = ExeDirW() + L"\\models\\rvm_mobilenetv3_fp32.onnx";
         ui.hasRvmModel = (GetFileAttributesW(rvmW.c_str()) != INVALID_FILE_ATTRIBUTES);
     }
 
     // Ensure default scene "场景1" exists and is selected on startup.
+    // Fresh "场景1" initializes with a restrained, unisex everyday light-beauty baseline;
+    // subsequent new scenes ("+") stay clean original defaults for manual setup.
     {
         std::string scene1Path;
         for (const auto& up : ui.userPresets) {
@@ -3493,11 +3651,12 @@ int main(int argc, char** argv) {
             if (LoadUserPresetFile(scene1Path, loaded)) {
                 ui.params = loaded;
             } else {
-                ui.params = BeautyParams{};
+                ApplyRecommendedBeauty(ui.params);
             }
             ui.activeUserPreset = "场景1";
         } else {
             BeautyParams fresh;
+            ApplyRecommendedBeauty(fresh);
             std::string outPath, perr;
             SaveUserPreset(presetsDir, "场景1", fresh, outPath, perr, "");
             ui.userPresets = ScanUserPresets(presetsDir);
@@ -3505,6 +3664,31 @@ int main(int argc, char** argv) {
             ui.activeUserPreset = "场景1";
         }
     }
+
+    // Determine startup physical camera for default "场景1":
+    // prefer saved physical camera (config.json) if still present, otherwise first physical camera.
+    int startupAutoAttachIdx = -1;
+    if (!autoOpenForSnapshot && !devices.empty()) {
+        if (!cfg.deviceName.empty() && !IsVirtualCameraName(cfg.deviceName)) {
+            for (int i = 0; i < (int)devices.size(); ++i) {
+                if (devices[i] == cfg.deviceName) {
+                    startupAutoAttachIdx = i;
+                    break;
+                }
+            }
+        }
+        if (startupAutoAttachIdx < 0) {
+            for (int i = 0; i < (int)devices.size(); ++i) {
+                if (devices[i].find("DirectShow Softcam") != std::string::npos) continue;
+                if (!IsVirtualCameraName(devices[i])) {
+                    startupAutoAttachIdx = i;
+                    break;
+                }
+            }
+        }
+    }
+    bool startupAutoAttachPending = (startupAutoAttachIdx >= 0);
+    int startupPumpCount = 0;
 
     PopupPreviewWindow popupWin;
     double nextPopupMs = 0.0;
@@ -3551,6 +3735,17 @@ int main(int argc, char** argv) {
     std::string activeCameraName;
     double cameraAttachedAtMs = 0.0;
     double nextReconnectMs = 0.0;
+    std::set<std::string> lightHintDoneCams;
+    int lightDiagStreak = 0;
+    uint64_t lastObservedDigest = ParamsDigest(ui.params);
+    uint64_t lastSavedDigest = lastObservedDigest;
+    double lastEditMs = 0.0;
+
+    auto syncSavedDigest = [&]() {
+        lastObservedDigest = ParamsDigest(ui.params);
+        lastSavedDigest = lastObservedDigest;
+        lastEditMs = NowMs();
+    };
 
     auto saveActiveSceneNow = [&]() {
         if (ui.activeUserPreset.empty()) return;
@@ -3575,6 +3770,9 @@ int main(int argc, char** argv) {
         splitW = splitH = 0;
         hasLiveFrame = false;
         activeCameraName.clear();
+        lightDiagStreak = 0;
+        ui.lightHintVisible = false;
+        ui.lightHintText.clear();
         ui.cameraAdded = false;
         ui.cameraReconnecting = false;
         ui.cameraError.clear();
@@ -3593,7 +3791,7 @@ int main(int argc, char** argv) {
         pushStandbyToOutputs();
     };
 
-    auto attachCameraNow = [&](int idx, bool showToast) -> bool {
+    auto attachCameraNow = [&](int idx, bool showToast, int waitTimeoutMs = 14000) -> bool {
         if (idx < 0 || idx >= (int)devices.size()) return false;
         // Zero-flicker fast path when target scene already uses the exact active camera.
         if (ui.cameraAdded && ui.deviceIndex == idx && capture.IsStreaming()) {
@@ -3611,16 +3809,21 @@ int main(int argc, char** argv) {
         beautySplitBuf.clear();
         rawSplitBuf.clear();
         splitW = splitH = 0;
+        lightDiagStreak = 0;
+        ui.lightHintVisible = false;
+        ui.lightHintText.clear();
 
         capture.Start(idx, g_capCfg, frameCallback);
-        if (!capture.WaitReady(14000)) {
+        if (!capture.WaitReady(waitTimeoutMs)) {
             const std::string rawErr = capture.LastError();
             Logf("[ERR] camera attach failed: %s", rawErr.c_str());
             if (!ui.cameraReconnecting) {
                 detachCameraNow(true);
                 ui.cameraError = FriendlyCameraErrorZh(rawErr);
-                ui.toastText = ui.cameraError;
-                ui.toastUntilMs = NowMs() + 4000.0;
+                if (showToast) {
+                    ui.toastText = ui.cameraError;
+                    ui.toastUntilMs = NowMs() + 4000.0;
+                }
             }
             return false;
         }
@@ -3653,6 +3856,7 @@ int main(int argc, char** argv) {
         }
         personSegmenter.ResetTemporal();
         saveActiveSceneNow();
+        syncSavedDigest();
         if (showToast) {
             ui.toastText = "已加入摄像头：" + devices[idx];
             ui.toastUntilMs = NowMs() + 2600.0;
@@ -3692,6 +3896,14 @@ int main(int argc, char** argv) {
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+
+        // ---- startup default "场景1" auto-attach first physical camera ----
+        if (startupAutoAttachPending && (startupPumpCount >= 1 || cfg.minimized)) {
+            startupAutoAttachPending = false;
+            Logf("[CAM] startup auto-attach for default 场景1 -> [%d] %s", startupAutoAttachIdx,
+                 devices[startupAutoAttachIdx].c_str());
+            attachCameraNow(startupAutoAttachIdx, false, 6000);
         }
 
         // ---- refresh device list ----
@@ -3782,6 +3994,7 @@ int main(int argc, char** argv) {
             out.push = pushEnabled;
             out.minimized = cfg.minimized;
             saveActiveSceneNow();
+            syncSavedDigest();
             std::string err;
             if (SaveConfig(configPath, out, err)) {
                 cfg = out;  // so a camera switch later re-applies what we just saved
@@ -3910,6 +4123,7 @@ int main(int argc, char** argv) {
                     ui.userPresets = ScanUserPresets(presetsDir);
                     ui.activeUserPreset = cleanName;
                     ui.params = defaultParams;
+                    syncSavedDigest();
                     sessionSceneCamera[cleanName].clear();
                     detachCameraNow(false);
                     ui.toastText = "已新建默认场景「" + cleanName + "」";
@@ -4008,6 +4222,7 @@ int main(int argc, char** argv) {
             if (LoadUserPresetFile(lp, loaded)) {
                 ui.params = loaded;
                 ui.params.bypass = false;
+                syncSavedDigest();
                 if (!targetName.empty()) ui.activeUserPreset = targetName;
                 // Restore target scene's in-session camera (empty -> standby without camera).
                 const auto it = sessionSceneCamera.find(ui.activeUserPreset);
@@ -4103,6 +4318,7 @@ int main(int argc, char** argv) {
                     }
                     ui.params = imp;
                     ui.params.bypass = false;
+                    syncSavedDigest();
                     detachCameraNow(false);
                     Logf("[PRESET] imported '%s'", picked.c_str());
                 }
@@ -4116,6 +4332,56 @@ int main(int argc, char** argv) {
             ui.softcamRegistered = IsSoftcamRegistered();
             Logf("[SOFTCAM] manual registration check -> %s",
                  ui.softcamRegistered ? "registered" : "still missing");
+        }
+        if (ui.autoStartToggleRequested) {
+            ui.autoStartToggleRequested = false;
+            const bool want = !ui.autoStartEnabled;
+            if (SetAutoStartEnabledW(want)) {
+                ui.autoStartEnabled = IsAutoStartEnabledW();
+                ui.toastText = ui.autoStartEnabled ? "已开启开机自启动（最小化到托盘）"
+                                                   : "已关闭开机自启动";
+                ui.toastUntilMs = NowMs() + 2400.0;
+                Logf("[APP] autostart -> %s", ui.autoStartEnabled ? "enabled" : "disabled");
+            } else {
+                ui.toastText = "开机自启动设置失败，请检查系统权限";
+                ui.toastUntilMs = NowMs() + 2600.0;
+            }
+        }
+        if (ui.openLogsRequested) {
+            ui.openLogsRequested = false;
+            const std::wstring logsDirW = ExeDirW() + L"\\logs";
+            CreateDirectoryW(logsDirW.c_str(), nullptr);
+            ShellExecuteW(window.Handle(), L"open", logsDirW.c_str(), nullptr, nullptr,
+                          SW_SHOWNORMAL);
+        }
+        if (ui.lightHintAcceptRequested) {
+            ui.lightHintAcceptRequested = false;
+            ui.params.autoColorAlign = true;
+            ui.lightHintVisible = false;
+            ui.lightHintText.clear();
+            if (!activeCameraName.empty()) lightHintDoneCams.insert(activeCameraName);
+            Logf("[LIGHT] user accepted smart color align hint for '%s'", activeCameraName.c_str());
+        }
+        if (ui.lightHintDismissRequested) {
+            ui.lightHintDismissRequested = false;
+            ui.lightHintVisible = false;
+            ui.lightHintText.clear();
+            if (!activeCameraName.empty()) lightHintDoneCams.insert(activeCameraName);
+        }
+
+        // ---- Debounced silent auto-save for active scene (1.5s after slider edits stop) ----
+        {
+            const uint64_t curDigest = ParamsDigest(ui.params);
+            const double nowAutoMs = NowMs();
+            if (curDigest != lastObservedDigest) {
+                lastObservedDigest = curDigest;
+                lastEditMs = nowAutoMs;
+            } else if (lastObservedDigest != lastSavedDigest && !ui.activeUserPreset.empty() &&
+                       (nowAutoMs - lastEditMs) >= 1500.0) {
+                saveActiveSceneNow();
+                lastSavedDigest = lastObservedDigest;
+                ui.autoSavedUntilTickMs = (double)GetTickCount64() + 1800.0;
+            }
         }
 
         // ---- Face stickers scan / import ----
@@ -4378,6 +4644,35 @@ int main(int argc, char** argv) {
                 const int ow = engine.OutputWidth(), oh = engine.OutputHeight();
                 ui.liveExpr = engine.LiveExpressions();
 
+                // Passive one-shot light/WB hint (shown ONLY in left sidebar, never inside canvas,
+                // and at most once per camera per session after 2.5s warmup + ~1.5s continuous issue).
+                if (ui.params.autoColorAlign) {
+                    lightDiagStreak = 0;
+                    ui.lightHintVisible = false;
+                } else if (!activeCameraName.empty() && !ui.lightHintVisible &&
+                           lightHintDoneCams.find(activeCameraName) == lightHintDoneCams.end() &&
+                           (NowMs() - cameraAttachedAtMs) >= 2500.0) {
+                    const BeautyEngine::FrameLightDiag ld = engine.LightDiag();
+                    if (ld.valid && (ld.tooDark || ld.strongBlueCast)) {
+                        if (++lightDiagStreak >= 45) {
+                            lightHintDoneCams.insert(activeCameraName);
+                            ui.lightHintVisible = true;
+                            if (ld.tooDark && ld.strongBlueCast) {
+                                ui.lightHintText = "画面偏暗且偏冷，建议开启校准";
+                            } else if (ld.tooDark) {
+                                ui.lightHintText = "环境偏暗或背光，建议开启提亮";
+                            } else {
+                                ui.lightHintText = "灯光偏冷泛蓝，建议开启白平衡";
+                            }
+                            Logf("[LIGHT] sidebar hint shown once for '%s' (dark=%d blue=%d)",
+                                 activeCameraName.c_str(), ld.tooDark ? 1 : 0,
+                                 ld.strongBlueCast ? 1 : 0);
+                        }
+                    } else {
+                        lightDiagStreak = 0;
+                    }
+                }
+
                 if (popupWin.IsOpen() && NowMs() >= nextPopupMs) {
                     popupWin.PresentRgba(engine.Output(), ow, oh);
                     nextPopupMs = NowMs() + 50.0;  // smooth 20 Hz mini-preview
@@ -4537,6 +4832,7 @@ int main(int argc, char** argv) {
             const int pw = !showVideo ? 0 : (haveSplit ? splitW : engine.OutputWidth());
             const int ph = !showVideo ? 0 : (haveSplit ? splitH : engine.OutputHeight());
             window.Pump(ui, pBeauty, pw, ph, pRaw);
+            if (startupPumpCount < 2) ++startupPumpCount;
             if (loopTrace) {
                 accPump += std::chrono::duration<double, std::milli>(
                                std::chrono::steady_clock::now() - tPump0).count();

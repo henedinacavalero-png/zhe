@@ -679,6 +679,48 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
             gp.autoWbB = autoWbB_;
             gp.autoExp = autoExp_;
             gp.autoWdr = autoWdr_;
+            lightDiag_.valid = true;
+            lightDiag_.tooDark = false;
+            lightDiag_.strongBlueCast = false;
+        } else if (!params.autoColorAlign && !params.bypass && in.width >= 40 && in.height >= 24 &&
+                   !in.data.empty() && (++lightDiagTick_ % 10 == 1)) {
+            // Ultra-light passive 20x12 sample (240 px, <0.01ms every 10 frames) to detect
+            // severely dark or cold-blue raw camera feeds for the one-shot outside-canvas hint.
+            constexpr int kPW = 20, kPH = 12;
+            double sumL = 0.0, wallR = 0.0, wallB = 0.0;
+            int wallCnt = 0, darkSubj = 0, subjTot = 0;
+            for (int gy = 0; gy < kPH; ++gy) {
+                const int py = (gy * (in.height - 1)) / (kPH - 1);
+                const uint8_t* row = in.data.data() + (size_t)py * in.stride;
+                for (int gx = 0; gx < kPW; ++gx) {
+                    const int px = (gx * (in.width - 1)) / (kPW - 1);
+                    const uint8_t* q = row + (size_t)px * 4;
+                    const float b = q[0] * (1.0f / 255.0f);
+                    const float g = q[1] * (1.0f / 255.0f);
+                    const float r = q[2] * (1.0f / 255.0f);
+                    const float l = 0.299f * r + 0.587f * g + 0.114f * b;
+                    sumL += l;
+                    const float mx = (std::max)(r, (std::max)(g, b));
+                    const float mn = (std::min)(r, (std::min)(g, b));
+                    const float sat = (mx > 1e-4f) ? ((mx - mn) / mx) : 0.0f;
+                    if (l > 0.35f && sat < 0.42f && gy < 9) {
+                        wallR += r;
+                        wallB += b;
+                        ++wallCnt;
+                    }
+                    if (gy >= 5 && gy <= 11 && gx >= 4 && gx <= 15) {
+                        if (l < 0.28f) ++darkSubj;
+                        ++subjTot;
+                    }
+                }
+            }
+            const double meanL = sumL / (double)(kPW * kPH);
+            const double darkFrac = (subjTot > 0) ? ((double)darkSubj / (double)subjTot) : 0.0;
+            const bool blueCast = (wallCnt >= 18 && wallR > 0.1 && (wallB / wallR) > 1.18);
+            const bool tooDark = (meanL < 0.36 && darkFrac > 0.45);
+            lightDiag_.valid = true;
+            lightDiag_.tooDark = tooDark;
+            lightDiag_.strongBlueCast = blueCast;
         }
 
         color_.SetGrade(gp);

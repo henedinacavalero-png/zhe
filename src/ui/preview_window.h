@@ -116,6 +116,16 @@ struct UiState {
     bool saveFailed = false;     // last SaveConfig failed (e.g. read-only folder)
     bool captureAlive = true;    // false if MF capture thread stopped unexpectedly
     uint64_t frameStamp = 0;     // bumped by the app once per processed frame
+
+    // v5.4.0: autostart, logs shortcut, debounced auto-save indicator, outside-canvas light hint
+    bool autoStartEnabled = false;
+    bool autoStartToggleRequested = false;
+    bool openLogsRequested = false;
+    double autoSavedUntilTickMs = 0.0;
+    bool lightHintVisible = false;
+    std::string lightHintText;
+    bool lightHintAcceptRequested = false;
+    bool lightHintDismissRequested = false;
 };
 
 class PreviewWindow {

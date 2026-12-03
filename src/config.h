@@ -44,6 +44,8 @@ const char* PresetLabelZh(Preset p);   // "自然课堂" ... (UI)
 Preset PresetFromKey(const std::string& key);  // unknown -> Custom
 // Writes smooth/white/brightness/sharpen. Mirror is left untouched.
 void ApplyPreset(Preset p, BeautyParams& params);
+// Restrained, unisex everyday light-beauty baseline (used on initial 场景1 & "恢复推荐" button).
+void ApplyRecommendedBeauty(BeautyParams& params);
 // Reverse lookup: which preset do these values correspond to (Custom if none)?
 Preset MatchPreset(const BeautyParams& params);
 

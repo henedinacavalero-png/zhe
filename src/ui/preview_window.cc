@@ -1493,7 +1493,9 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             layers.push_back({"l_ex", "贴纸 - 面部贴纸", 5, 0, &ui.params.muteExpr, 5});
         }
 
-        const float treeH = bwmax(30.0f * S, saveBtnY - sy - 10.0f * S);
+        const float lightHintH = ui.lightHintVisible ? (56.0f * S) : 0.0f;
+        const float lightHintGap = ui.lightHintVisible ? (8.0f * S) : 0.0f;
+        const float treeH = bwmax(30.0f * S, saveBtnY - sy - 10.0f * S - lightHintH - lightHintGap);
         ImGui::SetCursorScreenPos(ImVec2(lx, sy));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
         ImGui::BeginChild("##layer_tree", ImVec2(lw, treeH), false, ImGuiWindowFlags_NoBackground);
@@ -1634,9 +1636,50 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         ImGui::EndChild();
         ImGui::PopStyleVar();
 
+        // Non-intrusive, one-shot light/WB hint card — strictly inside left sidebar (outside video canvas).
+        if (ui.lightHintVisible) {
+            const float lhY1 = saveBtnY - 8.0f * S;
+            const float lhY0 = lhY1 - lightHintH;
+            const ImVec2 hMin(lx, lhY0);
+            const ImVec2 hMax(lx + lw, lhY1);
+            dl->AddRectFilled(hMin, hMax, IM_COL32(255, 251, 235, 255), 7.0f * S);
+            dl->AddRect(hMin, hMax, IM_COL32(252, 211, 77, 255), 7.0f * S, 0, 1.0f);
+
+            // Top row: amber dot + compact message + dismiss cross
+            const float xSz = 18.0f * S;
+            const ImVec2 dMin(hMax.x - xSz - 4.0f * S, hMin.y + 4.0f * S);
+            const ImVec2 dMax(hMax.x - 4.0f * S, hMin.y + 4.0f * S + xSz);
+            auto dhit = probe("##lh_dismiss", dMin, dMax);
+            if (dhit.first) dl->AddRectFilled(dMin, dMax, IM_COL32(254, 243, 199, 255), 4.0f * S);
+            drawCross(dl, ImVec2((dMin.x + dMax.x) * 0.5f, (dMin.y + dMax.y) * 0.5f), 3.0f * S,
+                      dhit.first ? IM_COL32(146, 64, 14, 255) : IM_COL32(180, 83, 9, 220), 1.3f);
+            if (dhit.first) ImGui::SetTooltip("关闭提示（本次不再提醒）");
+            if (dhit.second) ui.lightHintDismissRequested = true;
+
+            dl->AddCircleFilled(ImVec2(hMin.x + 10.0f * S, hMin.y + 13.5f * S), 3.2f * S,
+                                JellyU32(theme_.amber));
+            dl->PushClipRect(ImVec2(hMin.x + 17.0f * S, hMin.y + 2.0f * S),
+                             ImVec2(dMin.x - 3.0f * S, hMin.y + 24.0f * S), true);
+            dl->AddText(fontSmall_, 11.0f * S, ImVec2(hMin.x + 18.0f * S, hMin.y + 7.5f * S),
+                        IM_COL32(146, 64, 14, 255),
+                        ui.lightHintText.empty() ? "环境光线偏暗，建议开启校准"
+                                                 : ui.lightHintText.c_str());
+            dl->PopClipRect();
+
+            // Bottom row: 1-click enable smart WB & backlight button
+            const ImVec2 aMin(hMin.x + 8.0f * S, hMax.y - 24.0f * S);
+            const ImVec2 aMax(hMax.x - 8.0f * S, hMax.y - 5.0f * S);
+            auto ahit = probe("##lh_accept", aMin, aMax);
+            dl->AddRectFilled(aMin, aMax, ahit.first ? colAccentHover : colAccent, 5.0f * S);
+            drawCentered(dl, fontSmall_, 11.2f * S, aMin, aMax, JellyU32(theme_.ink),
+                         "一键开启智能校准");
+            if (ahit.second) ui.lightHintAcceptRequested = true;
+        }
+
         // Classroom hotkeys (active whenever no text input has focus)
         static double toastUntil = 0.0;
-        const double nowS = (double)GetTickCount64() / 1000.0;
+        const double nowTickMs = (double)GetTickCount64();
+        const double nowS = nowTickMs / 1000.0;
         if (!ImGui::GetIO().WantTextInput) {
             if (ImGui::IsKeyPressed(ImGuiKey_M, false)) ui.params.mirror = !ui.params.mirror;
             if (ImGui::IsKeyPressed(ImGuiKey_B, false)) ui.splitCompare = !ui.splitCompare;
@@ -1673,13 +1716,14 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         auto save = probe("##savecfg", sbMin, sbMax);
         dl->AddRectFilled(sbMin, sbMax, save.first ? JellyU32(theme_.pillBg) : colWhite, 8.0f * S);
         dl->AddRect(sbMin, sbMax, colLine, 8.0f * S, 0, 1.0f);
+        const bool showAutoSaved = (nowS >= toastUntil) && (nowTickMs < ui.autoSavedUntilTickMs);
         const char* saveLbl = (nowS < toastUntil)
                                   ? (ui.saveFailed ? "保存失败" : "已保存场景与设置")
-                                  : "保存当前场景与设置";
+                                  : (showAutoSaved ? "已自动保存" : "保存当前场景与设置");
         const ImU32 saveCol = (nowS < toastUntil)
                                   ? (ui.saveFailed ? IM_COL32(220, 68, 68, 255)
                                                    : JellyU32(theme_.mintB))
-                                  : colInk;
+                                  : (showAutoSaved ? JellyU32(theme_.mintB) : colInk);
         drawCentered(dl, fontBody_, 13.0f * S, sbMin, sbMax, saveCol, saveLbl);
         if (save.first) ImGui::SetTooltip("保存当前场景及摄像头硬件/分辨率偏好 (Ctrl+S)");
         if (save.second) {
@@ -1820,6 +1864,29 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             const float rw = measureSize(fontSmall_, 11.5f * S, rstLbl).x + 18.0f * S;
             const ImVec2 rMin(dx + dw - rw, dy - 2.0f * S);
             const ImVec2 rMax(dx + dw, dy + 22.0f * S);
+
+            // On 美颜 -> 美肤, also provide a 1-click "恢复推荐" pill next to "重置本页"
+            if (ui.drawer == 1 && ui.beautySubTab == 0) {
+                const char* recLbl = "恢复推荐";
+                const float recW = measureSize(fontSmall_, 11.5f * S, recLbl).x + 16.0f * S;
+                const ImVec2 recMin(rMin.x - recW - 6.0f * S, dy - 2.0f * S);
+                const ImVec2 recMax(rMin.x - 6.0f * S, dy + 22.0f * S);
+                auto rechit = probe("##drawer_rec", recMin, recMax);
+                dl->AddRectFilled(recMin, recMax, rechit.first ? colSelBg : JellyU32(theme_.pillBg),
+                                  6.0f * S);
+                dl->AddRect(recMin, recMax, rechit.first ? colSelBorder : colLine, 6.0f * S, 0,
+                            1.0f);
+                drawCentered(dl, fontSmall_, 11.5f * S, recMin, recMax, colInk, recLbl);
+                if (rechit.first) {
+                    ImGui::SetTooltip("一键恢复大众自然轻美颜推荐参数（男女通用）");
+                }
+                if (rechit.second) {
+                    ApplyRecommendedBeauty(ui.params);
+                    ui.params.muteSkin = false;
+                    ui.params.muteWarp = false;
+                }
+            }
+
             auto rhit = probe("##drawer_reset", rMin, rMax);
             dl->AddRectFilled(rMin, rMax, rhit.first ? JellyU32(theme_.tagBg) : colWhite, 6.0f * S);
             dl->AddRect(rMin, rMax, rhit.first ? colInkDim : colLine, 6.0f * S, 0, 1.0f);
@@ -3593,6 +3660,34 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cy += 42.0f * S;
             }
 
+            // Autostart toggle (HKCU Run, zero-admin)
+            cdl->AddLine(ImVec2(cdx, cy), ImVec2(cdx + cdw, cy), colLine, 1.0f);
+            cy += 12.0f * S;
+            sectionHdr("开机与启动");
+            {
+                const ImVec2 aMin(cdx, cy);
+                const ImVec2 aMax(cdx + cdw, cy + 36.0f * S);
+                auto ahit = cprobe("##autostart_toggle", aMin, aMax);
+                const bool on = ui.autoStartEnabled;
+                cdl->AddRectFilled(aMin, aMax, on ? colSelBg : colWhite, 8.0f * S);
+                cdl->AddRect(aMin, aMax, on ? colSelBorder : (ahit.first ? colInkDim : colLine),
+                             8.0f * S, 0, on ? 1.5f : 1.0f);
+                cdl->AddCircleFilled(ImVec2(aMin.x + 14.0f * S, (aMin.y + aMax.y) * 0.5f),
+                                     4.0f * S, on ? JellyU32(theme_.mintB) : colLine);
+                cdl->AddText(fontBody_, 12.8f * S, ImVec2(aMin.x + 26.0f * S, aMin.y + 9.0f * S),
+                             colInk, "开机自动启动（托盘静默）");
+                const char* badge = on ? "已开启" : "未开启";
+                const float bw2 = measureSize(fontSmall_, 11.0f * S, badge).x;
+                cdl->AddText(fontSmall_, 11.0f * S,
+                             ImVec2(aMax.x - bw2 - 10.0f * S, aMin.y + 10.5f * S),
+                             on ? JellyU32(theme_.mintB) : colInkDim, badge);
+                if (ahit.second) ui.autoStartToggleRequested = true;
+                cy += 42.0f * S;
+                cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx, cy), colInkDim,
+                             "写入当前用户启动项，免管理员权限，开机自动在后台就绪。");
+                cy += 22.0f * S;
+            }
+
             // Classroom shortcuts quick reference
             cdl->AddLine(ImVec2(cdx, cy), ImVec2(cdx + cdw, cy), colLine, 1.0f);
             cy += 12.0f * S;
@@ -3611,6 +3706,29 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             for (const char* line : kShortcuts) {
                 cdl->AddText(fontSmall_, 11.5f * S, ImVec2(cdx + 2.0f * S, cy), colInkDim, line);
                 cy += 18.0f * S;
+            }
+
+            // Version & logs folder shortcut
+            cy += 8.0f * S;
+            cdl->AddLine(ImVec2(cdx, cy), ImVec2(cdx + cdw, cy), colLine, 1.0f);
+            cy += 12.0f * S;
+            sectionHdr("版本与诊断日志");
+            {
+                const float btnW = 96.0f * S;
+                const float rowH = 30.0f * S;
+                const ImVec2 lMin(cdx, cy);
+                const ImVec2 lMax(cdx + cdw - btnW - 8.0f * S, cy + rowH);
+                drawLeftMid(cdl, fontBody_, 12.5f * S, lMin.x + 2.0f * S, lMin, lMax, colInk,
+                            "清颜相机 v5.4.0");
+                const ImVec2 bMin(cdx + cdw - btnW, cy);
+                const ImVec2 bMax(cdx + cdw, cy + rowH);
+                auto bhit = cprobe("##open_logs", bMin, bMax);
+                cdl->AddRectFilled(bMin, bMax, bhit.first ? JellyU32(theme_.tagBg) : colWhite,
+                                   6.0f * S);
+                cdl->AddRect(bMin, bMax, bhit.first ? colInkDim : colLine, 6.0f * S, 0, 1.0f);
+                drawCentered(cdl, fontSmall_, 11.8f * S, bMin, bMax, colInk, "打开日志目录");
+                if (bhit.second) ui.openLogsRequested = true;
+                cy += rowH + 8.0f * S;
             }
         }
         ImGui::SetCursorScreenPos(ImVec2(cdx, cy + 12.0f * S));
