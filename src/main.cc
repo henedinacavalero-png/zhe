@@ -3761,7 +3761,15 @@ int main(int argc, char** argv) {
             const auto it = sessionSceneCamera.find(ui.activeUserPreset);
             if (it != sessionSceneCamera.end()) dev = it->second;
         }
-        SaveUserPreset(presetsDir, ui.activeUserPreset, ui.params, savedPath, perr, dev);
+        bool ok = SaveUserPreset(presetsDir, ui.activeUserPreset, ui.params, savedPath, perr, dev);
+        if (ok) {
+            ui.saveSceneFailed = false;
+            ui.saveSceneError.clear();
+        } else {
+            ui.saveSceneFailed = true;
+            ui.saveSceneError = perr;
+            Logf("[SCENE] save failed: %s", perr.c_str());
+        }
     };
 
     auto detachCameraNow = [&](bool clearSessionBinding) {
@@ -4403,8 +4411,15 @@ int main(int argc, char** argv) {
             } else if (lastObservedDigest != lastSavedDigest && !ui.activeUserPreset.empty() &&
                        (nowAutoMs - lastEditMs) >= 1500.0) {
                 saveActiveSceneNow();
-                lastSavedDigest = lastObservedDigest;
-                ui.autoSavedUntilTickMs = (double)GetTickCount64() + 1800.0;
+                if (!ui.saveSceneFailed) {
+                    // Only update saved digest and show success toast on successful save
+                    lastSavedDigest = lastObservedDigest;
+                    ui.autoSavedUntilTickMs = (double)GetTickCount64() + 1800.0;
+                } else {
+                    // Show failure toast for 4 seconds
+                    ui.toastText = "场景保存失败：" + ui.saveSceneError;
+                    ui.toastUntilMs = NowMs() + 4000.0;
+                }
             }
         }
 

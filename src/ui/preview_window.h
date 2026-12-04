@@ -114,6 +114,8 @@ struct UiState {
     int capH = 1080;
     bool restartNeeded = false;  // capture setting changed; needs a restart
     bool saveFailed = false;     // last SaveConfig failed (e.g. read-only folder)
+    bool saveSceneFailed = false;  // last SaveUserPreset failed (scene auto-save)
+    std::string saveSceneError;    // error message from failed scene save
     bool captureAlive = true;    // false if MF capture thread stopped unexpectedly
     uint64_t frameStamp = 0;     // bumped by the app once per processed frame
 

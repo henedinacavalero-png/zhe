@@ -1727,8 +1727,22 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         drawCentered(dl, fontBody_, 13.0f * S, sbMin, sbMax, saveCol, saveLbl);
         if (save.first) ImGui::SetTooltip("保存当前场景及摄像头硬件/分辨率偏好 (Ctrl+S)");
         if (save.second) {
+            if (ui.saveSceneFailed) {
+                // Clear failure flag to allow retry
+                ui.saveSceneFailed = false;
+                ui.saveSceneError.clear();
+            }
             ui.saveRequested = true;
             toastUntil = nowS + 2.0;
+        }
+        // Show warning icon if scene save failed
+        if (ui.saveSceneFailed) {
+            const ImVec2 warnPos(sbMax.x + 8.0f * S, (sbMin.y + sbMax.y) * 0.5f - 8.0f * S);
+            dl->AddText(fontBody_, 16.0f * S, warnPos, IM_COL32(220, 68, 68, 255), u8"⚠");
+            const ImVec2 warnMax(warnPos.x + 20.0f * S, warnPos.y + 20.0f * S);
+            if (ImGui::IsMouseHoveringRect(warnPos, warnMax)) {
+                ImGui::SetTooltip(u8"场景保存失败：%s\n点击保存按钮重试", ui.saveSceneError.c_str());
+            }
         }
     }
 
