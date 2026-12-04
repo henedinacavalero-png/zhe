@@ -3750,10 +3750,17 @@ int main(int argc, char** argv) {
     auto saveActiveSceneNow = [&]() {
         if (ui.activeUserPreset.empty()) return;
         std::string savedPath, perr;
-        const std::string dev =
-            (ui.cameraAdded && ui.deviceIndex >= 0 && ui.deviceIndex < (int)devices.size())
-                ? devices[ui.deviceIndex]
-                : "";
+        std::string dev;
+        if (ui.cameraAdded && ui.deviceIndex >= 0 && ui.deviceIndex < (int)devices.size()) {
+            dev = devices[ui.deviceIndex];
+        } else {
+            // No active camera: fall back to the in-session binding so we never
+            // overwrite the persisted device field with an empty string.
+            // An explicit empty string in the map means the user removed the camera
+            // this session, which is the correct value to persist.
+            const auto it = sessionSceneCamera.find(ui.activeUserPreset);
+            if (it != sessionSceneCamera.end()) dev = it->second;
+        }
         SaveUserPreset(presetsDir, ui.activeUserPreset, ui.params, savedPath, perr, dev);
     };
 
@@ -3793,8 +3800,11 @@ int main(int argc, char** argv) {
 
     auto attachCameraNow = [&](int idx, bool showToast, int waitTimeoutMs = 14000) -> bool {
         if (idx < 0 || idx >= (int)devices.size()) return false;
-        // Zero-flicker fast path when target scene already uses the exact active camera.
-        if (ui.cameraAdded && ui.deviceIndex == idx && capture.IsStreaming()) {
+        // Zero-flicker fast path: skip re-attach only when the requested device is
+        // already the one actually streaming. Compare by name (activeCameraName is
+        // updated only after a successful attach), not by ui.deviceIndex which the
+        // UI layer writes before we get here, making the index comparison always true.
+        if (ui.cameraAdded && capture.IsStreaming() && activeCameraName == devices[idx]) {
             if (!ui.activeUserPreset.empty()) sessionSceneCamera[ui.activeUserPreset] = devices[idx];
             return true;
         }
@@ -4219,14 +4229,23 @@ int main(int argc, char** argv) {
             // Auto-save outgoing scene before switching.
             saveActiveSceneNow();
             BeautyParams loaded;
-            if (LoadUserPresetFile(lp, loaded)) {
+            std::string jsonDev;
+            if (LoadUserPresetFile(lp, loaded, &jsonDev)) {
                 ui.params = loaded;
                 ui.params.bypass = false;
                 syncSavedDigest();
                 if (!targetName.empty()) ui.activeUserPreset = targetName;
-                // Restore target scene's in-session camera (empty -> standby without camera).
+                // Restore target scene's camera.
+                // Priority: in-session map entry (if the key exists) > JSON persisted value.
+                // Key present + empty string  = user explicitly removed the camera this session.
+                // Key absent                  = first visit after restart; use JSON device name.
+                std::string targetDev;
                 const auto it = sessionSceneCamera.find(ui.activeUserPreset);
-                const std::string targetDev = (it != sessionSceneCamera.end()) ? it->second : "";
+                if (it != sessionSceneCamera.end()) {
+                    targetDev = it->second;
+                } else {
+                    targetDev = jsonDev;
+                }
                 if (targetDev.empty()) {
                     detachCameraNow(false);
                 } else {
@@ -4240,7 +4259,12 @@ int main(int argc, char** argv) {
                     if (idx >= 0) {
                         attachCameraNow(idx, false);
                     } else {
+                        // Device bound but absent: keep the binding so it survives
+                        // the next save cycle, and tell the user.
                         detachCameraNow(false);
+                        sessionSceneCamera[ui.activeUserPreset] = targetDev;
+                        ui.toastText = "摄像头「" + targetDev + "」当前不在，待接入后可重新添加";
+                        ui.toastUntilMs = NowMs() + 4000.0;
                     }
                 }
                 Logf("[SCENE] switched to '%s' (camera=%s)", ui.activeUserPreset.c_str(),
@@ -4838,7 +4862,7 @@ int main(int argc, char** argv) {
                                std::chrono::steady_clock::now() - tPump0).count();
                 ++accFrames;
             }
-            nextUiMs = NowMs() + (bgThrottled ? (1000.0 / 12.0) : (1000.0 / 60.0));
+            nextUiMs = NowMs() + (1000.0 / 60.0);
         }
         // The bottom-bar pill really starts and stops the virtual camera now:
         //  - off -> on : recreate the softcam camera at the current capture size
