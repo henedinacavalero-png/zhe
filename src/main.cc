@@ -3739,11 +3739,13 @@ int main(int argc, char** argv) {
     int lightDiagStreak = 0;
     uint64_t lastObservedDigest = ParamsDigest(ui.params);
     uint64_t lastSavedDigest = lastObservedDigest;
+    uint64_t autoSaveTriedForDigest = 0;  // digest whose save already failed; retry only on new edit or manual save
     double lastEditMs = 0.0;
 
     auto syncSavedDigest = [&]() {
         lastObservedDigest = ParamsDigest(ui.params);
         lastSavedDigest = lastObservedDigest;
+        autoSaveTriedForDigest = 0;
         lastEditMs = NowMs();
     };
 
@@ -4012,7 +4014,9 @@ int main(int argc, char** argv) {
             out.push = pushEnabled;
             out.minimized = cfg.minimized;
             saveActiveSceneNow();
-            syncSavedDigest();
+            if (!ui.saveSceneFailed) {
+                syncSavedDigest();  // only advance saved digest when scene write succeeded
+            }
             std::string err;
             if (SaveConfig(configPath, out, err)) {
                 cfg = out;  // so a camera switch later re-applies what we just saved
@@ -4409,13 +4413,17 @@ int main(int argc, char** argv) {
                 lastObservedDigest = curDigest;
                 lastEditMs = nowAutoMs;
             } else if (lastObservedDigest != lastSavedDigest && !ui.activeUserPreset.empty() &&
-                       (nowAutoMs - lastEditMs) >= 1500.0) {
+                       (nowAutoMs - lastEditMs) >= 1500.0 &&
+                       autoSaveTriedForDigest != lastObservedDigest) {
                 saveActiveSceneNow();
                 if (!ui.saveSceneFailed) {
                     // Only update saved digest and show success toast on successful save
                     lastSavedDigest = lastObservedDigest;
+                    autoSaveTriedForDigest = 0;
                     ui.autoSavedUntilTickMs = (double)GetTickCount64() + 1800.0;
                 } else {
+                    // Record that we already tried this digest; do not retry until a new edit.
+                    autoSaveTriedForDigest = lastObservedDigest;
                     // Show failure toast for 4 seconds
                     ui.toastText = "场景保存失败：" + ui.saveSceneError;
                     ui.toastUntilMs = NowMs() + 4000.0;

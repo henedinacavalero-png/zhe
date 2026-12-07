@@ -1717,12 +1717,13 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         dl->AddRectFilled(sbMin, sbMax, save.first ? JellyU32(theme_.pillBg) : colWhite, 8.0f * S);
         dl->AddRect(sbMin, sbMax, colLine, 8.0f * S, 0, 1.0f);
         const bool showAutoSaved = (nowS >= toastUntil) && (nowTickMs < ui.autoSavedUntilTickMs);
+        const bool anySceneSaveFail = ui.saveSceneFailed;
         const char* saveLbl = (nowS < toastUntil)
-                                  ? (ui.saveFailed ? "保存失败" : "已保存场景与设置")
+                                  ? ((ui.saveFailed || anySceneSaveFail) ? "保存失败" : "已保存场景与设置")
                                   : (showAutoSaved ? "已自动保存" : "保存当前场景与设置");
         const ImU32 saveCol = (nowS < toastUntil)
-                                  ? (ui.saveFailed ? IM_COL32(220, 68, 68, 255)
-                                                   : JellyU32(theme_.mintB))
+                                  ? ((ui.saveFailed || anySceneSaveFail) ? IM_COL32(220, 68, 68, 255)
+                                                                          : JellyU32(theme_.mintB))
                                   : (showAutoSaved ? JellyU32(theme_.mintB) : colInk);
         drawCentered(dl, fontBody_, 13.0f * S, sbMin, sbMax, saveCol, saveLbl);
         if (save.first) ImGui::SetTooltip("保存当前场景及摄像头硬件/分辨率偏好 (Ctrl+S)");
@@ -1735,13 +1736,22 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             ui.saveRequested = true;
             toastUntil = nowS + 2.0;
         }
-        // Show warning icon if scene save failed
-        if (ui.saveSceneFailed) {
-            const ImVec2 warnPos(sbMax.x + 8.0f * S, (sbMin.y + sbMax.y) * 0.5f - 8.0f * S);
-            dl->AddText(fontBody_, 16.0f * S, warnPos, IM_COL32(220, 68, 68, 255), u8"⚠");
-            const ImVec2 warnMax(warnPos.x + 20.0f * S, warnPos.y + 20.0f * S);
-            if (ImGui::IsMouseHoveringRect(warnPos, warnMax)) {
-                ImGui::SetTooltip(u8"场景保存失败：%s\n点击保存按钮重试", ui.saveSceneError.c_str());
+        // Show vector warning indicator (red circle + white "!") inside button right margin
+        if (anySceneSaveFail) {
+            const float cy = (sbMin.y + sbMax.y) * 0.5f;
+            const float cr = 6.0f * S;
+            const ImVec2 circleCenter(sbMax.x - cr - 4.0f * S, cy);
+            dl->AddCircleFilled(circleCenter, cr, IM_COL32(220, 68, 68, 255));
+            const char* excl = "!";
+            const ImVec2 ts = fontBody_ ? fontBody_->CalcTextSizeA(11.0f * S, 999.f, 0.f, excl)
+                                        : ImVec2(5.0f * S, 11.0f * S);
+            dl->AddText(fontBody_, 11.0f * S,
+                        ImVec2(circleCenter.x - ts.x * 0.5f, cy - ts.y * 0.5f),
+                        IM_COL32(255, 255, 255, 255), excl);
+            const ImVec2 warnMin(circleCenter.x - cr, cy - cr);
+            const ImVec2 warnMax(circleCenter.x + cr, cy + cr);
+            if (ImGui::IsMouseHoveringRect(warnMin, warnMax)) {
+                ImGui::SetTooltip("场景保存失败：%s\n点击保存按钮重试", ui.saveSceneError.c_str());
             }
         }
     }
