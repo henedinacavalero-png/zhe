@@ -25,8 +25,36 @@ const char* kFreqSkinFragmentShader = R"(
     uniform float textureKeep;
     uniform float whiteAmt;
 
+    // Face spatial gate (screen texcoords, same convention as landmarks):
+    // centre C, half-width axis S (centre -> cheek edge), down axis D
+    // (centre -> chin). gateOn fades 0..1 over ~200 ms on face found / lost;
+    // at 0 the gate is a no-op and only the colour probability is used.
+    uniform float gateOn;
+    uniform float gateCx;
+    uniform float gateCy;
+    uniform float gateSx;
+    uniform float gateSy;
+    uniform float gateDx;
+    uniform float gateDy;
+
     float lumaOf(vec3 c) {
         return dot(c, vec3(0.299, 0.587, 0.114));
+    }
+
+    // Soft ellipse in face space: generous to the sides and above (absorbs the
+    // one-frame landmark lag), stretched far below the chin to cover the neck so
+    // the face never ends in a visible seam at the jawline.
+    float faceGate(vec2 uv) {
+        if (gateOn <= 0.001) return 1.0;
+        vec2 v = uv - vec2(gateCx, gateCy);
+        float det = gateSx * gateDy - gateSy * gateDx;
+        if (abs(det) < 1e-7) return 1.0;
+        float u = (v.x * gateDy - v.y * gateDx) / det;
+        float t = (gateSx * v.y - gateSy * v.x) / det;
+        float ey = t < 0.0 ? 1.6 : 2.7;
+        float d = length(vec2(u / 1.45, t / ey));
+        float g = 1.0 - smoothstep(0.72, 1.0, d);
+        return mix(1.0, g, gateOn);
     }
 
     // Smooth YCbCr skin probability with luma guard (protects dark glasses rims,
@@ -41,6 +69,20 @@ const char* kFreqSkinFragmentShader = R"(
         return clamp(sCb * sCr * sY, 0.0, 1.0);
     }
 
+    // Broader soft skin mask for whitening with lip protection: transitions
+    // smoothly across shaded jawline/neck while keeping lips natural and
+    // whiteboards/hair/clothes untouched.
+    float whiteSkinMask(vec3 c) {
+        float y  = lumaOf(c);
+        float cb = 0.5 - 0.168736 * c.r - 0.331264 * c.g + 0.500000 * c.b;
+        float cr = 0.5 + 0.500000 * c.r - 0.418688 * c.g - 0.081312 * c.b;
+        float wCb = smoothstep(0.28, 0.36, cb) * (1.0 - smoothstep(0.49, 0.55, cb));
+        float wCr = smoothstep(0.505, 0.545, cr) * (1.0 - smoothstep(0.66, 0.73, cr));
+        float wY  = smoothstep(0.06, 0.18, y) * (1.0 - smoothstep(0.86, 0.98, y));
+        float lip = smoothstep(0.60, 0.67, cr) * (1.0 - smoothstep(0.42, 0.55, y));
+        return clamp(wCb * wCr * wY * (1.0 - 0.65 * lip), 0.0, 1.0);
+    }
+
     void main() {
         vec4 src = texture2D(inputImageTexture, textureCoordinate);
         if (smoothAmt <= 0.001 && whiteAmt <= 0.001) {
@@ -50,12 +92,13 @@ const char* kFreqSkinFragmentShader = R"(
 
         vec3 c = src.rgb;
         vec2 tpx = vec2(texelX, texelY);
+        float spatial = faceGate(textureCoordinate);
 
-        if (smoothAmt > 0.001) {
+        if (smoothAmt > 0.001 && spatial > 0.001) {
             float skin = skinProb(c);
-            // Full strength on skin + gentle edge-preserving denoising floor on
-            // low-contrast surfaces (keeps non-skin edges/text 100% untouched).
-            float effMask = clamp(mix(0.32, 1.0, skin) * smoothAmt, 0.0, 1.0);
+            // Skin-only: no floor on non-skin surfaces, so walls / clothes /
+            // whiteboard text stay exactly as captured.
+            float effMask = clamp(skin * spatial * smoothAmt, 0.0, 1.0);
 
             // Band 1: Tight 5-tap micro-pass M (separates ultra-fine pores & hair).
             vec2 r1 = tpx * (1.25 * radiusScale);
@@ -140,19 +183,59 @@ const char* kFreqSkinFragmentShader = R"(
             vec3 recomposed = lowBand + pores * skinKeep;
 
             c = mix(c, clamp(recomposed, 0.0, 1.0), smoothWeight);
+
+            // Wide chroma evening. Redness patches, dull shadow and blotchy skin
+            // live at 20-50 px, far outside the 8 px detail band above, and they
+            // are a COLOUR problem rather than a texture one. Replace chroma with
+            // a large-radius ring average while keeping this pixel's own luma, so
+            // tone evens out and features / pores stay sharp.
+            vec2 chR = tpx * (16.0 * radiusScale);
+            vec3 cSum = vec3(0.0);
+            float cWsum = 0.0;
+            for (int i = 0; i < 16; ++i) {
+                float ang = float(i) * 0.3926991;
+                vec3 sm = texture2D(inputImageTexture,
+                                    textureCoordinate + vec2(cos(ang), sin(ang)) * chR).rgb;
+                float wc = exp(-dot(sm - c, sm - c) * 6.0);
+                cSum += sm * wc;
+                cWsum += wc;
+            }
+            vec3 cMean = cSum / max(cWsum, 0.0001);
+            float yKeep = lumaOf(c);
+            vec3 chromaFlat = cMean + vec3(yKeep - lumaOf(cMean));
+            float chromaAmt = clamp(sqrt(smoothAmt) * spatial * skinProb(c) * 0.80, 0.0, 1.0);
+            c = mix(c, clamp(chromaFlat, 0.0, 1.0), chromaAmt);
         }
 
-        // Porcelain whitening: gentle midtone lift + subtle cool anti-yellow tone,
-        // highlight-safe so whiteboards never blow out.
+        // Photographic softbox porcelain whitening:
+        // 1) Luminance-ratio exposure lift with filmic highlight shoulder so
+        //    dark cameras brighten generously while bright cameras stay
+        //    dimensional (0 -> 0 black hair, 1 -> 1 whiteboards, no chalky fog).
+        // 2) Gentle saturation refinement for clean translucent porcelain tone.
+        // 3) Bounded safe de-yellow (only trims excess G - B, so B never
+        //    exceeds G -> mathematically prevents violet/pink cast).
         if (whiteAmt > 0.001) {
+            // Smoothly map the 0..10 UI slider across 0..60% of the full curve
+            // so even max (10.0) stays natural and never over-whitens.
+            float w = whiteAmt * 0.60;
             float y = lumaOf(c);
-            float hiGuard = 1.0 - smoothstep(0.76, 0.98, y);
-            // Smooth log-like lift matching natural porcelain brightening.
-            float lift = whiteAmt * 0.24 * (1.0 - y * 0.65) * hiGuard;
-            vec3 lifted = c + vec3(lift * 0.82, lift * 1.02, lift * 1.18);
-            // Slight cool translucency in midtones (reduces dull yellow indoor tint).
-            float skinW = mix(0.45, 1.0, skinProb(c));
-            c = clamp(mix(c, lifted, skinW), 0.0, 1.0);
+            float yClamped = clamp(y, 0.0001, 1.0);
+            float gain = 1.0 + w * 0.95;
+            float yLit = (y * gain) / (1.0 + (gain - 1.0) * pow(yClamped, 1.20));
+            yLit = clamp(yLit + 0.10 * w * y * (1.0 - y) * (1.0 - y), 0.0, 1.0);
+
+            vec3 lit = c * (yLit / yClamped);
+            float yNew = lumaOf(lit);
+            lit = mix(vec3(yNew), lit, 1.0 - w * 0.22);
+
+            float excessY = max(lit.g - lit.b, 0.0);
+            float dy = excessY * (0.62 * w);
+            lit += vec3(-dy * 0.15, dy * 0.05, dy * 0.72);
+
+            float sm = whiteSkinMask(c) * mix(0.25, 1.0, spatial);
+            float midBg = 4.0 * y * (1.0 - y);
+            float wMask = clamp(sm + 0.08 * (1.0 - sm) * midBg * mix(0.35, 1.0, spatial), 0.0, 1.0);
+            c = clamp(mix(c, clamp(lit, 0.0, 1.0), wMask), 0.0, 1.0);
         }
 
         gl_FragColor = vec4(c, src.a);
@@ -218,5 +301,27 @@ void FreqSkinFilter::SetParams(const FreqSkinParams& p) {
         prog->SetUniformValue("smoothAmt", params_.smooth);
         prog->SetUniformValue("textureKeep", params_.textureKeep);
         prog->SetUniformValue("whiteAmt", params_.white);
+    });
+}
+
+void FreqSkinFilter::SetFaceGate(const FaceGate& g) {
+    if (!filter_) return;
+    auto same = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+    if (gateUploaded_ && same(g.on, gate_.on) && same(g.cx, gate_.cx) && same(g.cy, gate_.cy) &&
+        same(g.sx, gate_.sx) && same(g.sy, gate_.sy) && same(g.dx, gate_.dx) &&
+        same(g.dy, gate_.dy))
+        return;
+    gate_ = g;
+    gateUploaded_ = true;
+    gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
+        gpupixel::GPUPixelGLProgram* prog = filter_->GetGlProgram();
+        if (!prog) return;
+        prog->SetUniformValue("gateOn", gate_.on);
+        prog->SetUniformValue("gateCx", gate_.cx);
+        prog->SetUniformValue("gateCy", gate_.cy);
+        prog->SetUniformValue("gateSx", gate_.sx);
+        prog->SetUniformValue("gateSy", gate_.sy);
+        prog->SetUniformValue("gateDx", gate_.dx);
+        prog->SetUniformValue("gateDy", gate_.dy);
     });
 }

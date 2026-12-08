@@ -91,6 +91,7 @@ bool IsVirtualCameraName(const std::string& name) {
         if (lo.find(tok) != std::string::npos) return true;
     }
     if (name.find("虚拟") != std::string::npos) return true;
+    if (name.find("清颜相机") != std::string::npos) return true;
     return false;
 }
 
@@ -477,6 +478,9 @@ bool LooksVirtual(const std::string& name) {
     for (char c : name) lower += (char)tolower((unsigned char)c);
     for (const char* m : kMarkers) {
         if (lower.find(m) != std::string::npos) return true;
+    }
+    if (name.find("虚拟") != std::string::npos || name.find("清颜相机") != std::string::npos) {
+        return true;
     }
     return false;
 }
@@ -1927,6 +1931,214 @@ double DetailEnergy(const uint8_t* px, int w, int h, int stride) {
     return n > 0 ? sum / n : -1.0;
 }
 
+// ------------------------------------------------------------------
+// Image-quality comparison bench (roadmap priority 0, step 0).
+//   --record-clip=<dir> [--device=N] [--seconds=4] [--every=3]
+//       saves RAW camera frames (before any beauty) as dir\frame_0000.bmp ...
+//   --render-clip=<dir> [--scene=场景1] [--tag=cur]
+//       runs tracker + the full beauty pipeline on every frame_*.bmp and writes
+//       dir\render_<tag>\beauty_0000.bmp plus a half-size "raw | beauty" cmp_0000.bmp.
+// Uncompressed BMP on purpose: no video decoder, pixel-exact across runs.
+// ------------------------------------------------------------------
+static void ToBgraInPlace(Frame& f) {
+    if (f.format != PixelFormat::RGBA) return;
+    for (int y = 0; y < f.height; ++y) {
+        uint8_t* p = f.data.data() + (size_t)y * f.stride;
+        for (int x = 0; x < f.width; ++x, p += 4) std::swap(p[0], p[2]);
+    }
+    f.format = PixelFormat::BGRA;
+}
+
+int RunRecordClip(int deviceIndex, const std::string& dir, int seconds, int every) {
+    CreateDirectoryA(dir.c_str(), nullptr);
+    auto captureOwned = CreateCaptureSource();
+    ICaptureSource& capture = *captureOwned;
+    Frame latest;
+    bool hasNew = false;
+    std::mutex m;
+    std::condition_variable cvFree;
+    std::atomic<uint64_t> frames{0};
+    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    capture.Start(deviceIndex, g_capCfg, [&](Frame& f) {
+        std::unique_lock<std::mutex> lk(m);
+        cvFree.wait_for(lk, std::chrono::milliseconds(200), [&] { return !hasNew; });
+        latest = std::move(f);
+        hasNew = true;
+        frames.fetch_add(1);
+        SetEvent(ev);
+    });
+    if (!capture.WaitReady(10000)) {
+        printf("[clip] FAIL open device %d: %s\n", deviceIndex, capture.LastError().c_str());
+        CloseHandle(ev);
+        return 2;
+    }
+    const AppliedCapture ap = capture.Applied();
+    printf("[clip] device %d opened %dx%d, letting auto-exposure settle...\n", deviceIndex,
+           ap.width, ap.height);
+    fflush(stdout);
+    // Auto exposure / white balance settle, then a visible countdown so the
+    // user can get into position.
+    for (int c = 3; c >= 1; --c) {
+        printf("[clip] start in %d...\n", c);
+        fflush(stdout);
+        const double t = NowMs();
+        while (NowMs() - t < 1000.0) {
+            WaitForSingleObject(ev, 20);
+            std::lock_guard<std::mutex> lk(m);
+            if (hasNew) { hasNew = false; cvFree.notify_one(); }
+        }
+    }
+    printf("[clip] RECORDING %d s (every %d-th frame)\n", seconds, every);
+    fflush(stdout);
+    int saved = 0;
+    uint64_t seen = 0;
+    const double t0 = NowMs();
+    while (NowMs() - t0 < seconds * 1000.0) {
+        WaitForSingleObject(ev, 10);
+        Frame f;
+        {
+            std::lock_guard<std::mutex> lk(m);
+            if (!hasNew) continue;
+            f = std::move(latest);
+            hasNew = false;
+            cvFree.notify_one();
+        }
+        if ((seen++ % (uint64_t)every) != 0) continue;
+        ToBgraInPlace(f);
+        char name[64];
+        sprintf_s(name, "\\frame_%04d.bmp", saved);
+        if (SaveBmpBgra(dir + name, f.data, f.width, f.height, f.stride)) ++saved;
+    }
+    capture.Stop();
+    CloseHandle(ev);
+    printf("[clip] saved %d frames to %s\n", saved, dir.c_str());
+    printf("RESULT: %s\n", saved > 0 ? "PASS" : "FAIL");
+    fflush(stdout);
+    return saved > 0 ? 0 : 3;
+}
+
+int RunRenderClip(const std::string& root, const std::string& rootUtf8, const std::string& dir,
+                  const std::string& scene, const std::string& tag, float smoothOverride,
+                  float whiteOverride, float slimOverride, float eyeOverride,
+                  float noseOverride, float vFaceOverride, float narrowOverride) {
+    std::vector<std::string> files;
+    {
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA((dir + "\\frame_*.bmp").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do { files.push_back(fd.cFileName); } while (FindNextFileA(h, &fd));
+            FindClose(h);
+        }
+        std::sort(files.begin(), files.end());
+    }
+    if (files.empty()) {
+        printf("[render] no frame_*.bmp in %s\n", dir.c_str());
+        return 2;
+    }
+    BeautyParams params;
+    const std::string presetPath = rootUtf8 + "\\presets\\" + scene + ".json";
+    if (LoadUserPresetFile(presetPath, params)) {
+        printf("[render] params from scene '%s'\n", scene.c_str());
+    } else {
+        printf("[render] scene '%s' not found, using built-in defaults\n", scene.c_str());
+    }
+    params.mirror = false;          // keep raw geometry so cmp panels line up
+    params.bypass = false;
+    params.chromaEnabled = false;   // no segmenter offline; judge skin/tone only
+    if (smoothOverride >= 0.0f) params.smooth = smoothOverride;
+    if (whiteOverride >= 0.0f) params.white = whiteOverride;
+    if (slimOverride >= 0.0f) {
+        params.slimFace = slimOverride;
+        params.sculpt.slimFace = slimOverride / 10.0f * 0.15f;
+    }
+    if (eyeOverride >= 0.0f) {
+        params.bigEye = eyeOverride;
+        params.sculpt.bigEye = eyeOverride / 10.0f * 0.10f;
+    }
+    if (noseOverride >= 0.0f) params.noseSlim = noseOverride;
+    if (vFaceOverride >= 0.0f) params.sculpt.vFace = vFaceOverride / 10.0f;
+    if (narrowOverride >= 0.0f) params.sculpt.narrowFace = narrowOverride / 10.0f;
+    printf("[render] smooth %.2f white %.2f slim %.2f eye %.2f nose %.2f vface %.2f narrow %.2f\n",
+           params.smooth, params.white, params.slimFace, params.bigEye, params.noseSlim,
+           params.sculpt.vFace, params.sculpt.narrowFace);
+
+    FaceTracker tracker;
+    std::string err;
+    if (!tracker.Init(root + "\\models", err)) {
+        printf("[render] tracker init FAILED: %s\n", err.c_str());
+        return 2;
+    }
+    BeautyEngine eng;
+    if (!eng.Init(root)) {
+        printf("[render] engine init FAILED: %s\n", eng.LastError().c_str());
+        tracker.Shutdown();
+        return 2;
+    }
+    const std::string outDir = dir + "\\render_" + tag;
+    CreateDirectoryA(outDir.c_str(), nullptr);
+
+    int done = 0, faces = 0;
+    uint64_t seq = 0;
+    for (const auto& fn : files) {
+        std::vector<uint8_t> img;
+        int w = 0, h = 0, stride = 0;
+        if (!LoadBmpBgra(dir + "\\" + fn, img, w, h, stride)) continue;
+        tracker.Submit(img.data(), w, h, stride, ++seq);
+        tracker.WaitIdle();
+        const FaceLandmarks lm = tracker.Latest();
+        if (lm.valid) ++faces;
+        eng.SetLandmarks(lm);
+        Frame f;
+        f.Allocate(w, h, PixelFormat::BGRA);
+        for (int y = 0; y < h; ++y)
+            std::memcpy(f.data.data() + (size_t)y * f.stride, img.data() + (size_t)y * stride,
+                        (size_t)w * 4);
+        if (!eng.Process(f, params)) {
+            printf("[render] process failed on %s: %s\n", fn.c_str(), eng.LastError().c_str());
+            continue;
+        }
+        const int ow = eng.OutputWidth(), oh = eng.OutputHeight();
+        const uint8_t* o = eng.Output();  // RGBA
+        std::vector<uint8_t> beauty((size_t)ow * oh * 4);
+        for (size_t i = 0; i < (size_t)ow * oh; ++i) {
+            beauty[i * 4 + 0] = o[i * 4 + 2];
+            beauty[i * 4 + 1] = o[i * 4 + 1];
+            beauty[i * 4 + 2] = o[i * 4 + 0];
+            beauty[i * 4 + 3] = 255;
+        }
+        const std::string idx = fn.substr(6, 4);  // "frame_0012.bmp" -> "0012"
+        SaveBmpBgra(outDir + "\\beauty_" + idx + ".bmp", beauty, ow, oh, ow * 4);
+        // Half-size side-by-side: left raw, right beauty (2x2 box downsample).
+        if (ow == w && oh == h) {
+            const int hw = w / 2, hh = h / 2;
+            std::vector<uint8_t> cmp((size_t)hw * 2 * hh * 4);
+            auto down = [&](const uint8_t* src, int sstride, int xOff) {
+                for (int y = 0; y < hh; ++y) {
+                    for (int x = 0; x < hw; ++x) {
+                        const uint8_t* a = src + (size_t)(2 * y) * sstride + (size_t)(2 * x) * 4;
+                        const uint8_t* b = a + sstride;
+                        uint8_t* d = cmp.data() + ((size_t)y * hw * 2 + x + xOff) * 4;
+                        for (int c = 0; c < 3; ++c)
+                            d[c] = (uint8_t)((a[c] + a[c + 4] + b[c] + b[c + 4] + 2) / 4);
+                        d[3] = 255;
+                    }
+                }
+            };
+            down(img.data(), stride, 0);
+            down(beauty.data(), ow * 4, hw);
+            SaveBmpBgra(outDir + "\\cmp_" + idx + ".bmp", cmp, hw * 2, hh, hw * 2 * 4);
+        }
+        ++done;
+    }
+    eng.Shutdown();
+    tracker.Shutdown();
+    printf("[render] %d/%d frames rendered, face found in %d -> %s\n", done, (int)files.size(),
+           faces, outDir.c_str());
+    printf("RESULT: %s\n", done > 0 ? "PASS" : "FAIL");
+    fflush(stdout);
+    return done > 0 ? 0 : 3;
+}
+
 int RunBeautyProbe(const std::string& root) {
     BeautyEngine engine;
     if (!engine.Init(root)) {
@@ -3001,11 +3213,11 @@ bool IsSoftcamRegistered() {
     const wchar_t* kInproc64 =
         L"SOFTWARE\\Classes\\CLSID\\{AEF3B972-5FA5-4647-9571-358EB472BC9E}\\InprocServer32";
     const wchar_t* kInst64 =
-        L"SOFTWARE\\Classes\\CLSID\\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\\Instance\\DirectShow Softcam";
+        L"SOFTWARE\\Classes\\CLSID\\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\\Instance\\\u6e05\u989c\u76f8\u673a";
     const wchar_t* kInproc32 =
         L"SOFTWARE\\Classes\\WOW6432Node\\CLSID\\{AEF3B972-5FA5-4647-9571-358EB472BC9E}\\InprocServer32";
     const wchar_t* kInst32 =
-        L"SOFTWARE\\Classes\\WOW6432Node\\CLSID\\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\\Instance\\DirectShow Softcam";
+        L"SOFTWARE\\Classes\\WOW6432Node\\CLSID\\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\\Instance\\\u6e05\u989c\u76f8\u673a";
 
     const bool ok64 = checkHive(HKEY_LOCAL_MACHINE, kInproc64, kInst64) ||
                       checkHive(HKEY_CURRENT_USER, kInproc64, kInst64);
@@ -3044,14 +3256,20 @@ bool RegisterSoftcamPerUser() {
         if (GetFileAttributesW(dllPath.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
         const std::wstring clsidKey = clsidRoot + L"\\{AEF3B972-5FA5-4647-9571-358EB472BC9E}";
         const std::wstring inprocKey = clsidKey + L"\\InprocServer32";
-        const std::wstring instKey =
+        const std::wstring legacyInstKey =
             clsidRoot + L"\\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\\Instance\\DirectShow Softcam";
+        const std::wstring instKey =
+            clsidRoot + L"\\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\\Instance\\\u6e05\u989c\u76f8\u673a";
+        const std::wstring friendlyName = L"\u6e05\u989c\u76f8\u673a";
+
+        // Remove any legacy per-user "DirectShow Softcam" instance so apps only see 清颜相机.
+        RegDeleteTreeW(HKEY_CURRENT_USER, legacyInstKey.c_str());
 
         HKEY hk = nullptr;
         if (RegCreateKeyExW(HKEY_CURRENT_USER, clsidKey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr,
                             &hk, nullptr) != ERROR_SUCCESS)
             return false;
-        bool ok = setStr(hk, nullptr, L"DirectShow Softcam");
+        bool ok = setStr(hk, nullptr, friendlyName);
         RegCloseKey(hk);
         if (!ok) return false;
 
@@ -3065,7 +3283,7 @@ bool RegisterSoftcamPerUser() {
         if (RegCreateKeyExW(HKEY_CURRENT_USER, instKey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr,
                             &hk, nullptr) != ERROR_SUCCESS)
             return false;
-        ok = setStr(hk, L"FriendlyName", L"DirectShow Softcam") &&
+        ok = setStr(hk, L"FriendlyName", friendlyName) &&
              setStr(hk, L"CLSID", L"{AEF3B972-5FA5-4647-9571-358EB472BC9E}") &&
              (RegSetValueExW(hk, L"FilterData", 0, REG_BINARY, kFilterData, sizeof(kFilterData)) ==
               ERROR_SUCCESS);
@@ -3117,23 +3335,31 @@ bool TrySilentRegisterSoftcam(const std::string& root) {
     return r64 && r86;
 }
 
-// Launches install.bat /S elevated via UAC when the user clicks "一键注册驱动".
-void LaunchRegisterSoftcamElevated(const std::string& root, HWND owner) {
-    const std::string bat = root + "\\install.bat";
-    if (GetFileAttributesA(bat.c_str()) == INVALID_FILE_ATTRIBUTES) return;
-    SHELLEXECUTEINFOA sei = {};
+// Launches install.bat /S elevated via UAC when the user clicks "重新注册虚拟摄像头驱动".
+// Uses wide-char ShellExecuteExW + ExeDirW() so Chinese folder paths (e.g. Desktop\清颜相机)
+// always elevate cleanly.
+bool LaunchRegisterSoftcamElevated(HWND owner) {
+    const std::wstring dir = ExeDirW();
+    if (dir.empty()) return false;
+    const std::wstring bat = dir + L"\\install.bat";
+    if (GetFileAttributesW(bat.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    SHELLEXECUTEINFOW sei = {};
     sei.cbSize = sizeof(sei);
     sei.fMask = SEE_MASK_NOCLOSEPROCESS;
     sei.hwnd = owner;
-    sei.lpVerb = "runas";
+    sei.lpVerb = L"runas";
     sei.lpFile = bat.c_str();
-    sei.lpParameters = "/S";
-    sei.lpDirectory = root.c_str();
+    sei.lpParameters = L"/S";
+    sei.lpDirectory = dir.c_str();
     sei.nShow = SW_HIDE;
-    if (ShellExecuteExA(&sei) && sei.hProcess) {
-        WaitForSingleObject(sei.hProcess, 15000);
+    if (!ShellExecuteExW(&sei)) return false;
+    DWORD code = 1;
+    if (sei.hProcess) {
+        WaitForSingleObject(sei.hProcess, 20000);
+        GetExitCodeProcess(sei.hProcess, &code);
         CloseHandle(sei.hProcess);
     }
+    return code == 0;
 }
 
 // Native Windows file picker for importing a .cube 3D LUT (UTF-8 return).
@@ -3275,6 +3501,11 @@ int main(int argc, char** argv) {
     bool pushOverrideSet = false;
     bool minimizedOverride = false;
     std::string snapshotPath;
+    std::string recordClipDir, renderClipDir;
+    std::string clipScene = "场景1", clipTag = "cur";
+    float clipSlim = -1.0f, clipEye = -1.0f, clipNose = -1.0f, clipVFace = -1.0f,
+          clipNarrow = -1.0f;
+    int clipEvery = 3;
     int seconds = 10;
     int argDevice = -1;
     int argWidth = 0, argHeight = 0;
@@ -3352,6 +3583,26 @@ int main(int argc, char** argv) {
             }
         } else if (strncmp(a, "--snapshot=", 11) == 0) {
             snapshotPath = a + 11;
+        } else if (strncmp(a, "--record-clip=", 14) == 0) {
+            recordClipDir = a + 14;
+        } else if (strncmp(a, "--render-clip=", 14) == 0) {
+            renderClipDir = a + 14;
+        } else if (strncmp(a, "--scene=", 8) == 0) {
+            clipScene = a + 8;
+        } else if (strncmp(a, "--slim=", 7) == 0) {
+            clipSlim = (float)atof(a + 7);
+        } else if (strncmp(a, "--eye=", 6) == 0) {
+            clipEye = (float)atof(a + 6);
+        } else if (strncmp(a, "--nose=", 7) == 0) {
+            clipNose = (float)atof(a + 7);
+        } else if (strncmp(a, "--vface=", 8) == 0) {
+            clipVFace = (float)atof(a + 8);
+        } else if (strncmp(a, "--narrow=", 9) == 0) {
+            clipNarrow = (float)atof(a + 9);
+        } else if (strncmp(a, "--tag=", 6) == 0) {
+            clipTag = a + 6;
+        } else if (strncmp(a, "--every=", 8) == 0) {
+            clipEvery = std::max(1, atoi(a + 8));
         } else if (strncmp(a, "--smooth=", 9) == 0) {
             argParams.smooth = (float)atof(a + 9);
             argSmooth = true;
@@ -3439,6 +3690,19 @@ int main(int argc, char** argv) {
     if (dshowRaw) return DShowRawProbe(deviceIndex, seconds > 0 ? seconds : 4);
 
     if (beautyProbe) return RunBeautyProbe(root);
+    if (!recordClipDir.empty()) {
+        SetConsoleOutputCP(CP_UTF8);
+        if (deviceIndex >= 0 && deviceIndex < (int)devices.size())
+            printf("[clip] device [%d] %s\n", deviceIndex, devices[deviceIndex].c_str());
+        return RunRecordClip(deviceIndex, recordClipDir, seconds == 10 ? 4 : seconds, clipEvery);
+    }
+    if (!renderClipDir.empty()) {
+        SetConsoleOutputCP(CP_UTF8);
+        return RunRenderClip(root, rootUtf8, renderClipDir, clipScene, clipTag,
+                             argSmooth ? argParams.smooth : -1.0f,
+                             argWhite ? argParams.white : -1.0f,
+                             clipSlim, clipEye, clipNose, clipVFace, clipNarrow);
+    }
     if (matteProbe && !faceImage.empty()) return RunMatteImageProbe(root, faceImage);
     if (engineColorProbe) return RunEngineColorProbe(root);
     if (faceProbe && !faceImage.empty()) return RunFaceImageProbe(root, faceImage);
@@ -3575,11 +3839,13 @@ int main(int argc, char** argv) {
                                                               : (cfg.height > 0 ? cfg.height : 1080);
     int sinkFps = autoOpenForSnapshot ? EffectiveFps(capture, cfg.fps)
                                       : (cfg.fps > 0 ? cfg.fps : 30);
-    bool pushEnabled = cfg.push;
+    // Always enable virtual camera streaming by default on launch
+    // (only disabled when --no-push is explicitly passed on CLI).
+    bool pushEnabled = !pushOverrideSet;
     if (pushEnabled) {
         std::string err;
         if (sink.Start(sinkW, sinkH, sinkFps, err)) {
-            Logf("[PUSH] DirectShow Softcam live at %dx%d", sinkW, sinkH);
+            Logf("[PUSH] 清颜相机 (Softcam) live at %dx%d", sinkW, sinkH);
         } else {
             printf("[ERR] softcam init failed: %s\n", err.c_str());
             printf("[ERR] run install.bat / register_cam.bat first\n");
@@ -3679,7 +3945,9 @@ int main(int argc, char** argv) {
         }
         if (startupAutoAttachIdx < 0) {
             for (int i = 0; i < (int)devices.size(); ++i) {
-                if (devices[i].find("DirectShow Softcam") != std::string::npos) continue;
+                if (devices[i].find("DirectShow Softcam") != std::string::npos ||
+                    devices[i].find("清颜相机") != std::string::npos)
+                    continue;
                 if (!IsVirtualCameraName(devices[i])) {
                     startupAutoAttachIdx = i;
                     break;
@@ -4362,12 +4630,20 @@ int main(int argc, char** argv) {
         }
         if (ui.registerSoftcamRequested) {
             ui.registerSoftcamRequested = false;
-            if (!TrySilentRegisterSoftcam(root) && !RegisterSoftcamPerUser()) {
-                LaunchRegisterSoftcamElevated(root, window.Handle());
+            // Always refresh per-user HKCU AND run elevated install.bat (HKLM) on explicit
+            // user click so legacy HKLM "DirectShow Softcam" entries are replaced with "清颜相机"
+            // for both normal and administrator-elevated apps (e.g. YY开播 / OBS).
+            RegisterSoftcamPerUser();
+            bool sysOk = TrySilentRegisterSoftcam(root);
+            if (!sysOk) {
+                sysOk = LaunchRegisterSoftcamElevated(window.Handle());
             }
             ui.softcamRegistered = IsSoftcamRegistered();
-            Logf("[SOFTCAM] manual registration check -> %s",
-                 ui.softcamRegistered ? "registered" : "still missing");
+            ui.toastText = sysOk ? "虚拟摄像头驱动已更新为「清颜相机」，重启外部软件即可刷新"
+                                 : "已完成当前用户注册；如需清理旧名称请允许管理员权限";
+            ui.toastUntilMs = NowMs() + 3600.0;
+            Logf("[SOFTCAM] manual registration check -> reg=%d sysOk=%d",
+                 ui.softcamRegistered ? 1 : 0, sysOk ? 1 : 0);
         }
         if (ui.autoStartToggleRequested) {
             ui.autoStartToggleRequested = false;
@@ -4590,7 +4866,11 @@ int main(int argc, char** argv) {
                                      bp0.contactLens > 0.01f || bp0.brightEye > 0.01f ||
                                      bp0.whitenTeeth > 0.01f);
             const bool needExpr = !bp0.muteExpr && !bp0.stickerPath.empty();
-            const bool needFace = needWarp || needSkinFace || needMakeup || needExpr;
+            // Skin smoothing / whitening are face-gated (FreqSkinFilter), so the
+            // tracker must run whenever either is on.
+            const bool needSkinGate = !bp0.muteSkin && (bp0.smooth > 0.01f || bp0.white > 0.01f);
+            const bool needFace =
+                needWarp || needSkinFace || needMakeup || needExpr || needSkinGate;
             if (needFace) {
                 int expected = 0;
                 if (trackerState.compare_exchange_strong(expected, 1)) {

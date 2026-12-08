@@ -463,6 +463,11 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
             wp.chin = chinV < -5.0f ? -1.0f : (chinV > 5.0f ? 1.0f : chinV / 5.0f);
             wp.smile = MapFace(smileV);
             wp.forehead = foreheadV < -5.0f ? -1.0f : (foreheadV > 5.0f ? 1.0f : foreheadV / 5.0f);
+            // 窄脸 was removed from the UI (its effect overlapped 自然瘦脸). The
+            // field stays on FaceWarpParams so old presets / --config-probe keep
+            // parsing, but it is forced to zero here so a stale sc_narrow_face
+            // value in an existing scene JSON can never re-enter the field.
+            wp.narrowFace = 0.0f;
         }
         warp_.Update(landmarks_, tp, wp);
     }
@@ -478,6 +483,55 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         fsp.textureKeep = Clamp01(params.skinTexture / 10.0f);
         fsp.white = Clamp01(white / 10.0f);
         freqSkin_.SetParams(fsp);
+
+        // Face spatial gate: skin smoothing / whitening only inside a soft
+        // face+neck ellipse. Built from the same screen-space landmarks as the
+        // makeup pass (cheek edges 234/454, chin 152). When the face is lost the
+        // last geometry is held while `on` fades to 0 (~200 ms), which degrades
+        // gracefully to colour-probability-only instead of popping.
+        {
+            const FaceLandmarks& gl = downstreamLm;
+            const bool hasFace = gl.valid && gl.weight > 0.02f;
+            if (hasFace) {
+                const float aspect = (float)in.width / (float)std::max(1, in.height);
+                auto mp = [&](int id, float& x, float& y) {
+                    x = gl.pts[id * 2 + 0];
+                    y = gl.pts[id * 2 + 1];
+                    TransformFilter::MapPointForward(downstreamTp, aspect, x, y);
+                };
+                float ax, ay, bx, by, chx, chy;
+                mp(234, ax, ay);
+                mp(454, bx, by);
+                mp(152, chx, chy);
+                const float cx = 0.5f * (ax + bx), cy = 0.5f * (ay + by);
+                const float sx = bx - cx, sy = by - cy, dx = chx - cx, dy = chy - cy;
+                if (std::hypot(sx, sy) > 0.01f && std::hypot(dx, dy) > 0.01f) {
+                    skinGate_.cx = cx;
+                    skinGate_.cy = cy;
+                    skinGate_.sx = sx;
+                    skinGate_.sy = sy;
+                    skinGate_.dx = dx;
+                    skinGate_.dy = dy;
+                }
+            }
+            const double nowMs = std::chrono::duration<double, std::milli>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count();
+            double dt = (skinGateLastMs_ > 0.0) ? (nowMs - skinGateLastMs_) : 0.0;
+            dt = dt < 0.0 ? 0.0 : (dt > 200.0 ? 200.0 : dt);
+            skinGateLastMs_ = nowMs;
+            const bool haveGeom = std::hypot(skinGate_.dx, skinGate_.dy) > 0.01f;
+            const float target = (hasFace && haveGeom) ? 1.0f : 0.0f;
+            // First sighting snaps on so offline renders / the first live frame
+            // are gated immediately; afterwards both directions ease at 200 ms.
+            if (target > 0.5f && skinGateOn_ <= 0.0f && dt == 0.0)
+                skinGateOn_ = 1.0f;
+            else
+                skinGateOn_ += (target - skinGateOn_) * (float)(1.0 - std::exp(-dt / 200.0));
+            FaceGate g = skinGate_;
+            g.on = haveGeom ? skinGateOn_ : 0.0f;
+            freqSkin_.SetFaceGate(g);
+        }
     } else {
         beauty_->SetBlurAlpha(MapSmooth(smooth));
         beauty_->SetWhite(MapWhite(white));

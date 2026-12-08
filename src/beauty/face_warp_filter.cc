@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -160,6 +162,8 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
     activeNow_ = on;
 
     if (!on) {
+        hasPrevDisp_ = false;  // all shaping zeroed: drop the EMA state so the
+                               // next activation starts from a clean field
         if (wasActive_) {
             wasActive_ = false;
             dispSource_.reset();
@@ -277,6 +281,99 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
         }
     };
 
+    // Helper 3b: regional narrowing along the face symmetry axis.
+    // The whole oval contracts toward the midline. Backward sampling means a
+    // contraction needs POSITIVE du (sample further out); magnitude stays
+    // proportional to |u| so the field is monotone and cannot fold. The inner
+    // band (eyes / nose / mouth) is faded out so features are not squeezed.
+    auto addNarrow = [&](Vec2 c, float rx, float ry, float gain, float innerLo, float innerHi,
+                         float topMul) {
+        if (std::fabs(gain) < 1e-5f) return;
+        rx = std::max(0.01f, rx);
+        ry = std::max(0.01f, ry);
+        const float maxR = std::max(rx, ry);
+        const int gx0 = std::max(0, (int)std::floor(((c.x - maxR) / aspect) * (kGridW - 1)));
+        const int gx1 = std::min(kGridW - 1, (int)std::ceil(((c.x + maxR) / aspect) * (kGridW - 1)));
+        const int gy0 = std::max(0, (int)std::floor((c.y - maxR) * (kGridH - 1)));
+        const int gy1 = std::min(kGridH - 1, (int)std::ceil((c.y + maxR) * (kGridH - 1)));
+        const float invRx2 = 1.0f / (rx * rx);
+        const float invRy2 = 1.0f / (ry * ry);
+        const float bandSpan = std::max(1e-3f, innerHi - innerLo);
+        for (int gy = gy0; gy <= gy1; ++gy) {
+            const float py = (float)gy * invH;
+            const size_t row = (size_t)gy * kGridW;
+            for (int gx = gx0; gx <= gx1; ++gx) {
+                const float px = (float)gx * invW * aspect;
+                const float dx = px - c.x;
+                const float dy = py - c.y;
+                const float u = dx * axisR.x + dy * axisR.y;
+                const float v = dx * axisD.x + dy * axisD.y;
+                const float r2 = u * u * invRx2 + v * v * invRy2;
+                if (r2 >= 1.0f) continue;
+                // Plateau falloff, NOT a (1-r2)^2 bell. The bell peaks in the
+                // middle of the cheek, where a smooth skin region shifted by a
+                // few pixels is invisible, and drops to ~0 exactly at the jaw
+                // line -- the only edge the eye can actually read. Measured on
+                // the bell version: 瘦脸 full power gave maxAbsX = 0.004 (~4 px)
+                // and only ~2 px at the silhouette, i.e. literally nothing.
+                // Flat across the cheek plus a short rim taper keeps the field
+                // monotone (no fold) while moving the whole contour.
+                const float a = std::fabs(u) / rx;
+                const float w = 1.0f - SmoothStep01((a - 0.78f) * (1.0f / 0.22f));
+                // 1 at the rim, 0 inside the protected feature band
+                const float m = SmoothStep01((std::fabs(u) / rx - innerLo) / bandSpan);
+                // Vertical taper: full strength toward the jaw, `topMul` at the
+                // temple, so the face reads as a reshaped contour instead of the
+                // whole head being squeezed sideways.
+                const float vt = ClampF(v / ry, -1.0f, 1.0f);
+                const float vw = topMul + (1.0f - topMul) * SmoothStep01((vt + 1.0f) * 0.5f);
+                // Constant magnitude across the plateau (scaled by rx, not by
+                // |u|), so the cheek translates inward as a block and the jaw
+                // line moves with it. m -> 0 at u = 0 keeps it continuous.
+                const float du = (u < 0.0f ? -1.0f : 1.0f) * rx * gain * w * m * vw;
+                dispX_[row + (size_t)gx] += du * axisR.x;
+                dispY_[row + (size_t)gx] += du * axisR.y;
+            }
+        }
+    };
+
+    // Helper 3c: local scale with different radii above / below the centre.
+    // Used by 大眼 so the magnification decays before it reaches the brow.
+    // ry is chosen by the sign of v, and at v == 0 the weight is independent of
+    // ry, so the two halves join without a seam.
+    auto addScaleAsym = [&](Vec2 c, float sx, float sy, float rx, float ryUp, float ryDown) {
+        if (std::fabs(sx) < 1e-5f && std::fabs(sy) < 1e-5f) return;
+        rx = std::max(0.006f, rx);
+        ryUp = std::max(0.006f, ryUp);
+        ryDown = std::max(0.006f, ryDown);
+        const float maxR = std::max(rx, std::max(ryUp, ryDown));
+        const int gx0 = std::max(0, (int)std::floor(((c.x - maxR) / aspect) * (kGridW - 1)));
+        const int gx1 = std::min(kGridW - 1, (int)std::ceil(((c.x + maxR) / aspect) * (kGridW - 1)));
+        const int gy0 = std::max(0, (int)std::floor((c.y - maxR) * (kGridH - 1)));
+        const int gy1 = std::min(kGridH - 1, (int)std::ceil((c.y + maxR) * (kGridH - 1)));
+        const float invRx2 = 1.0f / (rx * rx);
+        for (int gy = gy0; gy <= gy1; ++gy) {
+            const float py = (float)gy * invH;
+            const size_t row = (size_t)gy * kGridW;
+            for (int gx = gx0; gx <= gx1; ++gx) {
+                const float px = (float)gx * invW * aspect;
+                const float dx = px - c.x;
+                const float dy = py - c.y;
+                const float u = dx * axisR.x + dy * axisR.y;
+                const float v = dx * axisD.x + dy * axisD.y;
+                const float ry = (v < 0.0f) ? ryUp : ryDown;
+                const float r2 = u * u * invRx2 + v * v / (ry * ry);
+                if (r2 >= 1.0f) continue;
+                const float t = 1.0f - r2;
+                const float w = t * t;
+                const float du = -u * sx * w;
+                const float dv = -v * sy * w;
+                dispX_[row + (size_t)gx] += du * axisR.x + dv * axisD.x;
+                dispY_[row + (size_t)gx] += du * axisR.y + dv * axisD.y;
+            }
+        }
+    };
+
     // Helper 3: Local C2 smooth rotation around center c (angleRad > 0 rotates CW in screen space).
     auto addRotate = [&](Vec2 c, float angleRad, float rad) {
         if (std::fabs(angleRad) < 1e-5f) return;
@@ -382,42 +479,38 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
     // ===================================================================
     // 2. 脸型 (FACE SHAPE): 瘦脸 / V脸 / 窄脸 / 颧骨(L/R) / 下颌骨(L/R) / 下巴 / 发际线
     // ===================================================================
-    // 瘦脸 (Full cheek-to-jaw contour sculpt — 8 overlapping kernels scaled cleanly)
+    // 瘦脸 (Symmetric narrowing of the whole face oval: zygoma rim -> jaw line)
+    // Was 8 point-to-point jaw pulls, which left the widest part of the face
+    // untouched and folded at high strength. A monotone regional contraction
+    // narrows the entire silhouette smoothly and cannot crease.
     if (p.slimFace > 0.002f) {
         const float s = SoftCurve(ClampF(p.slimFace, 0.0f, 1.0f)) * wt;
-        static const int kSlimSrc[8] = {58, 288, 172, 397, 136, 365, 150, 379};
-        static const int kSlimDst[8] = {2, 2, 0, 0, 17, 17, 175, 175};
-        static const float kSlimGain[8] = {0.88f, 0.88f, 1.05f, 1.05f, 0.96f, 0.96f, 0.76f, 0.76f};
-        for (int i = 0; i < 8; ++i) {
-            const Vec2 src = pt(kSlimSrc[i]);
-            const Vec2 dst = pt(kSlimDst[i]);
-            const Vec2 v = dst - src;
-            const float hw = std::max(0.02f, Len(v));
-            const Vec2 c = src + v * 0.14f;
-            addPull(c, v * (0.018f * s * kSlimGain[i]), hw * 0.62f * gMul, hw * 0.58f);
-        }
+        // Restrained natural slimming (~6.5 px/side at full 100): smooth whole-face
+        // contour refinement without looking over-sculpted even at max slider.
+        addNarrow(faceCenter + axisD * (faceH * 0.08f), faceW * 0.78f, faceH * 0.55f,
+                  0.026f * s, 0.30f, 0.55f, 0.40f);
     }
 
-    // V 脸 (Focused lower jaw + tapered chin V-line)
     if (p.vFace > 0.002f) {
         const float s = SoftCurve(ClampF(p.vFace, 0.0f, 1.0f)) * wt;
-        static const int kVSrc[4] = {136, 365, 150, 379};
-        static const int kVDst[4] = {17, 17, 152, 152};
-        for (int i = 0; i < 4; ++i) {
-            const Vec2 src = pt(kVSrc[i]);
-            const Vec2 dst = pt(kVDst[i]);
-            const Vec2 v = dst - src;
-            const float hw = std::max(0.02f, Len(v));
-            addPull(src + v * 0.10f, v * (0.020f * s), hw * 0.58f, hw * 0.52f);
-        }
-        addPull(pChin, axisD * (0.006f * faceH * s), faceW * 0.28f, faceH * 0.20f);
+        // Smooth restrained lower-face V-line: zero upper-face pull, gentle taper
+        // toward jaw/chin with no cheek bulges.
+        addNarrow(faceCenter + axisD * (faceH * 0.16f), faceW * 0.72f, faceH * 0.46f,
+                  0.036f * s, 0.14f, 0.46f, 0.00f);
+        addNarrow(pChin, faceW * 0.26f, faceH * 0.16f, 0.015f * s, 0.05f, 0.50f, 0.60f);
     }
 
-    // 窄脸 (Horizontal slimming across whole face width)
+    // 窄脸 (Whole-face narrowing, wider oval than 瘦脸)
+    // Was a single addScale over 68% x 60% of the face, which squashed eyes,
+    // nose and mouth horizontally along with the cheeks. Same regional
+    // contraction as 瘦脸 but broader and gentler, with the feature band protected.
     if (p.narrowFace > 0.002f) {
         const float s = SoftCurve(ClampF(p.narrowFace, 0.0f, 1.0f)) * wt;
-        addScale(faceCenter + axisD * (faceH * 0.06f), -0.022f * s, 0.0f,
-                 faceW * 0.68f * gMul, faceH * 0.60f);
+        // Broader than 瘦脸 (wider oval, temples kept at 80% instead of 40%) so
+        // the two read as different tools: 瘦脸 reshapes the jaw and lower
+        // cheek, 窄脸 narrows the whole face evenly.
+        addNarrow(faceCenter + axisD * (faceH * 0.05f), faceW * 0.88f, faceH * 0.62f,
+                  0.058f * s, 0.18f, 0.42f, 0.80f);
     }
 
     // 瘦颧骨 (+ 左/右独立: pt 234/93 left, pt 454/323 right)
@@ -494,7 +587,7 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
     const Vec2 eyeRC = (eR_in + eR_out + eR_top + eR_bot) * 0.25f;
     const float eyeLW = std::max(0.014f, Len(eL_in - eL_out));
     const float eyeRW = std::max(0.014f, Len(eR_out - eR_in));
-    const float eyeRadMul = p.glassesProtect ? 0.74f : 0.96f;
+    const float eyeRadMul = p.glassesProtect ? 0.86f : 0.96f;
 
     // 大眼 + 眼高 + 眼宽 (anisotropic eye scaling per eye!)
     {
@@ -508,15 +601,20 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
                          wt;
         const float eH = SoftCurve(ClampF(p.eyeHeight, -1.0f, 1.0f)) * wt;
         const float eW = SoftCurve(ClampF(p.eyeWidth, -1.0f, 1.0f)) * wt;
-        const float sxL = 0.095f * sL + 0.072f * eW;
-        const float syL = 0.115f * sL + 0.095f * eH;
-        const float sxR = 0.095f * sR + 0.072f * eW;
-        const float syR = 0.115f * sR + 0.095f * eH;
+        const float sxL = 0.115f * sL + 0.072f * eW;
+        const float syL = 0.135f * sL + 0.095f * eH;
+        const float sxR = 0.115f * sR + 0.072f * eW;
+        const float syR = 0.135f * sR + 0.095f * eH;
+        // Asymmetric radius: the field dies out before it reaches the brow
+        // (0.55) but reaches further below (1.00), so mid-strength gains visible
+        // brightness/openness without pushing the eyebrows up.
         if (std::fabs(sxL) > 0.002f || std::fabs(syL) > 0.002f) {
-            addScale(eyeLC, sxL, syL, eyeLW * eyeRadMul, eyeLW * eyeRadMul * 0.88f);
+            addScaleAsym(eyeLC, sxL, syL, eyeLW * eyeRadMul, eyeLW * eyeRadMul * 0.55f,
+                         eyeLW * eyeRadMul * 1.00f);
         }
         if (std::fabs(sxR) > 0.002f || std::fabs(syR) > 0.002f) {
-            addScale(eyeRC, sxR, syR, eyeRW * eyeRadMul, eyeRW * eyeRadMul * 0.88f);
+            addScaleAsym(eyeRC, sxR, syR, eyeRW * eyeRadMul, eyeRW * eyeRadMul * 0.55f,
+                         eyeRW * eyeRadMul * 1.00f);
         }
     }
 
@@ -611,16 +709,19 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
         const float baseN = SoftCurve(ClampF(p.noseSlim, 0.0f, 1.0f)) +
                             SoftCurve(ClampF(p.noseWing, -1.0f, 1.0f));
         const float wL =
-            ClampF(baseN + 0.65f * SoftCurve(ClampF(p.noseWingL, -1.0f, 1.0f)), -1.1f, 1.5f) * wt;
+            ClampF(baseN + 0.65f * SoftCurve(ClampF(p.noseWingL, -1.0f, 1.0f)), -1.1f, 1.3f) * wt;
         const float wR =
-            ClampF(baseN + 0.65f * SoftCurve(ClampF(p.noseWingR, -1.0f, 1.0f)), -1.1f, 1.5f) * wt;
+            ClampF(baseN + 0.65f * SoftCurve(ClampF(p.noseWingR, -1.0f, 1.0f)), -1.1f, 1.3f) * wt;
         if (std::fabs(wL) > 0.002f) {
             const Vec2 v = pNoseBase - nWingL;
-            addPull(nWingL + v * 0.08f, v * (0.075f * wL), noseW * 0.65f, noseW * 0.58f);
+            // Amplitude restored: the reduction went too far and killed the
+            // visible effect. Vertical radius kept moderate so the pull still
+            // stops short of the nasolabial fold.
+            addPull(nWingL + v * 0.08f, v * (0.075f * wL), noseW * 0.65f, noseW * 0.50f);
         }
         if (std::fabs(wR) > 0.002f) {
             const Vec2 v = pNoseBase - nWingR;
-            addPull(nWingR + v * 0.08f, v * (0.075f * wR), noseW * 0.65f, noseW * 0.58f);
+            addPull(nWingR + v * 0.08f, v * (0.075f * wR), noseW * 0.65f, noseW * 0.50f);
         }
     }
 
@@ -781,6 +882,110 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
         }
         if (std::fabs(baR) > 0.002f) {
             addPull(bR_mid, axisD * (-0.068f * browRW * baR), browRW * 0.44f, browRW * 0.34f);
+        }
+    }
+
+    if (std::getenv("WARP_DEBUG")) {
+        float mx = 0.0f, my = 0.0f;
+        for (float v : dispX_) mx = std::max(mx, std::fabs(v));
+        for (float v : dispY_) my = std::max(my, std::fabs(v));
+        std::printf("[WARP] vface=%.3f slim=%.3f narrow=%.3f wt=%.3f maxAbsX=%.5f maxAbsY=%.5f\n",
+                    p.vFace, p.slimFace, p.narrowFace, wt, mx, my);
+        std::fflush(stdout);
+    }
+
+    // ===================================================================
+    // Field guardrails (aspect space, BEFORE the border envelope so both the
+    // encoded field and WarpedScreenLandmarks() see identical data):
+    //   (a) 2x separable [1 2 1]/4 smoothing -> removes the single-cell spikes
+    //       that linear multi-kernel summation leaves behind
+    //   (b) local gradient soft-limit -> only the offending cell pairs are
+    //       pulled together, so one strong feature never weakens another
+    //   (c) temporal EMA -> no jelly wobble on head turns / talking
+    // ===================================================================
+    {
+        // (a) binomial smoothing, 1 pass (2 passes flattened the small-radius
+        //     eye / nose kernels along with the spikes they were meant to fix)
+        std::vector<float> tmp(dispX_.size());
+        for (int pass = 0; pass < 1; ++pass) {
+            for (std::vector<float>* f : {&dispX_, &dispY_}) {
+                for (int y = 0; y < kGridH; ++y) {
+                    const size_t row = (size_t)y * kGridW;
+                    for (int x = 0; x < kGridW; ++x) {
+                        const float l = (*f)[row + (size_t)std::max(0, x - 1)];
+                        const float c = (*f)[row + (size_t)x];
+                        const float r = (*f)[row + (size_t)std::min(kGridW - 1, x + 1)];
+                        tmp[row + (size_t)x] = (l + 2.0f * c + r) * 0.25f;
+                    }
+                }
+                for (int y = 0; y < kGridH; ++y) {
+                    const size_t row = (size_t)y * kGridW;
+                    const size_t up = (size_t)std::max(0, y - 1) * kGridW;
+                    const size_t dn = (size_t)std::min(kGridH - 1, y + 1) * kGridW;
+                    for (int x = 0; x < kGridW; ++x) {
+                        (*f)[row + (size_t)x] = (tmp[up + (size_t)x] +
+                                                 2.0f * tmp[row + (size_t)x] +
+                                                 tmp[dn + (size_t)x]) *
+                                                0.25f;
+                    }
+                }
+            }
+        }
+
+        // (b) local gradient soft-limit (~half a grid step in aspect space).
+        // Only cells carrying a LARGE displacement are clamped: small features
+        // such as the eye / nose kernels legitimately have steep local slopes
+        // and must not be flattened by a global guardrail.
+        const float kMaxGrad = 0.0035f;
+        const float kLimitAbove = 0.012f;  // ~23 px at 1920; smaller pushes pass through
+        for (int it = 0; it < 3; ++it) {
+            for (std::vector<float>* f : {&dispX_, &dispY_}) {
+                for (int y = 0; y < kGridH; ++y) {
+                    const size_t row = (size_t)y * kGridW;
+                    for (int x = 0; x + 1 < kGridW; ++x) {
+                        const float d = (*f)[row + (size_t)x + 1] - (*f)[row + (size_t)x];
+                        const float a = std::fabs(d);
+                        if (a > kMaxGrad &&
+                            std::max(std::fabs((*f)[row + (size_t)x]),
+                                     std::fabs((*f)[row + (size_t)x + 1])) > kLimitAbove) {
+                            const float e = (a - kMaxGrad) * 0.5f * (d > 0.0f ? 1.0f : -1.0f);
+                            (*f)[row + (size_t)x] += e;
+                            (*f)[row + (size_t)x + 1] -= e;
+                        }
+                    }
+                }
+                for (int y = 0; y + 1 < kGridH; ++y) {
+                    const size_t row = (size_t)y * kGridW;
+                    const size_t nxt = row + kGridW;
+                    for (int x = 0; x < kGridW; ++x) {
+                        const float d = (*f)[nxt + (size_t)x] - (*f)[row + (size_t)x];
+                        const float a = std::fabs(d);
+                        if (a > kMaxGrad &&
+                            std::max(std::fabs((*f)[row + (size_t)x]),
+                                     std::fabs((*f)[nxt + (size_t)x])) > kLimitAbove) {
+                            const float e = (a - kMaxGrad) * 0.5f * (d > 0.0f ? 1.0f : -1.0f);
+                            (*f)[row + (size_t)x] += e;
+                            (*f)[nxt + (size_t)x] -= e;
+                        }
+                    }
+                }
+            }
+        }
+
+        // (c) temporal EMA (0.50 = ~2 frames to converge)
+        const size_t n = dispX_.size();
+        if (!hasPrevDisp_ || prevDispX_.size() != n) {
+            prevDispX_.assign(dispX_.begin(), dispX_.end());
+            prevDispY_.assign(dispY_.begin(), dispY_.end());
+            hasPrevDisp_ = true;
+        } else {
+            const float a = 0.50f;
+            for (size_t i = 0; i < n; ++i) {
+                dispX_[i] = prevDispX_[i] + (dispX_[i] - prevDispX_[i]) * a;
+                dispY_[i] = prevDispY_[i] + (dispY_[i] - prevDispY_[i]) * a;
+                prevDispX_[i] = dispX_[i];
+                prevDispY_[i] = dispY_[i];
+            }
         }
     }
 

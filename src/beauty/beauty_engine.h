@@ -236,6 +236,9 @@ private:
     double animLastTickMs_ = 0.0;
     bool brightnessActive_ = true;  // false when the colour pass owns the trim
     bool freqSkinActive_ = false;   // true when FreqSkinFilter replaces GPUPixel BeautyFaceFilter
+    FaceGate skinGate_;             // last face-region gate (held while fading out)
+    float skinGateOn_ = 0.0f;       // 0..1, ~200 ms fade on face found / lost
+    double skinGateLastMs_ = 0.0;
     std::shared_ptr<gpupixel::FaceReshapeFilter> reshape_;
     std::shared_ptr<gpupixel::LipstickFilter> lipstick_;
     std::shared_ptr<gpupixel::BlusherFilter> blusher_;

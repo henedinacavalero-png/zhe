@@ -26,6 +26,15 @@ struct FreqSkinParams {
     float white = 0.0f;        // 0..1 (mapped from 0..10)
 };
 
+// Soft face-region gate in screen texcoords (y down, same as landmarks).
+// on = 0 disables the gate (colour probability only).
+struct FaceGate {
+    float on = 0.0f;
+    float cx = 0.5f, cy = 0.5f;  // face centre
+    float sx = 0.0f, sy = 0.0f;  // centre -> cheek edge (half width)
+    float dx = 0.0f, dy = 0.0f;  // centre -> chin
+};
+
 class FreqSkinFilter {
 public:
     FreqSkinFilter() = default;
@@ -39,6 +48,7 @@ public:
 
     void SetImageSize(int width, int height);
     void SetParams(const FreqSkinParams& p);
+    void SetFaceGate(const FaceGate& g);
 
 private:
     std::shared_ptr<gpupixel::Filter> filter_;
@@ -46,4 +56,6 @@ private:
     int height_ = 0;
     bool uploaded_ = false;
     FreqSkinParams params_;
+    bool gateUploaded_ = false;
+    FaceGate gate_;
 };

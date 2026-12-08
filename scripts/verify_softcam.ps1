@@ -1,4 +1,4 @@
-# ------------------------------------------------------------------
+﻿# ------------------------------------------------------------------
 # verify_softcam.ps1 - triple verification for the DirectShow Softcam
 #
 #   1. registration exit code  (from logs\softcam_register.log)
@@ -23,7 +23,7 @@ $REPORT = Join-Path $LOGDIR 'softcam_verify.txt'
 
 $CLSID_FILTER = '{AEF3B972-5FA5-4647-9571-358EB472BC9E}'
 $CLSID_VIDEOCAT = '{860BB310-5D01-11D0-BD3B-00A0C911CE86}'
-$DEVICE_NAME = 'DirectShow Softcam'
+$DEVICE_NAME = '清颜相机'
 
 $DLL64 = Join-Path $STAGE 'bin\x64\softcam.dll'
 $DLL32 = Join-Path $STAGE 'bin\Win32\softcam.dll'

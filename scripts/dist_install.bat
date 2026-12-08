@@ -49,8 +49,15 @@ echo [2/2] registering 32-bit filter ...
 "%HERE%tools\reg_softcam_x86.exe" register "%HERE%softcam\x86\softcam.dll"
 if errorlevel 1 goto :regfail
 
+rem Remove any legacy "DirectShow Softcam" entries (system HKLM + per-user HKCU)
+rem so camera apps only list "清颜相机" with no duplicate.
+reg delete "HKLM\SOFTWARE\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\DirectShow Softcam" /f >nul 2>&1
+reg delete "HKLM\SOFTWARE\Classes\WOW6432Node\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\DirectShow Softcam" /f >nul 2>&1
+reg delete "HKCU\Software\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\DirectShow Softcam" /f >nul 2>&1
+reg delete "HKCU\Software\Classes\WOW6432Node\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\DirectShow Softcam" /f >nul 2>&1
+
 echo.
-echo [OK] camera "DirectShow Softcam" is ready for 32-bit and 64-bit apps.
+echo [OK] virtual camera is ready for 32-bit and 64-bit apps (Qingyan Camera).
 
 set "AUTOSTART=ask"
 if /i "%~1"=="/autostart" goto :doauto
@@ -79,8 +86,8 @@ echo [--] autostart not enabled.
 
 :done
 echo.
-echo Next: double-click beauty_vcam.exe, then choose "DirectShow Softcam"
-echo       in your camera application.
+echo Next: double-click beauty_vcam.exe, then choose the virtual camera
+echo       (Qingyan Camera) in your camera application.
 echo.
 if "%SILENT%"=="1" (
     popd

@@ -153,6 +153,7 @@ bool IsVirtualCameraName(const std::string& name) {
         if (lo.find(tok) != std::string::npos) return true;
     }
     if (name.find("虚拟") != std::string::npos) return true;
+    if (name.find("清颜相机") != std::string::npos) return true;
     return false;
 }
 
@@ -2467,7 +2468,6 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 // 1: 脸型
                 yySliderRow("##sc_sl", "自然瘦脸", &ui.params.slimFace, 0.0f, 10.0f, 10.0f, false);
                 yySliderRow("##sc_vf", "V 脸塑形", &sc.vFace, 0.0f, 1.0f, 100.0f, false);
-                yySliderRow("##sc_nf", "窄脸", &sc.narrowFace, 0.0f, 1.0f, 100.0f, false);
                 yyUnilateral("##sc_ck", "瘦颧骨", &sc.cheekbone, -1.0f, 1.0f, 50.0f, &expCheek,
                              "瘦颧骨 - 左边", &sc.cheekboneL, "瘦颧骨 - 右边", &sc.cheekboneR);
                 yyUnilateral("##sc_jw", "瘦下颌骨", &sc.jawbone, -1.0f, 1.0f, 50.0f, &expJaw,
@@ -3666,7 +3666,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                                                           : JellyU32(theme_.amber));
                 cdl->AddText(fontSmall_, 11.5f * S, ImVec2(pMin.x + 22.0f * S, pMin.y + 9.0f * S),
                              colInk,
-                             ui.softcamRegistered ? "DirectShow 驱动已注册 (x64+x86)"
+                             ui.softcamRegistered ? "虚拟摄像头已注册 (清颜相机 · x64+x86)"
                                                   : "驱动未注册（还原卡重启常见）");
                 cy += 38.0f * S;
 
@@ -3921,7 +3921,9 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         std::vector<int> physIdx;
         std::vector<int> virtIdx;
         for (int i = 0; i < (int)ui.devices.size(); ++i) {
-            if (ui.devices[i].find("DirectShow Softcam") != std::string::npos) continue;
+            if (ui.devices[i].find("DirectShow Softcam") != std::string::npos ||
+                ui.devices[i].find("清颜相机") != std::string::npos)
+                continue;
             if (IsVirtualCameraName(ui.devices[i]))
                 virtIdx.push_back(i);
             else

@@ -168,6 +168,11 @@ private:
     std::vector<float> dispX_;
     std::vector<float> dispY_;
     std::vector<uint8_t> dispRgba_;
+    // Previous frame field (aspect space) for the temporal EMA that removes the
+    // jelly wobble on head turns / talking.
+    std::vector<float> prevDispX_;
+    std::vector<float> prevDispY_;
+    bool hasPrevDisp_ = false;
 
     FaceLandmarks warpedScreenLm_;
     int width_ = 1920;

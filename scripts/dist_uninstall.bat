@@ -36,6 +36,7 @@ reg delete "HKCU\Software\Classes\CLSID\{AEF3B972-5FA5-4647-9571-358EB472BC9E}" 
 reg delete "HKCU\Software\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\DirectShow Softcam" /f >nul 2>&1
 reg delete "HKCU\Software\Classes\WOW6432Node\CLSID\{AEF3B972-5FA5-4647-9571-358EB472BC9E}" /f >nul 2>&1
 reg delete "HKCU\Software\Classes\WOW6432Node\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\DirectShow Softcam" /f >nul 2>&1
+powershell -NoProfile -Command "Remove-Item -LiteralPath 'HKCU:\Software\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\清颜相机' -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath 'HKCU:\Software\Classes\WOW6432Node\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\清颜相机' -Recurse -Force -ErrorAction SilentlyContinue" >nul 2>&1
 
 reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v BeautyVcam /f >nul 2>&1
 if errorlevel 1 (
