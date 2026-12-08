@@ -7,6 +7,8 @@
 #include <dxgi.h>
 #include <wincodec.h>
 #include <wrl/client.h>
+#include <imm.h>
+#pragma comment(lib, "imm32.lib")
 
 #include <algorithm>
 #include <cctype>
@@ -65,6 +67,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_DESTROY:
             PostQuitMessage(0);
             return 0;
+        // Physical VK fallback: when Chinese IME is active it converts keystrokes
+        // to VK_PROCESSKEY (0xE5) before WM_CHAR fires, so ImGui never sees the
+        // real key. MapVirtualKeyW on the scan code gives us the original VK back,
+        // then we re-inject it as a plain WM_KEYDOWN for ImGui to handle.
+        case WM_KEYDOWN:
+        case WM_SYSKEYDOWN: {
+            const bool isRepeat = (lParam & (1 << 30)) != 0;
+            if (!isRepeat && wParam == VK_PROCESSKEY) {
+                const UINT sc = (UINT)((lParam >> 16) & 0xFF);
+                const UINT realVk = MapVirtualKeyW(sc, MAPVK_VSC_TO_VK_EX);
+                if (realVk != 0 && realVk != VK_PROCESSKEY) {
+                    // Synthesise a non-IME WM_KEYDOWN so ImGui's backend sees it.
+                    PostMessageW(hwnd, msg, (WPARAM)realVk, lParam & ~(LPARAM)(1 << 30));
+                }
+            }
+            break;
+        }
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
@@ -166,6 +185,37 @@ const char* StickerAnchorHintZh(const std::string& name) {
         return "脸颊自动贴合";
     }
     return "头顶自动贴合";
+}
+
+// Returns true when the given hotkey binding was just pressed this frame
+// (single-edge, no repeat).  Modifier state must match exactly.
+bool HkPressed(const HotkeyBinding& hk) {
+    if (!hk.Valid()) return false;
+    const auto& io = ImGui::GetIO();
+    if (hk.ctrl  != io.KeyCtrl)  return false;
+    if (hk.alt   != io.KeyAlt)   return false;
+    if (hk.shift != io.KeyShift) return false;
+    // Map VK → ImGuiKey.
+    ImGuiKey imk = ImGuiKey_None;
+    const uint32_t vk = hk.vk;
+    if (vk == VK_SPACE)  imk = ImGuiKey_Space;
+    else if (vk == VK_RETURN) imk = ImGuiKey_Enter;
+    else if (vk == VK_ESCAPE) imk = ImGuiKey_Escape;
+    else if (vk == VK_DELETE) imk = ImGuiKey_Delete;
+    else if (vk == VK_BACK)   imk = ImGuiKey_Backspace;
+    else if (vk == VK_TAB)    imk = ImGuiKey_Tab;
+    else if (vk == VK_LEFT)   imk = ImGuiKey_LeftArrow;
+    else if (vk == VK_RIGHT)  imk = ImGuiKey_RightArrow;
+    else if (vk == VK_UP)     imk = ImGuiKey_UpArrow;
+    else if (vk == VK_DOWN)   imk = ImGuiKey_DownArrow;
+    else if (vk >= VK_F1 && vk <= VK_F12)
+        imk = (ImGuiKey)(ImGuiKey_F1 + (vk - VK_F1));
+    else if (vk >= 'A' && vk <= 'Z')
+        imk = (ImGuiKey)(ImGuiKey_A + (vk - 'A'));
+    else if (vk >= '0' && vk <= '9')
+        imk = (ImGuiKey)(ImGuiKey_0 + (vk - '0'));
+    if (imk == ImGuiKey_None) return false;
+    return ImGui::IsKeyPressed(imk, false);
 }
 
 }  // namespace
@@ -677,6 +727,22 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
 
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
+
+    // IME management: disable input method while no text field is focused so
+    // hotkeys (Space, M, B, G, P…) fire immediately even with Chinese IME on.
+    // Re-enable it the moment a text input box gets focus (rename, etc.).
+    {
+        static bool imeAssociated = true;
+        const bool needIme = ImGui::GetIO().WantTextInput && (ui.recordingHotkey < 0);
+        if (needIme && !imeAssociated) {
+            ImmAssociateContextEx(hwnd_, nullptr, IACE_DEFAULT);
+            imeAssociated = true;
+        } else if (!needIme && imeAssociated) {
+            ImmAssociateContextEx(hwnd_, nullptr, 0);
+            imeAssociated = false;
+        }
+    }
+
     ImGui::NewFrame();
 // ---- 5-zone minimal layout ----------------------------------------
     // White chrome (#FFF) around a grey canvas (#E5E7EB). Everything is drawn
@@ -979,6 +1045,107 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         } else {
             dl->AddImage((ImTextureID)(intptr_t)frameSrv_, ImVec2(offX, offY),
                          ImVec2(offX + drawW, offY + drawH));
+        }
+
+        // ---- free crop / canvas placement interaction (v5.5) --------------
+        // Blue selection box + corner handles live ONLY in the preview layer;
+        // nothing here is drawn into the Softcam stream.
+        if (!ui.chromaPicking) {
+            // Destination rectangle of the cropped picture inside the preview.
+            const float srcW = bwmax(0.05f, 1.0f - ui.params.cropL - ui.params.cropR);
+            const float srcH = bwmax(0.05f, 1.0f - ui.params.cropT - ui.params.cropB);
+            const float sc   = bwclamp(ui.params.canvasScale, 0.15f, 2.0f);
+            const float rx0  = offX + (0.5f + ui.params.canvasOffX - 0.5f * srcW * sc) * drawW;
+            const float ry0  = offY + (0.5f + ui.params.canvasOffY - 0.5f * srcH * sc) * drawH;
+            const float rw   = srcW * sc * drawW;
+            const float rh   = srcH * sc * drawH;
+
+            const ImU32 boxCol = IM_COL32(64, 158, 255, 255);
+            const float hs = 7.0f * S;  // half handle size
+
+            ImGui::SetCursorScreenPos(ImVec2(offX, offY));
+            ImGui::InvisibleButton("##crop_surface", ImVec2(drawW, drawH));
+            const bool hovSurface = ImGui::IsItemHovered();
+            const bool active = ImGui::IsItemActive();
+            const ImVec2 mp = ImGui::GetIO().MousePos;
+
+            if (ui.cropMode) {
+                // Dim everything outside the crop rectangle.
+                dl->AddRectFilled(ImVec2(offX, offY), ImVec2(offX + drawW, ry0),
+                                  IM_COL32(0, 0, 0, 120));
+                dl->AddRectFilled(ImVec2(offX, ry0 + rh), ImVec2(offX + drawW, offY + drawH),
+                                  IM_COL32(0, 0, 0, 120));
+                dl->AddRectFilled(ImVec2(offX, ry0), ImVec2(rx0, ry0 + rh),
+                                  IM_COL32(0, 0, 0, 120));
+                dl->AddRectFilled(ImVec2(rx0 + rw, ry0), ImVec2(offX + drawW, ry0 + rh),
+                                  IM_COL32(0, 0, 0, 120));
+            }
+
+            // Blue border (always when in crop mode, otherwise on hover/active).
+            if (ui.cropMode || hovSurface || active) {
+                dl->AddRect(ImVec2(rx0, ry0), ImVec2(rx0 + rw, ry0 + rh), boxCol, 0.0f, 0,
+                            2.0f * S);
+                // Four solid square handles.
+                const ImVec2 corners[4] = {{rx0, ry0}, {rx0 + rw, ry0},
+                                           {rx0, ry0 + rh}, {rx0 + rw, ry0 + rh}};
+                for (int i = 0; i < 4; ++i) {
+                    dl->AddRectFilled(ImVec2(corners[i].x - hs, corners[i].y - hs),
+                                      ImVec2(corners[i].x + hs, corners[i].y + hs), boxCol,
+                                      1.0f);
+                }
+            }
+
+            // ---- drag handling ------------------------------------------
+            if (hovSurface || active) {
+                // Which handle is under the cursor?
+                int corner = -1;
+                const ImVec2 corners[4] = {{rx0, ry0}, {rx0 + rw, ry0},
+                                           {rx0, ry0 + rh}, {rx0 + rw, ry0 + rh}};
+                for (int i = 0; i < 4; ++i) {
+                    if (fabs(mp.x - corners[i].x) <= hs * 2 && fabs(mp.y - corners[i].y) <= hs * 2) {
+                        corner = i;
+                        break;
+                    }
+                }
+                if (corner >= 0)
+                    ImGui::SetMouseCursor(corner == 0 || corner == 3 ? ImGuiMouseCursor_ResizeNWSE
+                                                                     : ImGuiMouseCursor_ResizeNESW);
+                else if (mp.x > rx0 && mp.x < rx0 + rw && mp.y > ry0 && mp.y < ry0 + rh)
+                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+
+                if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                    if (corner >= 0) ui.cropDrag = 2 + corner;
+                    else if (mp.x > rx0 && mp.x < rx0 + rw && mp.y > ry0 && mp.y < ry0 + rh)
+                        ui.cropDrag = 1;
+                }
+
+                if (ui.cropDrag == 1 && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+                    const ImVec2 d = ImGui::GetIO().MouseDelta;
+                    ui.params.canvasOffX = bwclamp(ui.params.canvasOffX + d.x / bwmax(1.0f, drawW),
+                                                  -1.0f, 1.0f);
+                    ui.params.canvasOffY = bwclamp(ui.params.canvasOffY + d.y / bwmax(1.0f, drawH),
+                                                  -1.0f, 1.0f);
+                    // Soft snap near the centre / edges (~8 px).
+                    const float snapPx = 8.0f / bwmax(1.0f, drawW);
+                    if (fabs(ui.params.canvasOffX) < snapPx) ui.params.canvasOffX = 0.0f;
+                    if (fabs(ui.params.canvasOffY) < 8.0f / bwmax(1.0f, drawH))
+                        ui.params.canvasOffY = 0.0f;
+                } else if (ui.cropDrag >= 2 && ui.cropDrag <= 5 &&
+                           ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+                    // Corner drag: proportional zoom around the fixed opposite corner.
+                    const int ci = ui.cropDrag - 2;
+                    const float centreX = rx0 + rw * 0.5f;
+                    const float centreY = ry0 + rh * 0.5f;
+                    const float halfW = bwmax(4.0f, fabs(mp.x - centreX));
+                    const float newScaleX = (halfW * 2.0f) / bwmax(1.0f, srcW * drawW);
+                    const float halfH = bwmax(4.0f, fabs(mp.y - centreY));
+                    const float newScaleY = (halfH * 2.0f) / bwmax(1.0f, srcH * drawH);
+                    ui.params.canvasScale =
+                        bwclamp(bwmax(newScaleX, newScaleY), 0.15f, 2.0f);
+                    (void)ci;
+                }
+            }
+            if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) ui.cropDrag = 0;
         }
         // Preview-only rule-of-thirds framing guide (never sent to Softcam).
         if (ui.showGrid) {
@@ -1589,7 +1756,13 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                                  ImVec2(ec.x + 5.0f * S, ec.y + 4.0f * S), ecol, 1.3f);
                 }
                 if (ehov) ImGui::SetTooltip(muted ? "已暂关 · 点击恢复效果" : "点击临时隐藏（保留参数）");
-                if (ImGui::IsItemClicked()) *lr.mutePtr = !*lr.mutePtr;
+                if (ImGui::IsItemClicked()) {
+                    *lr.mutePtr = !*lr.mutePtr;
+                    // User manually toggled an eye icon — the space-key snapshot
+                    // is stale now, so clear the allEffectsHidden flag to prevent
+                    // a subsequent Space press from overwriting the manual state.
+                    ui.allEffectsHidden = false;
+                }
 
                 // Clear button (vector cross)
                 const ImVec2 xMin(eMax.x + 2.0f * S, lcy + 1.0f * S);
@@ -1644,27 +1817,57 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         ImGui::EndChild();
         ImGui::PopStyleVar();
 
-        // Classroom hotkeys (active whenever no text input has focus)
+        // Classroom hotkeys (active whenever no text input has focus and not recording)
         static double toastUntil = 0.0;
         const double nowTickMs = (double)GetTickCount64();
         const double nowS = nowTickMs / 1000.0;
-        if (!ImGui::GetIO().WantTextInput) {
-            if (ImGui::IsKeyPressed(ImGuiKey_M, false)) ui.params.mirror = !ui.params.mirror;
-            if (ImGui::IsKeyPressed(ImGuiKey_B, false)) ui.splitCompare = !ui.splitCompare;
-            if (ImGui::IsKeyPressed(ImGuiKey_G, false)) ui.showGrid = !ui.showGrid;
-            if (ImGui::IsKeyPressed(ImGuiKey_P, false)) ui.snapshotPngRequested = true;
-            if (ImGui::IsKeyPressed(ImGuiKey_V, false)) {
-                ui.params.portrait916 = !ui.params.portrait916;
-                if (ui.params.portrait916) ui.params.crop43 = false;
-            }
+        if (!ImGui::GetIO().WantTextInput && ui.recordingHotkey < 0) {
+            if (HkPressed(ui.hotkeys.mirror))   ui.params.mirror = !ui.params.mirror;
+            if (HkPressed(ui.hotkeys.split))    ui.splitCompare = !ui.splitCompare;
+            if (HkPressed(ui.hotkeys.grid))     ui.showGrid = !ui.showGrid;
+            if (HkPressed(ui.hotkeys.snapshot)) ui.snapshotPngRequested = true;
+            if (HkPressed(ui.hotkeys.crop))     ui.cropMode = !ui.cropMode;
             if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
                 ui.showHotkeysModal = false;
                 showCamPicker = false;
                 ui.chromaPicking = false;
             }
-            if (ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false)) {
+            if (HkPressed(ui.hotkeys.save)) {
                 ui.saveRequested = true;
                 toastUntil = nowS + 2.0;
+            }
+            // Space (or custom toggle_hide key): single-click toggle hide / restore all effects.
+            if (HkPressed(ui.hotkeys.toggleHide)) {
+                if (!ui.allEffectsHidden) {
+                    const bool hasSomething =
+                        (!ui.params.muteSkin) || (!ui.params.muteWarp) ||
+                        (!ui.params.muteMakeup) || (!ui.params.muteFilter) ||
+                        (!ui.params.muteChroma) || (!ui.params.muteExpr);
+                    if (hasSomething) {
+                        ui.savedMute.skin   = ui.params.muteSkin;
+                        ui.savedMute.warp   = ui.params.muteWarp;
+                        ui.savedMute.makeup = ui.params.muteMakeup;
+                        ui.savedMute.filter = ui.params.muteFilter;
+                        ui.savedMute.chroma = ui.params.muteChroma;
+                        ui.savedMute.expr   = ui.params.muteExpr;
+                        ui.params.muteSkin = ui.params.muteWarp = ui.params.muteMakeup =
+                            ui.params.muteFilter = ui.params.muteChroma = ui.params.muteExpr = true;
+                        ui.allEffectsHidden = true;
+                        const std::string hkStr = FormatHotkey(ui.hotkeys.toggleHide);
+                        ui.toastText    = "已隐藏全部效果（再按 " + hkStr + " 恢复）";
+                        ui.toastUntilMs = (double)GetTickCount64() + 2500.0;
+                    }
+                } else {
+                    ui.params.muteSkin   = ui.savedMute.skin;
+                    ui.params.muteWarp   = ui.savedMute.warp;
+                    ui.params.muteMakeup = ui.savedMute.makeup;
+                    ui.params.muteFilter = ui.savedMute.filter;
+                    ui.params.muteChroma = ui.savedMute.chroma;
+                    ui.params.muteExpr   = ui.savedMute.expr;
+                    ui.allEffectsHidden  = false;
+                    ui.toastText    = "已恢复全部效果";
+                    ui.toastUntilMs = (double)GetTickCount64() + 2000.0;
+                }
             }
             // Alt + 1..5 instant scene switch
             if (ImGui::GetIO().KeyAlt) {
@@ -1694,7 +1897,9 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                                                                           : JellyU32(theme_.mintB))
                                   : (showAutoSaved ? JellyU32(theme_.mintB) : colInk);
         drawCentered(dl, fontBody_, 13.0f * S, sbMin, sbMax, saveCol, saveLbl);
-        if (save.first) ImGui::SetTooltip("保存当前场景及摄像头硬件/分辨率偏好 (Ctrl+S)");
+        if (save.first)
+            ImGui::SetTooltip("保存当前场景及摄像头硬件/分辨率偏好 (%s)",
+                              FormatHotkey(ui.hotkeys.save).c_str());
         if (save.second) {
             if (ui.saveSceneFailed) {
                 // Clear failure flag to allow retry
@@ -1971,6 +2176,9 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     ui.params.flipV = false;
                     ui.params.rotation = 0;
                     ui.params.crop43 = false;
+                    ui.params.cropL = ui.params.cropR = ui.params.cropT = ui.params.cropB = 0.0f;
+                    ui.params.canvasScale = 1.0f;
+                    ui.params.canvasOffX = ui.params.canvasOffY = 0.0f;
                     ui.params.portrait916 = false;
                     ui.showGrid = false;
                 }
@@ -2807,43 +3015,69 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             };
             toggleTile("##tg_mir", "水平镜像", &ui.params.mirror, 0, 0);
             toggleTile("##tg_flv", "垂直翻转", &ui.params.flipV, 1, 0);
-            const bool old43 = ui.params.crop43;
-            const bool old916 = ui.params.portrait916;
             toggleTile("##tg_43", "4:3 课堂画幅", &ui.params.crop43, 0, 1);
-            toggleTile("##tg_916", "9:16 竖屏直播", &ui.params.portrait916, 1, 1);
-            if (ui.params.crop43 && !old43) ui.params.portrait916 = false;
-            if (ui.params.portrait916 && !old916) ui.params.crop43 = false;
-            toggleTile("##tg_grd", "九宫格参考线", &ui.showGrid, 0, 2);
+            toggleTile("##tg_grd", "九宫格参考线", &ui.showGrid, 1, 1);
+            toggleTile("##tg_crop", "自由裁剪 / 摆位", &ui.cropMode, 0, 2);
             cy += 3 * (34.0f * S + 8.0f * S) + 4.0f * S;
-            if (ui.params.portrait916) {
-                sectionHdr("9:16 竖屏推流输出模式");
-                const char* pModes[2] = {"原生竖屏 1080x1920", "16:9 兼容黑边"};
-                const float pmGap = 6.0f * S;
-                const float pmW = (cdw - pmGap) * 0.5f;
-                const float pmH = 30.0f * S;
-                for (int pm = 0; pm < 2; ++pm) {
-                    const ImVec2 mn(cdx + pm * (pmW + pmGap), cy);
-                    const ImVec2 mx(mn.x + pmW, mn.y + pmH);
-                    char pmid[24];
-                    std::snprintf(pmid, sizeof(pmid), "##pmode_%d", pm);
-                    auto hit = cprobe(pmid, mn, mx);
-                    const bool sel = (pm == 0) ? ui.params.portraitNative : !ui.params.portraitNative;
-                    cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
-                    cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
-                                 6.0f * S, 0, sel ? 1.5f : 1.0f);
-                    drawCentered(cdl, fontSmall_, 11.2f * S, mn, mx, sel ? colInk : colInkDim,
-                                 pModes[pm]);
-                    if (hit.second) ui.params.portraitNative = (pm == 0);
+
+            // Crop-mode controls
+            if (ui.cropMode) {
+                sectionHdr("裁剪比例与重置");
+                struct RatioBtn { const char* label; float l, r, t, b; };
+                const RatioBtn ratios[] = {
+                    {"自由", 0.0f, 0.0f, 0.0f, 0.0f},
+                    {"3:4",  0.125f, 0.125f, 0.0f, 0.0f},
+                    {"1:1",  0.125f, 0.125f, 0.0f, 0.0f},
+                    {"4:3",  0.0f, 0.0f, 0.0f, 0.0f},
+                };
+                const float rGap = 5.0f * S;
+                const float rW = (cdw - 3 * rGap) / 4.0f;
+                for (int ri = 0; ri < 4; ++ri) {
+                    const ImVec2 mn(cdx + ri * (rW + rGap), cy);
+                    const ImVec2 mx(mn.x + rW, mn.y + 28.0f * S);
+                    char rid[24];
+                    std::snprintf(rid, sizeof(rid), "##ratio_%d", ri);
+                    auto hit = cprobe(rid, mn, mx);
+                    cdl->AddRectFilled(mn, mx, hit.first ? JellyU32(theme_.tagBg) : colWhite,
+                                       5.0f * S);
+                    cdl->AddRect(mn, mx, hit.first ? colInkDim : colLine, 5.0f * S, 0, 1.0f);
+                    drawCentered(cdl, fontSmall_, 11.2f * S, mn, mx, colInk, ratios[ri].label);
+                    if (hit.second) {
+                        ui.params.cropL = ratios[ri].l;
+                        ui.params.cropR = ratios[ri].r;
+                        ui.params.cropT = ratios[ri].t;
+                        ui.params.cropB = ratios[ri].b;
+                    }
                 }
-                cy += pmH + 8.0f * S;
+                cy += 28.0f * S + 10.0f * S;
+
+                // 完成裁剪 / 重置画面
+                const float actW = (cdw - 6.0f * S) * 0.5f;
+                const ImVec2 dMin(cdx, cy), dMax(cdx + actW, cy + 30.0f * S);
+                auto dHit = cprobe("##crop_done", dMin, dMax);
+                cdl->AddRectFilled(dMin, dMax, JellyU32(theme_.mintB), 6.0f * S);
+                drawCentered(cdl, fontSmall_, 11.8f * S, dMin, dMax, colInk, "完成裁剪");
+                if (dHit.second) ui.cropMode = false;
+
+                const ImVec2 rMin(cdx + actW + 6.0f * S, cy),
+                             rMax(cdx + cdw, cy + 30.0f * S);
+                auto rHit = cprobe("##crop_reset", rMin, rMax);
+                cdl->AddRectFilled(rMin, rMax, rHit.first ? JellyU32(theme_.tagBg) : colWhite,
+                                   6.0f * S);
+                cdl->AddRect(rMin, rMax, rHit.first ? colInkDim : colLine, 6.0f * S, 0, 1.0f);
+                drawCentered(cdl, fontSmall_, 11.8f * S, rMin, rMax, colInk, "重置画面");
+                if (rHit.second) {
+                    ui.params.cropL = ui.params.cropR = ui.params.cropT = ui.params.cropB = 0.0f;
+                    ui.params.canvasScale = 1.0f;
+                    ui.params.canvasOffX = ui.params.canvasOffY = 0.0f;
+                }
+                cy += 38.0f * S;
                 cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx, cy), colInkDim,
-                             ui.params.portraitNative
-                                 ? "抖音/视频号/OBS 推荐原生竖屏，满像素无黑边。"
-                                 : "兼容仅支持 16:9 的老旧会议/授课软件。");
+                             "预览区拖动蓝色边框移动画面，拖四角等比缩放。");
                 cy += 18.0f * S;
             }
             cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx, cy), colInkDim,
-                         "提示：九宫格仅显示在预览区，不会推流给授课软件。");
+                         "提示：九宫格与蓝色选框仅显示在预览区，不会推流给授课软件。");
             cy += 20.0f * S;
         } else if (ui.drawer == 4) {
             // ---- 抠图 (Dedicated 1st-level drawer: AI Portrait + Green/Blue Screen) ----
@@ -3500,24 +3734,172 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cy += 22.0f * S;
             }
 
-            // Classroom shortcuts quick reference
+            // Classroom shortcuts — interactive recording table
             cdl->AddLine(ImVec2(cdx, cy), ImVec2(cdx + cdw, cy), colLine, 1.0f);
             cy += 12.0f * S;
-            sectionHdr("常用快捷键");
-            static const char* const kShortcuts[9] = {
-                "Space（按住）  对比原画",
-                "B              左右分屏对比",
-                "M              水平镜像",
-                "G              九宫格参考线",
-                "P              高清 PNG 拍照截图",
-                "V              横屏 16:9 / 竖屏 9:16",
-                "Alt + 1~5      一键切换场景",
-                "Ctrl + 滚轮    滑块精细微调",
-                "Ctrl + S       保存当前场景与设置",
-            };
-            for (const char* line : kShortcuts) {
-                cdl->AddText(fontSmall_, 11.5f * S, ImVec2(cdx + 2.0f * S, cy), colInkDim, line);
+            sectionHdr("自定义快捷键");
+            {
+                struct HkEntry {
+                    const char*   label;
+                    HotkeyBinding* binding;
+                };
+                HkEntry entries[] = {
+                    {"一键隐藏/恢复效果", &ui.hotkeys.toggleHide},
+                    {"左右分屏对比",      &ui.hotkeys.split},
+                    {"水平镜像",          &ui.hotkeys.mirror},
+                    {"九宫格参考线",      &ui.hotkeys.grid},
+                    {"高清截图",          &ui.hotkeys.snapshot},
+                    {"自由裁剪",          &ui.hotkeys.crop},
+                    {"保存场景与设置",    &ui.hotkeys.save},
+                };
+                const int nEntries = (int)(sizeof(entries) / sizeof(entries[0]));
+                const float rowH  = 28.0f * S;
+                const float btnW  = 90.0f * S;
+                const float lblW  = cdw - btnW - 8.0f * S;
+
+                // ---- Recording state: capture next keypress -----------------
+                if (ui.recordingHotkey >= 0 && ui.recordingHotkey < nEntries) {
+                    // Esc = cancel, Backspace = clear binding
+                    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+                        ui.recordingHotkey = -1;
+                    } else if (ImGui::IsKeyPressed(ImGuiKey_Backspace, false)) {
+                        *entries[ui.recordingHotkey].binding = HotkeyBinding{};
+                        ui.recordingHotkey = -1;
+                        ui.saveRequested = true;
+                    } else {
+                        // Scan all non-modifier ImGuiKeys for a fresh press.
+                        const ImGuiIO& io = ImGui::GetIO();
+                        for (int ki = ImGuiKey_NamedKey_BEGIN; ki < ImGuiKey_NamedKey_END; ++ki) {
+                            const ImGuiKey k = (ImGuiKey)ki;
+                            // Skip pure modifiers and Escape/Backspace (handled above).
+                            if (k == ImGuiKey_LeftCtrl  || k == ImGuiKey_RightCtrl  ||
+                                k == ImGuiKey_LeftAlt   || k == ImGuiKey_RightAlt   ||
+                                k == ImGuiKey_LeftShift || k == ImGuiKey_RightShift ||
+                                k == ImGuiKey_LeftSuper || k == ImGuiKey_RightSuper ||
+                                k == ImGuiKey_ModCtrl   || k == ImGuiKey_ModAlt     ||
+                                k == ImGuiKey_ModShift  || k == ImGuiKey_ModSuper   ||
+                                k == ImGuiKey_Escape    || k == ImGuiKey_Backspace  ||
+                                k == ImGuiKey_MouseLeft || k == ImGuiKey_MouseRight ||
+                                k == ImGuiKey_MouseMiddle || k == ImGuiKey_MouseX1 ||
+                                k == ImGuiKey_MouseX2 || k == ImGuiKey_MouseWheelX ||
+                                k == ImGuiKey_MouseWheelY)
+                                continue;
+                            if (!ImGui::IsKeyPressed(k, false)) continue;
+
+                            // Map ImGuiKey → VK.
+                            uint32_t vk = 0;
+                            if (k == ImGuiKey_Space)  vk = VK_SPACE;
+                            else if (k == ImGuiKey_Enter)  vk = VK_RETURN;
+                            else if (k == ImGuiKey_Tab)    vk = VK_TAB;
+                            else if (k == ImGuiKey_Delete) vk = VK_DELETE;
+                            else if (k == ImGuiKey_Insert) vk = VK_INSERT;
+                            else if (k == ImGuiKey_Home)   vk = VK_HOME;
+                            else if (k == ImGuiKey_End)    vk = VK_END;
+                            else if (k == ImGuiKey_PageUp)   vk = VK_PRIOR;
+                            else if (k == ImGuiKey_PageDown) vk = VK_NEXT;
+                            else if (k == ImGuiKey_LeftArrow)  vk = VK_LEFT;
+                            else if (k == ImGuiKey_RightArrow) vk = VK_RIGHT;
+                            else if (k == ImGuiKey_UpArrow)    vk = VK_UP;
+                            else if (k == ImGuiKey_DownArrow)  vk = VK_DOWN;
+                            else if (k >= ImGuiKey_F1 && k <= ImGuiKey_F12)
+                                vk = VK_F1 + (uint32_t)(k - ImGuiKey_F1);
+                            else if (k >= ImGuiKey_A && k <= ImGuiKey_Z)
+                                vk = 'A' + (uint32_t)(k - ImGuiKey_A);
+                            else if (k >= ImGuiKey_0 && k <= ImGuiKey_9)
+                                vk = '0' + (uint32_t)(k - ImGuiKey_0);
+                            if (vk == 0) continue;
+
+                            HotkeyBinding newHk;
+                            newHk.vk    = vk;
+                            newHk.ctrl  = io.KeyCtrl;
+                            newHk.alt   = io.KeyAlt;
+                            newHk.shift = io.KeyShift;
+
+                            // Conflict check: unbind any other action with the same combo.
+                            for (int ei = 0; ei < nEntries; ++ei) {
+                                if (ei == ui.recordingHotkey) continue;
+                                HotkeyBinding& other = *entries[ei].binding;
+                                if (other.vk == newHk.vk && other.ctrl == newHk.ctrl &&
+                                    other.alt == newHk.alt && other.shift == newHk.shift) {
+                                    other = HotkeyBinding{};
+                                    ui.toastText = std::string("原「") + entries[ei].label +
+                                                   "」快捷键已解绑";
+                                    ui.toastUntilMs = (double)GetTickCount64() + 3000.0;
+                                }
+                            }
+                            *entries[ui.recordingHotkey].binding = newHk;
+                            ui.recordingHotkey = -1;
+                            ui.saveRequested = true;
+                            break;
+                        }
+                    }
+                }
+
+                // ---- Draw rows -------------------------------------------
+                for (int i = 0; i < nEntries; ++i) {
+                    const bool isRec = (ui.recordingHotkey == i);
+                    const ImVec2 lMin(cdx, cy);
+                    const ImVec2 lMax(cdx + lblW, cy + rowH);
+                    drawLeftMid(cdl, fontSmall_, 12.0f * S, lMin.x + 2.0f * S, lMin, lMax,
+                                colInk, entries[i].label);
+
+                    const ImVec2 bMin(cdx + cdw - btnW, cy + 2.0f * S);
+                    const ImVec2 bMax(cdx + cdw,         cy + rowH - 2.0f * S);
+                    char bid[32];
+                    std::snprintf(bid, sizeof(bid), "##hk_rec_%d", i);
+                    auto bhit = cprobe(bid, bMin, bMax);
+
+                    const ImU32 bgCol = isRec ? IM_COL32(254, 243, 199, 255)
+                                              : (bhit.first ? JellyU32(theme_.tagBg) : colWhite);
+                    const ImU32 bdCol = isRec ? IM_COL32(245, 158, 11, 255)
+                                              : (bhit.first ? colInkDim : colLine);
+                    cdl->AddRectFilled(bMin, bMax, bgCol, 5.0f * S);
+                    cdl->AddRect(bMin, bMax, bdCol, 5.0f * S, 0, isRec ? 1.4f : 1.0f);
+
+                    const std::string btnLbl =
+                        isRec ? "请按新按键…" : FormatHotkey(*entries[i].binding);
+                    drawCentered(cdl, fontSmall_, 11.5f * S, bMin, bMax,
+                                 isRec ? IM_COL32(180, 83, 9, 255) : colInk, btnLbl.c_str());
+                    if (bhit.first && !isRec)
+                        ImGui::SetTooltip("点击录制新快捷键（Esc 取消 / Backspace 清除）");
+                    if (bhit.second) {
+                        ui.recordingHotkey = isRec ? -1 : i;
+                    }
+                    cy += rowH;
+                }
+
+                // Hint line while recording
+                if (ui.recordingHotkey >= 0) {
+                    cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx + 2.0f * S, cy + 2.0f * S),
+                                 IM_COL32(180, 83, 9, 255), "Esc 取消 · Backspace 清除绑定");
+                    cy += 18.0f * S;
+                }
+
+                // Static non-customisable rows
+                cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx + 2.0f * S, cy + 4.0f * S),
+                             colInkDim, "Alt + 1~5      一键切换场景");
                 cy += 18.0f * S;
+                cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx + 2.0f * S, cy + 2.0f * S),
+                             colInkDim, "Ctrl + 滚轮    滑块精细微调");
+                cy += 22.0f * S;
+
+                // Restore defaults button
+                const float rdW = 120.0f * S;
+                const ImVec2 rdMin(cdx, cy);
+                const ImVec2 rdMax(cdx + rdW, cy + 28.0f * S);
+                auto rdHit = cprobe("##hk_restore", rdMin, rdMax);
+                cdl->AddRectFilled(rdMin, rdMax,
+                                   rdHit.first ? JellyU32(theme_.tagBg) : colWhite, 6.0f * S);
+                cdl->AddRect(rdMin, rdMax, rdHit.first ? colInkDim : colLine, 6.0f * S, 0, 1.0f);
+                drawCentered(cdl, fontSmall_, 11.8f * S, rdMin, rdMax, colInk, "恢复默认快捷键");
+                if (rdHit.second) {
+                    ui.hotkeys      = HotkeyConfig{};
+                    ui.recordingHotkey = -1;
+                    ui.saveRequested = true;
+                    ui.toastText    = "已恢复默认快捷键";
+                    ui.toastUntilMs = (double)GetTickCount64() + 2000.0;
+                }
+                cy += 36.0f * S;
             }
 
             // Version & logs folder shortcut
@@ -3553,7 +3935,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
     {
         const float by = canvasY1;
         const float bh = botH;
-        const bool spaceHold = !ImGui::GetIO().WantTextInput && ImGui::IsKeyDown(ImGuiKey_Space);
+        const bool spaceHold = false;  // removed: space is now a click-toggle, not hold-to-compare
         bool btnHold = false;
 
         // Transient bottom-canvas toast banner (e.g. screenshot saved)
@@ -3609,12 +3991,10 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             ui.showHotkeysModal = !ui.showHotkeysModal;
             if (ui.showHotkeysModal) hotkeysOpenedThisFrame = true;
         }
-        const char* oriLbl = ui.params.portrait916 ? "竖屏 9:16" : "横屏 16:9";
-        if (botPill("##bot_ori", 2, oriLbl, bx, ui.params.portrait916,
-                    "一键切换 16:9 横屏 / 9:16 竖屏直播画幅 (V)")
+        if (botPill("##bot_crop", 2, ui.cropMode ? "退出裁剪" : "裁剪", bx, ui.cropMode,
+                    std::string("自由裁剪与画面摆位 (" + FormatHotkey(ui.hotkeys.crop) + ")").c_str())
                 .second) {
-            ui.params.portrait916 = !ui.params.portrait916;
-            if (ui.params.portrait916) ui.params.crop43 = false;
+            ui.cropMode = !ui.cropMode;
         }
 
         // Right group: 分屏 | 镜像 | 拍照 | 按住对比 | 黄色主推流按钮 (with live status dot)
@@ -3672,21 +4052,26 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             return hit;
         };
 
-        rightPill("##bot_hold", 6, "按住对比", ui.params.bypass, "按住查看原画，松开恢复 (Space)",
+        rightPill("##bot_hold", 6, "按住对比", ui.params.bypass,
+                  ("按住查看原画，松开恢复 (" + FormatHotkey(ui.hotkeys.toggleHide) + ")").c_str(),
                   &btnHold);
         if (rightPill("##bot_shot", 5, "拍照", false,
-                      "保存当前 1080p 高清 PNG 到 screenshots\\ (P)")
+                      ("保存当前 1080p 高清 PNG 到 screenshots\\ (" +
+                       FormatHotkey(ui.hotkeys.snapshot) + ")").c_str())
                 .second) {
             ui.snapshotPngRequested = true;
         }
-        if (rightPill("##bot_mir", 4, "镜像", ui.params.mirror, "水平镜像 (M)").second) {
+        if (rightPill("##bot_mir", 4, "镜像", ui.params.mirror,
+                      ("水平镜像 (" + FormatHotkey(ui.hotkeys.mirror) + ")").c_str())
+                .second) {
             ui.params.mirror = !ui.params.mirror;
         }
-        if (rightPill("##bot_spl", 3, "分屏", ui.splitCompare, "左右拖动分屏前后对比 (B)")
+        if (rightPill("##bot_spl", 3, "分屏", ui.splitCompare,
+                      ("左右拖动分屏前后对比 (" + FormatHotkey(ui.hotkeys.split) + ")").c_str())
                 .second) {
             ui.splitCompare = !ui.splitCompare;
         }
-        ui.params.bypass = btnHold || spaceHold;
+        ui.params.bypass = btnHold;
     }
 
     ImGui::End();
@@ -3946,24 +4331,26 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         hdl->AddLine(ImVec2(mMin.x + 18.0f * S, mMin.y + 48.0f * S),
                      ImVec2(mMax.x - 18.0f * S, mMin.y + 48.0f * S), colLine, 1.0f);
 
-        struct HkRow { const char* key; const char* desc; };
+        // Keys come from the live bindings so the modal always matches the
+        // settings page and the tooltips after a rebind.
+        struct HkRow { std::string key; const char* desc; };
         const HkRow rows[9] = {
-            {"Space（按住）", "临时对比原画，松开恢复"},
-            {"B", "开启 / 关闭左右拖动分屏对比"},
-            {"M", "水平镜像翻转"},
-            {"G", "预览九宫格构图参考线"},
-            {"P", "一键保存 1080p 高清 PNG 截图"},
-            {"V", "一键切换 16:9 横屏 / 9:16 竖屏"},
+            {FormatHotkey(ui.hotkeys.toggleHide), "一键隐藏 / 恢复全部效果（左侧图层眼睛联动）"},
+            {FormatHotkey(ui.hotkeys.split),      "开启 / 关闭左右拖动分屏对比"},
+            {FormatHotkey(ui.hotkeys.mirror),     "水平镜像翻转"},
+            {FormatHotkey(ui.hotkeys.grid),       "预览九宫格构图参考线"},
+            {FormatHotkey(ui.hotkeys.snapshot),   "一键保存 1080p 高清 PNG 截图"},
+            {FormatHotkey(ui.hotkeys.crop),       "自由裁剪画面 / 退出裁剪模式"},
             {"Alt + 1~5", "一键快捷切换 1~5 号场景"},
             {"Ctrl + 滚轮", "悬停滑块微调（点复位图标或右键单项归零）"},
-            {"Ctrl + S", "保存当前场景与系统偏好"},
+            {FormatHotkey(ui.hotkeys.save), "保存当前场景与系统偏好"},
         };
         float hy = mMin.y + 62.0f * S;
         for (int i = 0; i < 9; ++i) {
             const ImVec2 kMin(mMin.x + 20.0f * S, hy);
             const ImVec2 kMax(mMin.x + 124.0f * S, hy + 24.0f * S);
             hdl->AddRectFilled(kMin, kMax, JellyU32(theme_.pillBg), 5.0f * S);
-            drawCentered(hdl, fontSmall_, 11.5f * S, kMin, kMax, colInk, rows[i].key);
+            drawCentered(hdl, fontSmall_, 11.5f * S, kMin, kMax, colInk, rows[i].key.c_str());
             drawLeftMid(hdl, fontSmall_, 12.0f * S, kMax.x + 12.0f * S, kMin, kMax, colInkDim,
                         rows[i].desc);
             hy += 30.0f * S;

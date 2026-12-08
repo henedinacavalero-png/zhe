@@ -93,7 +93,7 @@ target_link_libraries(beauty_vcam PRIVATE
   "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/lib/onnxruntime.lib"
   d3d11 dxgi d3dcompiler quartz strmiids
   mfplat mfreadwrite mfuuid mf psapi strmiids
-  ole32 oleaut32 shlwapi user32 gdi32 comdlg32 windowscodecs delayimp dbghelp)
+  ole32 oleaut32 shlwapi user32 gdi32 comdlg32 windowscodecs delayimp dbghelp imm32)
 
 # runtime assets: gpupixel.dll, softcam.dll and the res/ lookup textures
 add_custom_command(TARGET beauty_vcam POST_BUILD

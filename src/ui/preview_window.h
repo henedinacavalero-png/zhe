@@ -25,6 +25,7 @@
 #include "beauty/cube_lut.h"
 #include "beauty/overlay_filter.h"
 #include "capture/camera_props.h"
+#include "config.h"
 #include "presets.h"
 #include "ui/ui_theme.h"
 
@@ -70,6 +71,11 @@ struct UiState {
     bool showGrid = false;   // preview-only rule-of-thirds overlay (never sent to Softcam)
     bool splitCompare = false;   // preview-only draggable split-screen before/after
     float splitRatio = 0.5f;     // 0.05..0.95 split divider position
+
+    // Free-crop interaction (v5.5). Blue selection box + corner handles live
+    // only in the preview layer, never in the Softcam stream.
+    bool cropMode = false;       // true while the crop handles are active
+    int  cropDrag = 0;           // 0=none 1=move canvas 2..5 = corner 6..9 = crop edge
     bool chromaPicking = false;          // canvas eyedropper mode active
     bool chromaPickCommit = false;       // user clicked canvas at (chromaPickU, chromaPickV)
     float chromaPickU = 0.5f;
@@ -118,6 +124,19 @@ struct UiState {
     std::string saveSceneError;    // error message from failed scene save
     bool captureAlive = true;    // false if MF capture thread stopped unexpectedly
     uint64_t frameStamp = 0;     // bumped by the app once per processed frame
+
+    // v5.5: space-key one-click hide / restore all effects
+    bool allEffectsHidden = false;
+    struct SavedMuteSnapshot {
+        bool skin = false, warp = false, makeup = false,
+             filter = false, chroma = false, expr = false;
+    } savedMute;
+
+    // Hotkey configuration (loaded from config.json, editable in settings page).
+    HotkeyConfig hotkeys;
+    // Index of the hotkey currently being recorded (-1 = none).
+    // 0=toggleHide 1=split 2=mirror 3=grid 4=snapshot 5=crop 6=save
+    int recordingHotkey = -1;
 
     // v5.4.0: autostart, logs shortcut, debounced auto-save indicator, outside-canvas light hint
     bool autoStartEnabled = false;

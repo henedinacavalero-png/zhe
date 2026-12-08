@@ -2346,7 +2346,9 @@ int RunBeautyProbe(const std::string& root) {
         cp.chromaSmoothness = 2.0f;
         cp.chromaSpill = 5.0f;
         cp.chromaBgMode = 1;
-        cp.chromaBgPath = root + "\\backgrounds\\演播室科技蓝.png";
+        // ExeDirUtf8(), not the ANSI root argument: a Chinese install path such
+        // as Desktop\清颜相机 was mangled here, so this probe only failed there.
+        cp.chromaBgPath = ExeDirUtf8() + "\\backgrounds\\演播室科技蓝.png";
         if (engine.Process(gf, cp)) {
             const uint8_t* co = engine.Output();
             const int ow = engine.OutputWidth(), oh = engine.OutputHeight();
@@ -2460,28 +2462,25 @@ int RunBeautyProbe(const std::string& root) {
             printf("gpu anim fx      : detail %.3f vs orig %.3f -> %s\n", dAnim, detailOrig,
                    aOk ? "OK" : "FAIL");
         }
-        BeautyParams pp;
-        pp.autoColorAlign = false;
-        pp.portrait916 = true;
-        pp.portraitNative = false;  // compat 16:9 with bars
-        bool pOk = false;
-        if (engine.Process(in, pp)) {
-            const uint8_t* po = engine.Output();
+        // Task 1: free crop + canvas placement (replaces the removed 9:16 tests).
+        // Cropping the sides and scaling down must black out the surrounding
+        // canvas and keep the surviving centre pixel intact.
+        BeautyParams cp;
+        cp.autoColorAlign = false;
+        cp.cropL = 0.20f;
+        cp.cropR = 0.20f;
+        cp.canvasScale = 0.60f;
+        bool cOk = false;
+        if (engine.Process(in, cp)) {
+            const uint8_t* co = engine.Output();
             const int ow = engine.OutputWidth(), oh = engine.OutputHeight();
-            const uint8_t* leftBar = po + ((size_t)(oh / 2) * ow + 8) * 4;
-            const uint8_t* midPx = po + ((size_t)(oh / 2) * ow + (ow / 2)) * 4;
-            pOk = (leftBar[0] < 35 && leftBar[1] < 35 && (midPx[0] > 70 || midPx[1] > 70));
-            printf("portrait compat  : %dx%d bar=(%u,%u,%u) mid=(%u,%u,%u) -> %s\n", ow, oh,
-                   leftBar[0], leftBar[1], leftBar[2], midPx[0], midPx[1], midPx[2],
-                   pOk ? "OK" : "FAIL");
-        }
-        pp.portraitNative = true;  // true native vertical output
-        bool pNatOk = false;
-        if (engine.Process(in, pp)) {
-            const int ow = engine.OutputWidth(), oh = engine.OutputHeight();
-            pNatOk = (ow > 0 && oh > ow && (ow % 4) == 0 && (oh % 4) == 0);
-            printf("portrait native  : %dx%d (vertical 9:16) -> %s\n", ow, oh,
-                   pNatOk ? "OK" : "FAIL");
+            const uint8_t* cornerPx = co + ((size_t)16 * ow + 16) * 4;
+            const uint8_t* midPx = co + ((size_t)(oh / 2) * ow + (ow / 2)) * 4;
+            cOk = (cornerPx[0] < 12 && cornerPx[1] < 12 && cornerPx[2] < 12) &&
+                  (midPx[0] > 60 || midPx[1] > 60 || midPx[2] > 60);
+            printf("free crop/canvas : %dx%d corner=(%u,%u,%u) mid=(%u,%u,%u) -> %s\n", ow, oh,
+                   cornerPx[0], cornerPx[1], cornerPx[2], midPx[0], midPx[1], midPx[2],
+                   cOk ? "OK" : "FAIL");
         }
         // v5.2 Douyin real-time GPU creative camera effects (Comic + Quad split-screen)
         bool vfxOk = false;
@@ -2512,7 +2511,7 @@ int RunBeautyProbe(const std::string& root) {
             printf("douyin video fx  : comic=%.3f quad=%.3f vs orig=%.3f -> %s\n", dComic, dQuad,
                    detailOrig, vfxOk ? "OK" : "FAIL");
         }
-        animFxOk = aOk && pOk && pNatOk && vfxOk;
+        animFxOk = aOk && cOk && vfxOk;
     }
 
     // Verify new v5.0 GPU 16-bit dense displacement field face sculpt engine:
@@ -2671,7 +2670,7 @@ int RunMatteImageProbe(const std::string& root, const std::string& imagePath) {
     if (ok2) SaveSnapshotBmp((root + "\\logs\\matte_blur.bmp").c_str(), engine.Output(), w, h);
 
     p.chromaBgMode = 1;
-    p.chromaBgPath = root + "\\backgrounds\\演播室科技蓝.png";
+    p.chromaBgPath = ExeDirUtf8() + "\\backgrounds\\演播室科技蓝.png";
     bool ok3 = engine.Process(f, p);
     if (ok3) SaveSnapshotBmp((root + "\\logs\\matte_bg.bmp").c_str(), engine.Output(), w, h);
 
@@ -3838,6 +3837,7 @@ int main(int argc, char** argv) {
     ui.userPresets = ScanUserPresets(presetsDir);
     ui.softcamRegistered = IsSoftcamRegistered();
     ui.autoStartEnabled = IsAutoStartEnabledW();
+    ui.hotkeys = cfg.hotkeys;  // load persisted hotkey bindings into UI state
     {
         const std::wstring rvmW = ExeDirW() + L"\\models\\rvm_mobilenetv3_fp32.onnx";
         ui.hasRvmModel = (GetFileAttributesW(rvmW.c_str()) != INVALID_FILE_ATTRIBUTES);
@@ -3969,14 +3969,21 @@ int main(int argc, char** argv) {
         if (ui.cameraAdded && ui.deviceIndex >= 0 && ui.deviceIndex < (int)devices.size()) {
             dev = devices[ui.deviceIndex];
         } else {
-            // No active camera: fall back to the in-session binding so we never
-            // overwrite the persisted device field with an empty string.
-            // An explicit empty string in the map means the user removed the camera
-            // this session, which is the correct value to persist.
             const auto it = sessionSceneCamera.find(ui.activeUserPreset);
             if (it != sessionSceneCamera.end()) dev = it->second;
         }
-        bool ok = SaveUserPreset(presetsDir, ui.activeUserPreset, ui.params, savedPath, perr, dev);
+        // If space-key temporarily hid all effects, persist the REAL mute state
+        // (from the snapshot), never the temp-hidden state.
+        BeautyParams toSave = ui.params;
+        if (ui.allEffectsHidden) {
+            toSave.muteSkin   = ui.savedMute.skin;
+            toSave.muteWarp   = ui.savedMute.warp;
+            toSave.muteMakeup = ui.savedMute.makeup;
+            toSave.muteFilter = ui.savedMute.filter;
+            toSave.muteChroma = ui.savedMute.chroma;
+            toSave.muteExpr   = ui.savedMute.expr;
+        }
+        bool ok = SaveUserPreset(presetsDir, ui.activeUserPreset, toSave, savedPath, perr, dev);
         if (ok) {
             ui.saveSceneFailed = false;
             ui.saveSceneError.clear();
@@ -4226,6 +4233,7 @@ int main(int argc, char** argv) {
             out.preset = PresetKey(MatchPreset(out.beauty));
             out.push = pushEnabled;
             out.minimized = cfg.minimized;
+            out.hotkeys = ui.hotkeys;  // persist any hotkey changes from settings page
             saveActiveSceneNow();
             if (!ui.saveSceneFailed) {
                 syncSavedDigest();  // only advance saved digest when scene write succeeded
@@ -4453,6 +4461,16 @@ int main(int argc, char** argv) {
             ui.presetLoadName.clear();
             // Auto-save outgoing scene before switching.
             saveActiveSceneNow();
+            // If space-key hid all effects, restore real mute state before saving/switching.
+            if (ui.allEffectsHidden) {
+                ui.params.muteSkin   = ui.savedMute.skin;
+                ui.params.muteWarp   = ui.savedMute.warp;
+                ui.params.muteMakeup = ui.savedMute.makeup;
+                ui.params.muteFilter = ui.savedMute.filter;
+                ui.params.muteChroma = ui.savedMute.chroma;
+                ui.params.muteExpr   = ui.savedMute.expr;
+                ui.allEffectsHidden  = false;
+            }
             BeautyParams loaded;
             std::string jsonDev;
             if (LoadUserPresetFile(lp, loaded, &jsonDev)) {
@@ -4883,8 +4901,14 @@ int main(int argc, char** argv) {
                 stp.mirror = bp0.mirror;
                 stp.flipV = bp0.flipV;
                 stp.rotation = bp0.rotation & 3;
-                stp.crop43 = bp0.crop43 && !bp0.portrait916;
-                stp.portrait916 = bp0.portrait916;
+                stp.crop43 = bp0.crop43 && stp.FrameIdentity();
+                stp.cropL = bp0.cropL;
+                stp.cropR = bp0.cropR;
+                stp.cropT = bp0.cropT;
+                stp.cropB = bp0.cropB;
+                stp.canvasScale = bp0.canvasScale;
+                stp.canvasOffX = bp0.canvasOffX;
+                stp.canvasOffY = bp0.canvasOffY;
                 personSegmenter.Submit(work.data.data(), work.width, work.height, work.stride,
                                        ++segSeq, stp);
                 // Fast MediaPipe finishes in ~2.5 ms; RVM HD runs asynchronously with

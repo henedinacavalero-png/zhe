@@ -24,8 +24,25 @@ struct TransformParams {
     bool flipV = false;    // vertical flip
     int rotation = 0;         // 0=0, 1=90 CW, 2=180, 3=270 CW
     bool crop43 = false;      // 4:3 broadcast pillarbox inside 16:9 frame
-    bool portrait916 = false; // 9:16 vertical livestream framing inside 16:9 frame
+    bool portrait916 = false; // legacy, no longer applied
     bool swapRB = false;      // GPU BGRA->RGBA swizzle (avoids 8.3 MB/frame CPU copy)
+
+    // Free crop + canvas placement. All zero / scale 1 / offset 0 = identity.
+    float cropL = 0.0f;
+    float cropR = 0.0f;
+    float cropT = 0.0f;
+    float cropB = 0.0f;
+    float canvasScale = 1.0f;
+    float canvasOffX = 0.0f;
+    float canvasOffY = 0.0f;
+
+    // True when no crop and no canvas move/scale is in effect.
+    bool FrameIdentity() const {
+        return cropL + cropR + cropT + cropB < 0.0005f &&
+               canvasScale > 0.999f && canvasScale < 1.001f &&
+               canvasOffX > -0.0005f && canvasOffX < 0.0005f &&
+               canvasOffY > -0.0005f && canvasOffY < 0.0005f;
+    }
 };
 
 class TransformFilter {

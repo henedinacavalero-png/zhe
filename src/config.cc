@@ -5,12 +5,80 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
+
+// ---------------------------------------------------------------------------
+// FormatHotkey / ParseHotkey
+// ---------------------------------------------------------------------------
+
+static struct { const char* name; uint32_t vk; } kVkNames[] = {
+    {"Space", VK_SPACE}, {"Enter", VK_RETURN}, {"Backspace", VK_BACK},
+    {"Tab", VK_TAB}, {"Escape", VK_ESCAPE}, {"Delete", VK_DELETE},
+    {"Insert", VK_INSERT}, {"Home", VK_HOME}, {"End", VK_END},
+    {"PageUp", VK_PRIOR}, {"PageDown", VK_NEXT},
+    {"Left", VK_LEFT}, {"Right", VK_RIGHT}, {"Up", VK_UP}, {"Down", VK_DOWN},
+    {"F1", VK_F1}, {"F2", VK_F2}, {"F3", VK_F3}, {"F4", VK_F4},
+    {"F5", VK_F5}, {"F6", VK_F6}, {"F7", VK_F7}, {"F8", VK_F8},
+    {"F9", VK_F9}, {"F10", VK_F10}, {"F11", VK_F11}, {"F12", VK_F12},
+};
+
+std::string FormatHotkey(const HotkeyBinding& hk) {
+    if (!hk.Valid()) return "未设置";
+    std::string s;
+    if (hk.ctrl)  s += "Ctrl+";
+    if (hk.alt)   s += "Alt+";
+    if (hk.shift) s += "Shift+";
+    for (auto& e : kVkNames) {
+        if ((uint32_t)e.vk == hk.vk) { s += e.name; return s; }
+    }
+    // Single printable ASCII letter/digit.
+    if (hk.vk >= 'A' && hk.vk <= 'Z') { s += (char)hk.vk; return s; }
+    if (hk.vk >= '0' && hk.vk <= '9') { s += (char)hk.vk; return s; }
+    char buf[8]; sprintf_s(buf, sizeof(buf), "0x%02X", hk.vk);
+    s += buf;
+    return s;
+}
+
+HotkeyBinding ParseHotkey(const std::string& raw) {
+    HotkeyBinding hk;
+    std::string s = raw;
+    // Strip modifier prefixes.
+    auto stripPrefix = [&](const char* pfx, bool& flag) {
+        const size_t n = strlen(pfx);
+        if (s.size() > n && s.substr(0, n) == pfx) { flag = true; s = s.substr(n); }
+    };
+    stripPrefix("Ctrl+",  hk.ctrl);
+    stripPrefix("Alt+",   hk.alt);
+    stripPrefix("Shift+", hk.shift);
+    for (auto& e : kVkNames) {
+        if (s == e.name) { hk.vk = (uint32_t)e.vk; return hk; }
+    }
+    if (s.size() == 1) {
+        const char c = (char)std::toupper((unsigned char)s[0]);
+        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+            hk.vk = (uint32_t)c;
+            return hk;
+        }
+    }
+    return HotkeyBinding{};  // vk == 0 → invalid
+}
+
+// Helper: write one hotkey binding as "hk.<action>": "<formatted>"
+static void WriteHk(std::string& out, char* buf, size_t bufsz,
+                    const char* key, const HotkeyBinding& hk) {
+    const std::string fmt = FormatHotkey(hk);
+    snprintf(buf, bufsz, "  \"hk.%s\": \"%s\",\n", key, fmt.c_str());
+    out += buf;
+}
+
+// Helper: read one hotkey from the flat JSON text if present.
+// Defined after GetString (inside the anonymous namespace) — see ReadHk below.
 
 namespace {
 
@@ -105,6 +173,15 @@ bool GetString(const std::string& json, const char* key, std::string& v) {
     if (!FindRaw(json, key, raw)) return false;
     v = raw;
     return true;
+}
+
+// Read one "hk.<action>" binding; missing/invalid keys keep the default.
+void ReadHk(const std::string& json, const char* key, HotkeyBinding& hk) {
+    std::string raw;
+    const std::string fullKey = std::string("hk.") + key;
+    if (!GetString(json, fullKey.c_str(), raw)) return;
+    const HotkeyBinding parsed = ParseHotkey(raw);
+    if (parsed.Valid()) hk = parsed;
 }
 
 std::string EscapeJson(const std::string& s) {
@@ -546,6 +623,17 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     GetBool(json, "flip_v", cfg.beauty.flipV);
     GetInt(json, "rotation", cfg.beauty.rotation);
     GetBool(json, "crop_43", cfg.beauty.crop43);
+
+    // Free crop + canvas placement (v5.5)
+    GetFloat(json, "crop_l", cfg.beauty.cropL);
+    GetFloat(json, "crop_r", cfg.beauty.cropR);
+    GetFloat(json, "crop_t", cfg.beauty.cropT);
+    GetFloat(json, "crop_b", cfg.beauty.cropB);
+    GetFloat(json, "canvas_scale", cfg.beauty.canvasScale);
+    GetFloat(json, "canvas_off_x", cfg.beauty.canvasOffX);
+    GetFloat(json, "canvas_off_y", cfg.beauty.canvasOffY);
+
+    // Legacy 9:16 fields: read but never applied (kept for old files).
     GetBool(json, "portrait_916", cfg.beauty.portrait916);
     GetBool(json, "portrait_native", cfg.beauty.portraitNative);
 
@@ -590,6 +678,15 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     GetString(json, "preset", cfg.preset);
     GetBool(json, "push", cfg.push);
     GetBool(json, "minimized", cfg.minimized);
+
+    // Hotkey bindings (optional; missing keys fall back to defaults).
+    ReadHk(json, "toggle_hide", cfg.hotkeys.toggleHide);
+    ReadHk(json, "split",       cfg.hotkeys.split);
+    ReadHk(json, "mirror",      cfg.hotkeys.mirror);
+    ReadHk(json, "grid",        cfg.hotkeys.grid);
+    ReadHk(json, "snapshot",    cfg.hotkeys.snapshot);
+    ReadHk(json, "crop",        cfg.hotkeys.crop);
+    ReadHk(json, "save",        cfg.hotkeys.save);
 
     // v5.0 YY dense-warp sculpt fields (table-driven, 100% backward compatible)
     struct SculptField {
@@ -895,6 +992,22 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"crop_43\": %s,\n", cfg.beauty.crop43 ? "true" : "false");
     out += buf;
+    // Free crop + canvas placement (v5.5)
+    sprintf_s(buf, sizeof(buf), "  \"crop_l\": %.4f,\n", cfg.beauty.cropL);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"crop_r\": %.4f,\n", cfg.beauty.cropR);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"crop_t\": %.4f,\n", cfg.beauty.cropT);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"crop_b\": %.4f,\n", cfg.beauty.cropB);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"canvas_scale\": %.4f,\n", cfg.beauty.canvasScale);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"canvas_off_x\": %.4f,\n", cfg.beauty.canvasOffX);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"canvas_off_y\": %.4f,\n", cfg.beauty.canvasOffY);
+    out += buf;
+    // Legacy 9:16 fields are still written so older builds can read the file.
     sprintf_s(buf, sizeof(buf), "  \"portrait_916\": %s,\n",
               cfg.beauty.portrait916 ? "true" : "false");
     out += buf;
@@ -1027,6 +1140,22 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
                   kv.second.value, kv.second.autoMode ? 'a' : 'm');
         out += buf;
     }
+
+    // Hotkey bindings
+    out += ",\n";
+    WriteHk(out, buf, sizeof(buf), "toggle_hide", cfg.hotkeys.toggleHide);
+    WriteHk(out, buf, sizeof(buf), "split",       cfg.hotkeys.split);
+    WriteHk(out, buf, sizeof(buf), "mirror",      cfg.hotkeys.mirror);
+    WriteHk(out, buf, sizeof(buf), "grid",        cfg.hotkeys.grid);
+    WriteHk(out, buf, sizeof(buf), "snapshot",    cfg.hotkeys.snapshot);
+    WriteHk(out, buf, sizeof(buf), "crop",        cfg.hotkeys.crop);
+    // Last key: no trailing comma.
+    {
+        const std::string fmt = FormatHotkey(cfg.hotkeys.save);
+        snprintf(buf, sizeof(buf), "  \"hk.save\": \"%s\"", fmt.c_str());
+        out += buf;
+    }
+
     out += "\n}\n";
 
     const std::wstring wpath = PathToWide(path);

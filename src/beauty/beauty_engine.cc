@@ -398,7 +398,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         }
     }
 
-    // Front framing pass (zoom / pan / mirror / flip / rotation / 4:3 / 9:16).
+    // Front framing pass (zoom / pan / mirror / flip / rotation / 4:3 / free crop).
     // Kept active during `bypass` so "hold to compare" compares beauty ON vs OFF
     // at the exact same framing without violently jumping zoom/mirror.
     TransformParams tp;
@@ -408,8 +408,21 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     tp.mirror = params.mirror;
     tp.flipV = params.flipV;
     tp.rotation = params.rotation & 3;
-    tp.crop43 = params.crop43 && !params.portrait916;
-    tp.portrait916 = params.portrait916;
+
+    // Free crop + canvas placement (v5.5, replaces the removed 9:16 portrait).
+    auto clampf = [](float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); };
+    tp.cropL = clampf(params.cropL, 0.0f, 0.45f);
+    tp.cropR = clampf(params.cropR, 0.0f, 0.45f);
+    tp.cropT = clampf(params.cropT, 0.0f, 0.45f);
+    tp.cropB = clampf(params.cropB, 0.0f, 0.45f);
+    if (tp.cropL + tp.cropR > 0.85f) tp.cropR = 0.85f - tp.cropL;
+    if (tp.cropT + tp.cropB > 0.85f) tp.cropB = 0.85f - tp.cropT;
+    tp.canvasScale = clampf(params.canvasScale, 0.15f, 2.0f);
+    tp.canvasOffX = clampf(params.canvasOffX, -1.0f, 1.0f);
+    tp.canvasOffY = clampf(params.canvasOffY, -1.0f, 1.0f);
+
+    // 4:3 pillarbox and the free crop are mutually exclusive framings.
+    tp.crop43 = params.crop43 && tp.FrameIdentity();
     tp.swapRB = useGpuSwizzle;
     if (transform_.Ready()) {
         transform_.SetImageSize(in.width, in.height);
@@ -789,79 +802,6 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     const int rawW = sink_->GetWidth();
     const int rawH = sink_->GetHeight();
     if (rawW <= 0 || rawH <= 0) return false;
-
-    // True native 9:16 vertical stream (1080x1920 at 1080p, 720x1280 at 720p):
-    // extracts the centered 9:16 strip and bilinear-scales cleanly with zero
-    // pillarbox black bars for Douyin / WeChat Channels / OBS vertical mode.
-    if (params.portrait916 && params.portraitNative) {
-        int cropW = (int)std::lround((double)rawH * 9.0 / 16.0);
-        if (cropW < 16) cropW = 16;
-        if (cropW > rawW) cropW = rawW;
-        const int cropX0 = (rawW - cropW) / 2;
-        int dstW = 0, dstH = 0;
-        if (rawH >= 1000) {
-            dstW = 1080;
-            dstH = 1920;
-        } else if (rawH >= 700) {
-            dstW = 720;
-            dstH = 1280;
-        } else {
-            dstW = (cropW + 3) & ~3;
-            dstH = rawH & ~3;
-            if (dstW < 16) dstW = 16;
-            if (dstH < 16) dstH = 16;
-        }
-        portraitScratch_.resize((size_t)dstW * dstH * 4);
-        std::vector<int> x0Lut((size_t)dstW);
-        std::vector<int> x1Lut((size_t)dstW);
-        std::vector<int> wxLut((size_t)dstW);  // 0..256 fixed point
-        const float xScale = (float)cropW / (float)dstW;
-        for (int dx = 0; dx < dstW; ++dx) {
-            float sx = (float)cropX0 + ((float)dx + 0.5f) * xScale - 0.5f;
-            if (sx < (float)cropX0) sx = (float)cropX0;
-            if (sx > (float)(cropX0 + cropW - 1)) sx = (float)(cropX0 + cropW - 1);
-            int ix = (int)sx;
-            int ix1 = ix + 1;
-            if (ix1 >= cropX0 + cropW) ix1 = cropX0 + cropW - 1;
-            x0Lut[(size_t)dx] = ix * 4;
-            x1Lut[(size_t)dx] = ix1 * 4;
-            wxLut[(size_t)dx] = (int)((sx - (float)ix) * 256.0f + 0.5f);
-        }
-        const float yScale = (float)rawH / (float)dstH;
-        for (int dy = 0; dy < dstH; ++dy) {
-            float sy = ((float)dy + 0.5f) * yScale - 0.5f;
-            if (sy < 0.0f) sy = 0.0f;
-            if (sy > (float)(rawH - 1)) sy = (float)(rawH - 1);
-            const int iy = (int)sy;
-            const int iy1 = (iy + 1 < rawH) ? (iy + 1) : (rawH - 1);
-            const int wy = (int)((sy - (float)iy) * 256.0f + 0.5f);
-            const int iwy = 256 - wy;
-            const uint8_t* row0 = out + (size_t)iy * rawW * 4;
-            const uint8_t* row1 = out + (size_t)iy1 * rawW * 4;
-            uint8_t* dst = portraitScratch_.data() + (size_t)dy * dstW * 4;
-            for (int dx = 0; dx < dstW; ++dx) {
-                const int o0 = x0Lut[(size_t)dx];
-                const int o1 = x1Lut[(size_t)dx];
-                const int wx = wxLut[(size_t)dx];
-                const int iwx = 256 - wx;
-                const uint8_t* p00 = row0 + o0;
-                const uint8_t* p10 = row0 + o1;
-                const uint8_t* p01 = row1 + o0;
-                const uint8_t* p11 = row1 + o1;
-                for (int c = 0; c < 3; ++c) {
-                    const int top = p00[c] * iwx + p10[c] * wx;
-                    const int bot = p01[c] * iwx + p11[c] * wx;
-                    dst[c] = (uint8_t)((top * iwy + bot * wy + 32768) >> 16);
-                }
-                dst[3] = 255;
-                dst += 4;
-            }
-        }
-        outputBuffer_ = portraitScratch_.data();
-        outputWidth_ = dstW;
-        outputHeight_ = dstH;
-        return true;
-    }
 
     outputBuffer_ = out;
     outputWidth_ = rawW;

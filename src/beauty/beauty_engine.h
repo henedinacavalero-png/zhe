@@ -107,8 +107,22 @@ struct BeautyParams {
     bool flipV = false;          // 垂直翻转
     int rotation = 0;            // 0=0° / 1=90° / 2=180° / 3=270°
     bool crop43 = false;         // 4:3 直播画幅
-    bool portrait916 = false;    // 9:16 竖屏直播画幅
-    bool portraitNative = true;  // true=原生竖屏流(1080x1920), false=16:9画布加黑边兼容
+
+    // Free crop + canvas placement (v5.5, replaces the removed 9:16 portrait).
+    // crop*: normalised source margins, each 0..0.45, cropL+cropR <= 0.85 and
+    //        cropT+cropB <= 0.85. All zero = show the whole frame.
+    // canvas*: where the cropped picture sits on the output canvas.
+    float cropL = 0.0f;
+    float cropR = 0.0f;
+    float cropT = 0.0f;
+    float cropB = 0.0f;
+    float canvasScale = 1.0f;    // 0.15 .. 2.0
+    float canvasOffX = 0.0f;     // -1 .. 1 (normalised, 0 = centred)
+    float canvasOffY = 0.0f;     // -1 .. 1
+
+    // Legacy 9:16 fields: parsed from old configs/presets but no longer applied.
+    bool portrait916 = false;
+    bool portraitNative = true;
 
     // Pure GPU Ambient Animations & Face Stickers.
     int videoFxStyle = 0;        // retired (kept for config compatibility, always 0)

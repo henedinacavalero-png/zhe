@@ -25,7 +25,13 @@ const char* kTransformFragmentShader = R"(
     uniform float flipV;
     uniform int rotation;
     uniform float crop43;
-    uniform float portrait916;
+    uniform float cropL;
+    uniform float cropR;
+    uniform float cropT;
+    uniform float cropB;
+    uniform float canvasScale;
+    uniform float canvasOffX;
+    uniform float canvasOffY;
     uniform float swapRB;
 
     vec4 sampleIn(vec2 coord) {
@@ -36,27 +42,46 @@ const char* kTransformFragmentShader = R"(
     void main() {
         vec2 outUv = textureCoordinate;
 
-        // 9:16 vertical portrait framing inside 16:9 canvas (width = 81/256 ≈ 0.3164).
-        if (portrait916 > 0.5) {
-            if (outUv.x < 0.3418 || outUv.x > 0.6582) {
-                gl_FragColor = vec4(0.067, 0.075, 0.094, 1.0);
+        // ---- free crop + canvas placement (v5.5) --------------------------
+        // The cropped picture is drawn as a rectangle (dstSize) centred at
+        // (0.5+canvasOffX, 0.5+canvasOffY); everything outside is pure black.
+        // Output dimensions equal source dimensions, so scaling both axes by
+        // the same normalised amount never stretches the image.
+        float srcW = 1.0 - cropL - cropR;
+        float srcH = 1.0 - cropT - cropB;
+        vec2 dstSize = vec2(srcW, srcH) * canvasScale;
+        vec2 dstMin = vec2(0.5 + canvasOffX, 0.5 + canvasOffY) - dstSize * 0.5;
+
+        bool frameIdentity = (cropL + cropR + cropT + cropB) < 0.0005 &&
+                             abs(canvasScale - 1.0) < 0.001 &&
+                             abs(canvasOffX) < 0.0005 && abs(canvasOffY) < 0.0005;
+
+        vec2 uv = outUv;
+        if (!frameIdentity) {
+            if (outUv.x < dstMin.x || outUv.x > dstMin.x + dstSize.x ||
+                outUv.y < dstMin.y || outUv.y > dstMin.y + dstSize.y) {
+                gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
                 return;
             }
-        } else if (crop43 > 0.5) {
-            // 4:3 broadcast framing inside 16:9 canvas (0.75 width centred).
+            // Canvas -> cropped source region.
+            uv = vec2(cropL, cropT) +
+                 (outUv - dstMin) / dstSize * vec2(srcW, srcH);
+        }
+
+        // 4:3 broadcast framing inside a 16:9 canvas (legacy, only when no
+        // free crop is active — the two framings are mutually exclusive).
+        if (frameIdentity && crop43 > 0.5) {
             if (outUv.x < 0.125 || outUv.x > 0.875) {
-                gl_FragColor = vec4(0.067, 0.075, 0.094, 1.0);
+                gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
                 return;
             }
         }
 
         // Fast exact identity passthrough when no transform is active.
-        if (zoom <= 1.001 && mirror < 0.5 && flipV < 0.5 && rotation == 0) {
-            gl_FragColor = sampleIn(outUv);
+        if (frameIdentity && zoom <= 1.001 && mirror < 0.5 && flipV < 0.5 && rotation == 0) {
+            gl_FragColor = sampleIn(uv);
             return;
         }
-
-        vec2 uv = outUv;
 
         // 1. Zoom & pan (inverse map: output -> source). Clamped inside [0,1]
         //    so zooming/panning never exposes black borders.
@@ -85,7 +110,7 @@ const char* kTransformFragmentShader = R"(
             r.x /= aspect;
             uv = r + vec2(0.5);
             if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-                gl_FragColor = vec4(0.067, 0.075, 0.094, 1.0);
+                gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
                 return;
             }
         }
@@ -138,8 +163,12 @@ void TransformFilter::SetParams(const TransformParams& p) {
     const bool changed = !uploaded_ || Diff(p.zoom, params_.zoom) || Diff(p.panX, params_.panX) ||
                          Diff(p.panY, params_.panY) || p.mirror != params_.mirror ||
                          p.flipV != params_.flipV || p.rotation != params_.rotation ||
-                         p.crop43 != params_.crop43 || p.portrait916 != params_.portrait916 ||
-                         p.swapRB != params_.swapRB;
+                         p.crop43 != params_.crop43 || p.swapRB != params_.swapRB ||
+                         Diff(p.cropL, params_.cropL) || Diff(p.cropR, params_.cropR) ||
+                         Diff(p.cropT, params_.cropT) || Diff(p.cropB, params_.cropB) ||
+                         Diff(p.canvasScale, params_.canvasScale) ||
+                         Diff(p.canvasOffX, params_.canvasOffX) ||
+                         Diff(p.canvasOffY, params_.canvasOffY);
     if (!changed) return;
 
     params_ = p;
@@ -155,7 +184,13 @@ void TransformFilter::SetParams(const TransformParams& p) {
         prog->SetUniformValue("flipV", params_.flipV ? 1.0f : 0.0f);
         prog->SetUniformValue("rotation", params_.rotation & 3);
         prog->SetUniformValue("crop43", params_.crop43 ? 1.0f : 0.0f);
-        prog->SetUniformValue("portrait916", params_.portrait916 ? 1.0f : 0.0f);
+        prog->SetUniformValue("cropL", params_.cropL);
+        prog->SetUniformValue("cropR", params_.cropR);
+        prog->SetUniformValue("cropT", params_.cropT);
+        prog->SetUniformValue("cropB", params_.cropB);
+        prog->SetUniformValue("canvasScale", params_.canvasScale);
+        prog->SetUniformValue("canvasOffX", params_.canvasOffX);
+        prog->SetUniformValue("canvasOffY", params_.canvasOffY);
         prog->SetUniformValue("swapRB", params_.swapRB ? 1.0f : 0.0f);
     });
 }
@@ -189,6 +224,25 @@ void TransformFilter::MapPointForward(const TransformParams& p, float aspect, fl
         sx = (sx - cx) * z + 0.5f;
         sy = (sy - cy) * z + 0.5f;
     }
+
+    // Free crop + canvas placement: map the pre-crop output point into the
+    // cropped destination rectangle, so landmarks (and therefore the sculpt /
+    // FaceGate / makeup / sticker passes) stay pixel-aligned after any crop,
+    // scale-down or drag to a corner.
+    if (!p.FrameIdentity()) {
+        const float srcW = 1.0f - p.cropL - p.cropR;
+        const float srcH = 1.0f - p.cropT - p.cropB;
+        const float s = p.canvasScale;
+        if (srcW > 0.0001f && srcH > 0.0001f) {
+            const float u = (sx - p.cropL) / srcW;  // 0..1 inside the crop
+            const float v = (sy - p.cropT) / srcH;
+            const float dw = srcW * s;
+            const float dh = srcH * s;
+            sx = (0.5f + p.canvasOffX) - 0.5f * dw + u * dw;
+            sy = (0.5f + p.canvasOffY) - 0.5f * dh + v * dh;
+        }
+    }
+
     x = sx;
     y = sy;
 }

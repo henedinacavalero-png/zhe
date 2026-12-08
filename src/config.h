@@ -54,15 +54,45 @@ constexpr int kMakeupPresetCount = 7;
 const char* MakeupPresetNameZh(int index);
 void ApplyMakeupPreset(int index, BeautyParams& params);
 
+// ---------------------------------------------------------------------------
+// Hotkey bindings (persisted under "hk.<action>" in config.json)
+// ---------------------------------------------------------------------------
+struct HotkeyBinding {
+    uint32_t vk   = 0;
+    bool ctrl     = false;
+    bool alt      = false;
+    bool shift    = false;
+
+    bool Valid() const { return vk != 0; }
+};
+
+// Returns e.g. "Space", "M", "Ctrl+S", "F2", "未设置".
+std::string FormatHotkey(const HotkeyBinding& hk);
+// Parses "Space", "Ctrl+S", "F2", etc. back to a binding (vk==0 on failure).
+HotkeyBinding ParseHotkey(const std::string& s);
+
+struct HotkeyConfig {
+    // Virtual-key codes as plain constants so this header stays windows.h-free.
+    // (VK_SPACE == 0x20; letters/digits use their ASCII code.)
+    HotkeyBinding toggleHide = {0x20, false, false, false}; // Space 一键隐藏/恢复
+    HotkeyBinding split      = {'B',  false, false, false}; // B 分屏对比
+    HotkeyBinding mirror     = {'M',  false, false, false}; // M 镜像
+    HotkeyBinding grid       = {'G',  false, false, false}; // G 九宫格
+    HotkeyBinding snapshot   = {'P',  false, false, false}; // P 截图
+    HotkeyBinding crop       = {'C',  false, false, false}; // C 裁剪
+    HotkeyBinding save       = {'S',  true,  false, false}; // Ctrl+S 保存
+};
+
 struct AppConfig {
     std::string deviceName;      // empty = use the first camera
-    int width = 1920;   // 1080p by default: this HP UVC exposes 720p and 1080p
-    int height = 1080;  // only, and 1080p still runs at 30 fps here.
+    int width = 1920;
+    int height = 1080;
     int fps = 30;
     BeautyParams beauty;
-    std::string preset = "natural";  // informational; explicit sliders win
+    std::string preset = "natural";
     bool push = true;
     bool minimized = false;
+    HotkeyConfig hotkeys;
 
     // key = "<device name>.<CameraProps::Key>", e.g. "HP FHD Camera.brightness"
     std::map<std::string, HwSetting> cameraHw;
