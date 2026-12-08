@@ -31,6 +31,7 @@ file(GLOB IMGUI_SOURCES
      "${IMGUI_DIR}/backends/imgui_impl_dx11.cpp")
 
 add_executable(beauty_vcam
+  src/app.rc
   src/main.cc
   src/config.cc
   src/presets.cc

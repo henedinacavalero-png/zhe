@@ -176,6 +176,12 @@ bool PreviewWindow::Create(const wchar_t* title, int width, int height, bool sta
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = WndProc;
     wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hIcon = static_cast<HICON>(LoadImageW(wc.hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                             GetSystemMetrics(SM_CXICON),
+                                             GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(wc.hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                               GetSystemMetrics(SM_CXSMICON),
+                                               GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.lpszClassName = L"BeautyVcamPreview";
     RegisterClassExW(&wc);
@@ -280,7 +286,11 @@ bool PreviewWindow::Create(const wchar_t* title, int width, int height, bool sta
 void PreviewWindow::AddTrayIcon() {
     if (trayAdded_ || !hwnd_) return;
 
-    icon_ = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(32512));
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    icon_ = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                          GetSystemMetrics(SM_CXSMICON),
+                                          GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+    if (!icon_) icon_ = LoadIconW(hInst, MAKEINTRESOURCEW(1));
     if (!icon_) icon_ = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
 
     NOTIFYICONDATAW nid = {};
