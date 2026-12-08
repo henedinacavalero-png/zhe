@@ -556,7 +556,8 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         mp.eyeliner = mkOn ? MapFace(params.eyeliner) : 0.0f;
         mp.eyelinerColor = params.eyelinerColor;
         mp.aegyoSal = mkOn ? MapFace(params.aegyoSal) : 0.0f;
-        mp.contactLens = mkOn ? MapFace(params.contactLens) : 0.0f;
+        // Contact lenses removed from UI; keep zeroed for old preset compatibility.
+        mp.contactLens = 0.0f;
         mp.contactShade = params.contactShade;
         mp.brightEye = MapFace(brightV);
         mp.whitenTeeth = MapFace(teethV);
@@ -576,8 +577,6 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         color_.SetImageSize(in.width, in.height);
         if (!brightnessActive_) color_.SetExposure(brightness);
         color_.SetRuddy(ruddyMapped);
-        // Load/switch custom .cube LUT if path changed (cached by path).
-        const bool lutOk = color_.SetLutFile(params.lutPath);
         ColorGradeParams gp;
         gp.sharpen = Clamp01(sharpen / 10.0f);
         gp.shadowLift = Clamp01(shadowLiftV / 10.0f);
@@ -590,192 +589,13 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         gp.tint = clampSigned(tintV);
         gp.toneStyle = (toneStyleV >= 0 && toneStyleV < kToneStyleCount) ? toneStyleV : 0;
         gp.toneStrength = Clamp01(toneStrengthV / 10.0f);
-        gp.lutStrength = (lutOk && color_.HasLoadedLut()) ? Clamp01(lutStrengthV / 10.0f) : 0.0f;
-
-        // Automatic camera white-balance + backlight WDR alignment:
-        // Samples a lightweight 40x24 grid (~960 px, <0.04 ms) from the raw BGRA
-        // input frame, neutralises cold/blue casts (e.g. Logitech C930c) and lifts
-        // backlit dark faces to match clean, bright laptop cameras, while staying
-        // an automatic no-op on already-balanced bright cameras (e.g. HP FHD).
-        if (params.autoColorAlign && !params.bypass && !params.muteFilter && in.width >= 40 &&
-            in.height >= 24 && !in.data.empty()) {
-            constexpr int kGW = 40;
-            constexpr int kGH = 24;
-            constexpr int kN = kGW * kGH;
-            float gR[kN], gG[kN], gB[kN], gL[kN], gMax[kN], gSat[kN];
-            float lSort[kN];
-            for (int gy = 0; gy < kGH; ++gy) {
-                const int py = (gy * (in.height - 1)) / (kGH - 1);
-                const uint8_t* row = in.data.data() + (size_t)py * in.stride;
-                for (int gx = 0; gx < kGW; ++gx) {
-                    const int px = (gx * (in.width - 1)) / (kGW - 1);
-                    const uint8_t* q = row + (size_t)px * 4;
-                    const float b = q[0] * (1.0f / 255.0f);
-                    const float g = q[1] * (1.0f / 255.0f);
-                    const float r = q[2] * (1.0f / 255.0f);
-                    const float l = 0.299f * r + 0.587f * g + 0.114f * b;
-                    const float mx = (r > g ? (r > b ? r : b) : (g > b ? g : b));
-                    const float mn = (r < g ? (r < b ? r : b) : (g < b ? g : b));
-                    const int idx = gy * kGW + gx;
-                    gR[idx] = r;
-                    gG[idx] = g;
-                    gB[idx] = b;
-                    gL[idx] = l;
-                    gMax[idx] = mx;
-                    gSat[idx] = (mx > 1e-4f) ? ((mx - mn) / mx) : 0.0f;
-                    lSort[idx] = l;
-                }
-            }
-            std::nth_element(lSort, lSort + (int)(kN * 0.65f), lSort + kN);
-            const float p65 = lSort[(int)(kN * 0.65f)];
-            float sumR = 0.0f, sumG = 0.0f, sumB = 0.0f;
-            int cnt = 0;
-            for (int i = 0; i < kN; ++i) {
-                if (gL[i] >= p65 && gMax[i] < 0.97f && gSat[i] < 0.52f) {
-                    sumR += gR[i];
-                    sumG += gG[i];
-                    sumB += gB[i];
-                    ++cnt;
-                }
-            }
-            if (cnt < 16) {
-                std::nth_element(lSort, lSort + (int)(kN * 0.45f), lSort + kN);
-                const float p45 = lSort[(int)(kN * 0.45f)];
-                sumR = sumG = sumB = 0.0f;
-                cnt = 0;
-                for (int i = 0; i < kN; ++i) {
-                    if (gL[i] >= p45 && gMax[i] < 0.99f) {
-                        sumR += gR[i];
-                        sumG += gG[i];
-                        sumB += gB[i];
-                        ++cnt;
-                    }
-                }
-            }
-            auto clampRange = [](float v, float lo, float hi) {
-                return v < lo ? lo : (v > hi ? hi : v);
-            };
-            float tWbR = 1.0f, tWbG = 1.0f, tWbB = 1.0f;
-            if (cnt > 0) {
-                const float invC = 1.0f / (float)cnt;
-                const float refR = sumR * invC;
-                const float refG = sumG * invC;
-                const float refB = sumB * invC;
-                const float rawR = clampRange((refG * 1.025f) / (refR > 0.05f ? refR : 0.05f),
-                                              0.72f, 1.60f);
-                const float rawG = 1.0f;
-                const float rawB = clampRange((refG * 0.980f) / (refB > 0.05f ? refB : 0.05f),
-                                              0.65f, 1.40f);
-                const float lg = 0.299f * rawR + 0.587f * rawG + 0.114f * rawB;
-                const float invLg = 1.0f / (lg > 0.1f ? lg : 0.1f);
-                const float nR = rawR * invLg;
-                const float nG = rawG * invLg;
-                const float nB = rawB * invLg;
-                const float cast = std::max(
-                    std::fabs(nR - 1.0f), std::max(std::fabs(nG - 1.0f), std::fabs(nB - 1.0f)));
-                const float wbStr = clampRange((cast - 0.025f) / 0.06f, 0.0f, 0.96f);
-                tWbR = 1.0f + (nR - 1.0f) * wbStr;
-                tWbG = 1.0f + (nG - 1.0f) * wbStr;
-                tWbB = 1.0f + (nB - 1.0f) * wbStr;
-            }
-
-            // Post-WB exposure & lower-center backlight WDR analysis
-            float wbL[kN];
-            float sumL = 0.0f;
-            for (int i = 0; i < kN; ++i) {
-                const float r = clampRange(gR[i] * tWbR, 0.0f, 1.0f);
-                const float g = clampRange(gG[i] * tWbG, 0.0f, 1.0f);
-                const float b = clampRange(gB[i] * tWbB, 0.0f, 1.0f);
-                wbL[i] = 0.299f * r + 0.587f * g + 0.114f * b;
-                lSort[i] = wbL[i];
-                sumL += wbL[i];
-            }
-            const float meanL = sumL * (1.0f / (float)kN);
-            std::nth_element(lSort, lSort + (int)(kN * 0.90f), lSort + kN);
-            const float p90L = lSort[(int)(kN * 0.90f)];
-            float expNeed = 0.0f;
-            if (meanL < 0.75f) {
-                const float e1 = (0.75f - meanL) / (meanL > 0.20f ? meanL : 0.20f);
-                if (e1 > expNeed) expNeed = e1;
-            }
-            if (p90L < 0.93f) {
-                const float e2 = (0.93f - p90L) / (p90L > 0.30f ? p90L : 0.30f);
-                if (e2 > expNeed) expNeed = e2;
-            }
-            const float tExp = clampRange(1.0f + expNeed * 1.05f, 1.0f, 1.55f);
-
-            int darkCnt = 0, lcTot = 0;
-            for (int gy = 12; gy < 23; ++gy) {
-                for (int gx = 8; gx < 32; ++gx) {
-                    const float lEx = clampRange(wbL[gy * kGW + gx] * tExp, 0.0f, 1.0f);
-                    if (lEx < 0.32f) ++darkCnt;
-                    ++lcTot;
-                }
-            }
-            const float darkFrac = (lcTot > 0) ? ((float)darkCnt / (float)lcTot) : 0.0f;
-            const float dimCam = clampRange((tExp - 1.06f) / 0.30f, 0.0f, 1.0f);
-            const float tWdr = clampRange(dimCam * (0.55f + 0.85f * darkFrac), 0.0f, 1.0f);
-
-            // Temporal EMA: immediate snap on frame 0, fast settle during camera AE warmup,
-            // silky flicker-free tracking thereafter.
-            const float ema =
-                (autoAlignFrames_ == 0) ? 1.0f : (autoAlignFrames_ < 16 ? 0.22f : 0.05f);
-            autoWbR_ += (tWbR - autoWbR_) * ema;
-            autoWbG_ += (tWbG - autoWbG_) * ema;
-            autoWbB_ += (tWbB - autoWbB_) * ema;
-            autoExp_ += (tExp - autoExp_) * ema;
-            autoWdr_ += (tWdr - autoWdr_) * ema;
-            if (autoAlignFrames_ < 10000) ++autoAlignFrames_;
-
-            gp.autoAlign = true;
-            gp.autoWbR = autoWbR_;
-            gp.autoWbG = autoWbG_;
-            gp.autoWbB = autoWbB_;
-            gp.autoExp = autoExp_;
-            gp.autoWdr = autoWdr_;
-            lightDiag_.valid = true;
-            lightDiag_.tooDark = false;
-            lightDiag_.strongBlueCast = false;
-        } else if (!params.autoColorAlign && !params.bypass && in.width >= 40 && in.height >= 24 &&
-                   !in.data.empty() && (++lightDiagTick_ % 10 == 1)) {
-            // Ultra-light passive 20x12 sample (240 px, <0.01ms every 10 frames) to detect
-            // severely dark or cold-blue raw camera feeds for the one-shot outside-canvas hint.
-            constexpr int kPW = 20, kPH = 12;
-            double sumL = 0.0, wallR = 0.0, wallB = 0.0;
-            int wallCnt = 0, darkSubj = 0, subjTot = 0;
-            for (int gy = 0; gy < kPH; ++gy) {
-                const int py = (gy * (in.height - 1)) / (kPH - 1);
-                const uint8_t* row = in.data.data() + (size_t)py * in.stride;
-                for (int gx = 0; gx < kPW; ++gx) {
-                    const int px = (gx * (in.width - 1)) / (kPW - 1);
-                    const uint8_t* q = row + (size_t)px * 4;
-                    const float b = q[0] * (1.0f / 255.0f);
-                    const float g = q[1] * (1.0f / 255.0f);
-                    const float r = q[2] * (1.0f / 255.0f);
-                    const float l = 0.299f * r + 0.587f * g + 0.114f * b;
-                    sumL += l;
-                    const float mx = (std::max)(r, (std::max)(g, b));
-                    const float mn = (std::min)(r, (std::min)(g, b));
-                    const float sat = (mx > 1e-4f) ? ((mx - mn) / mx) : 0.0f;
-                    if (l > 0.35f && sat < 0.42f && gy < 9) {
-                        wallR += r;
-                        wallB += b;
-                        ++wallCnt;
-                    }
-                    if (gy >= 5 && gy <= 11 && gx >= 4 && gx <= 15) {
-                        if (l < 0.28f) ++darkSubj;
-                        ++subjTot;
-                    }
-                }
-            }
-            const double meanL = sumL / (double)(kPW * kPH);
-            const double darkFrac = (subjTot > 0) ? ((double)darkSubj / (double)subjTot) : 0.0;
-            const bool blueCast = (wallCnt >= 18 && wallR > 0.1 && (wallB / wallR) > 1.18);
-            const bool tooDark = (meanL < 0.36 && darkFrac > 0.45);
-            lightDiag_.valid = true;
-            lightDiag_.tooDark = tooDark;
-            lightDiag_.strongBlueCast = blueCast;
-        }
+        // Custom .cube 3D LUT and smart auto-color alignment removed from UI;
+        // keep disabled cleanly while preserving config/preset schema compatibility.
+        gp.lutStrength = 0.0f;
+        gp.autoAlign = false;
+        lightDiag_.valid = false;
+        lightDiag_.tooDark = false;
+        lightDiag_.strongBlueCast = false;
 
         color_.SetGrade(gp);
     }

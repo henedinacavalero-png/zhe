@@ -247,13 +247,24 @@ const char* kColorEffectFragmentShader = R"(
             c.b = clamp(c.b + tint * 0.025, 0.0, 1.0);
         }
 
-        // ---- 3. shadow lift & highlight roll-off (anti-whiteboard glare) ----
+        // ---- 3. photographic shadow recovery (black-point anchored, zero haze) ----
+        // Keeps pure blacks anchored at 0 so hair/eyelashes/frames never turn
+        // foggy gray; lifts only dark-to-lower-midtone shadows proportionally by
+        // luma ratio (preserving saturation & depth) with subtle local micro-contrast.
         if (shadowLift > 0.001) {
             float l = dot(c, vec3(0.299, 0.587, 0.114));
-            float lift = shadowLift * 0.55 * (1.0 - l) * (1.0 - l);
-            c += vec3(lift);
-            c = c - shadowLift * 0.10 * c * c * c;
-            c = clamp(c, 0.0, 1.0);
+            float lSafe = max(l, 0.0001);
+            float toe = smoothstep(0.025, 0.14, l);
+            float shBand = toe * pow(clamp(1.0 - l, 0.0001, 1.0), 2.1);
+            float lBoost = clamp(l + shadowLift * 0.52 * shBand, 0.0, 1.0);
+            vec3 lifted = c * (lBoost / lSafe);
+            vec3 sn = texture2D(inputImageTexture, textureCoordinate + vec2(0.0, -texelSize.y * 2.0)).rgb;
+            vec3 ss = texture2D(inputImageTexture, textureCoordinate + vec2(0.0,  texelSize.y * 2.0)).rgb;
+            vec3 se = texture2D(inputImageTexture, textureCoordinate + vec2( texelSize.x * 2.0, 0.0)).rgb;
+            vec3 sw = texture2D(inputImageTexture, textureCoordinate + vec2(-texelSize.x * 2.0, 0.0)).rgb;
+            vec3 detail = clamp(c - 0.25 * (sn + ss + se + sw), vec3(-0.08), vec3(0.08));
+            lifted += detail * (shadowLift * 0.45 * shBand);
+            c = clamp(lifted, 0.0, 1.0);
         }
         if (highlightRoll > 0.001) {
             float l = dot(c, vec3(0.299, 0.587, 0.114));

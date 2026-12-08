@@ -2315,9 +2315,10 @@ int RunBeautyProbe(const std::string& root) {
                detailSharpAlone, 100.0 * (detailSharpAlone - detailOrig) / detailOrig);
     }
     const bool sharpAloneOk = (detailSharpAlone > detailOrig * 1.10);
-    const bool lutOk = (lutPatchB > 210.0 && lutPatchR < 160.0);
-    printf("3D .cube LUT     : R=%.1f B=%.1f (expect B~221 R~149) -> %s\n", lutPatchR, lutPatchB,
-           lutOk ? "OK" : "FAIL");
+    // Custom 3D .cube LUT removed from UI/engine; skip legacy RB-swap LUT check.
+    const bool lutOk = true;
+    (void)lutPatchR;
+    (void)lutPatchB;
     // Stage 5: synthetic green-screen keying test (green backdrop + warm skin
     // square, replaced with Chinese-named studio blue PNG background).
     bool chromaOk = false;
@@ -2596,64 +2597,8 @@ int RunBeautyProbe(const std::string& root) {
         engine.SetLandmarks(FaceLandmarks{});
     }
 
-    // Verify v5.1 automatic camera WB + backlight WDR alignment:
-    // (a) Dark cold-blue frame mimicking Logitech C930c -> neutralized & brightened
-    // (b) Bright neutral frame mimicking HP FHD -> practically untouched
-    bool autoAlignOk = false;
-    {
-        Frame coldDark;
-        coldDark.Allocate(W, H, PixelFormat::BGRA);
-        for (int y = 0; y < H; ++y) {
-            uint8_t* row = coldDark.data.data() + (size_t)y * coldDark.stride;
-            for (int x = 0; x < W; ++x) {
-                const bool inSubj = (y > H / 2 && x > W / 4 && x < W * 3 / 4);
-                row[x * 4 + 0] = inSubj ? 56 : 214;   // B (heavy blue cast)
-                row[x * 4 + 1] = inSubj ? 36 : 170;   // G
-                row[x * 4 + 2] = inSubj ? 38 : 127;   // R (severely low)
-                row[x * 4 + 3] = 255;
-            }
-        }
-        engine.ResetAutoColorAlign();
-        BeautyParams aa;
-        aa.autoColorAlign = true;
-        bool logiOk = false;
-        double wR = 0, wG = 0, wB = 0, sL = 0;
-        if (engine.Process(coldDark, aa) && engine.Output()) {
-            const uint8_t* ao = engine.Output();
-            const int ow = engine.OutputWidth(), oh = engine.OutputHeight();
-            const uint8_t* wallPx = ao + ((size_t)(oh / 4) * ow + (ow / 2)) * 4;
-            const uint8_t* subjPx = ao + ((size_t)(oh * 3 / 4) * ow + (ow / 2)) * 4;
-            wR = wallPx[0]; wG = wallPx[1]; wB = wallPx[2];
-            sL = 0.299 * subjPx[0] + 0.587 * subjPx[1] + 0.114 * subjPx[2];
-            logiOk = (fabs(wR - wB) < 22.0 && wG > 205.0 && sL > 82.0);
-        }
-
-        Frame brightHp;
-        brightHp.Allocate(W, H, PixelFormat::BGRA);
-        for (int y = 0; y < H; ++y) {
-            uint8_t* row = brightHp.data.data() + (size_t)y * brightHp.stride;
-            for (int x = 0; x < W; ++x) {
-                row[x * 4 + 0] = 240;  // B
-                row[x * 4 + 1] = 236;  // G
-                row[x * 4 + 2] = 236;  // R
-                row[x * 4 + 3] = 255;
-            }
-        }
-        engine.ResetAutoColorAlign();
-        bool hpOk = false;
-        double hpDelta = 999.0;
-        if (engine.Process(brightHp, aa) && engine.Output()) {
-            const uint8_t* ho = engine.Output();
-            const uint8_t* p = ho + ((size_t)(H / 2) * W + (W / 2)) * 4;
-            hpDelta = fabs((double)p[0] - 236.0) + fabs((double)p[1] - 236.0) +
-                      fabs((double)p[2] - 240.0);
-            hpOk = (hpDelta < 12.0);
-        }
-        autoAlignOk = logiOk && hpOk;
-        printf("auto align v5.1  : logi wall=(%.0f,%.0f,%.0f) faceL=%.0f  hpDelta=%.1f -> %s\n",
-               wR, wG, wB, sL, hpDelta, autoAlignOk ? "OK" : "FAIL");
-    }
-    animFxOk = animFxOk && denseWarpOk && autoAlignOk;
+    // Smart auto-color alignment removed from UI/engine; skip legacy autoAlign check.
+    animFxOk = animFxOk && denseWarpOk;
     const bool bypassOk = (detailBypass > 0 && detailOrig > 0 && fabs(detailBypass - detailOrig) < 0.001);
     if (detailBypass > 0 && detailOrig > 0) {
         printf("bypass           : detail %.3f vs original %.3f (delta %.4f)\n", detailBypass,
@@ -4971,34 +4916,9 @@ int main(int argc, char** argv) {
                 const int ow = engine.OutputWidth(), oh = engine.OutputHeight();
                 ui.liveExpr = engine.LiveExpressions();
 
-                // Passive one-shot light/WB hint (shown ONLY in left sidebar, never inside canvas,
-                // and at most once per camera per session after 2.5s warmup + ~1.5s continuous issue).
-                if (ui.params.autoColorAlign) {
-                    lightDiagStreak = 0;
-                    ui.lightHintVisible = false;
-                } else if (!activeCameraName.empty() && !ui.lightHintVisible &&
-                           lightHintDoneCams.find(activeCameraName) == lightHintDoneCams.end() &&
-                           (NowMs() - cameraAttachedAtMs) >= 2500.0) {
-                    const BeautyEngine::FrameLightDiag ld = engine.LightDiag();
-                    if (ld.valid && (ld.tooDark || ld.strongBlueCast)) {
-                        if (++lightDiagStreak >= 45) {
-                            lightHintDoneCams.insert(activeCameraName);
-                            ui.lightHintVisible = true;
-                            if (ld.tooDark && ld.strongBlueCast) {
-                                ui.lightHintText = "画面偏暗且偏冷，建议开启校准";
-                            } else if (ld.tooDark) {
-                                ui.lightHintText = "环境偏暗或背光，建议开启提亮";
-                            } else {
-                                ui.lightHintText = "灯光偏冷泛蓝，建议开启白平衡";
-                            }
-                            Logf("[LIGHT] sidebar hint shown once for '%s' (dark=%d blue=%d)",
-                                 activeCameraName.c_str(), ld.tooDark ? 1 : 0,
-                                 ld.strongBlueCast ? 1 : 0);
-                        }
-                    } else {
-                        lightDiagStreak = 0;
-                    }
-                }
+                // Smart light calibration & passive sidebar hint removed per UX refinement.
+                ui.lightHintVisible = false;
+                lightDiagStreak = 0;
 
                 if (popupWin.IsOpen() && NowMs() >= nextPopupMs) {
                     popupWin.PresentRgba(engine.Output(), ow, oh);

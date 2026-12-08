@@ -419,25 +419,30 @@ const char* kNaturalMakeupFragmentShader = R"(
             }
         }
 
-        // ---- 3. Skin-gated Natural Blusher (4 styles + optional subtle nose flush) ----
+        // ---- 3. Wide Airbrushed Natural Blusher (4 styles + eye avoidance) ----
         if (blusher > 0.001) {
             float dL = tiltedEllipse(ap, cheekL, cheekAngleL);
             float dR = tiltedEllipse(ap, cheekR, cheekAngleR);
-            float mL = smoothstep(1.0, 0.0, dL);
-            float mR = smoothstep(1.0, 0.0, dR);
-            float m = max(mL * mL * mL, mR * mR * mR);
+            float gL = exp(-dL * dL * 2.35) * smoothstep(1.0, 0.08, dL);
+            float gR = exp(-dR * dR * 2.35) * smoothstep(1.0, 0.08, dR);
+            float m = max(gL, gR);
             if (blushNose > 0.5) {
-                float mn = smoothstep(1.0, 0.0, tiltedEllipse(ap, cheekNose, cheekAngleL));
-                m = max(m, mn * mn * mn * 0.55);
+                float dn = tiltedEllipse(ap, cheekNose, cheekAngleL);
+                float gn = exp(-dn * dn * 2.60) * smoothstep(1.0, 0.10, dn);
+                m = max(m, gn * 0.48);
             }
             if (m > 0.001) {
+                float eSafeL = smoothstep(1.05, 1.55, tiltedEllipse(ap, eyeL, eyeAngleL));
+                float eSafeR = smoothstep(1.05, 1.55, tiltedEllipse(ap, eyeR, eyeAngleR));
+                m *= eSafeL * eSafeR;
                 float l = dot(rgb, vec3(0.299, 0.587, 0.114));
                 float skinGate = smoothstep(-0.02, 0.08, rgb.r - rgb.b) *
                                  smoothstep(0.14, 0.34, l) *
                                  (1.0 - smoothstep(0.84, 0.96, l));
                 vec3 bCol = vec3(blushR, blushG, blushB);
-                vec3 bl = mix(rgb * mix(vec3(1.0), bCol * 1.16, 0.65), softLight(rgb, bCol), 0.56);
-                float alpha = m * skinGate * blusher * weight * 0.64;
+                vec3 mulTint = rgb * mix(vec3(1.0), bCol * 1.12, 0.52);
+                vec3 bl = mix(mulTint, softLight(rgb, bCol), 0.62);
+                float alpha = m * skinGate * blusher * weight * 0.42;
                 rgb = mix(rgb, clamp(bl, 0.0, 1.0), alpha);
             }
         }
@@ -543,23 +548,29 @@ static const char* kNaturalMakeupFragmentShaderPart2 = R"(
                 }
             }
 
-            // 5d. Aegyo-Sal (Lying Silkworm: luminous lower-lid puff + soft shadow crease)
+            // 5d. Aegyo-Sal (Natural tightly-hugged lower-lid sheen + subtle diffused crease)
             if (aegyoSal > 0.001) {
-                float eOutL = smoothstep(0.78, 1.08, eL);
-                float eOutR = smoothstep(0.78, 1.08, eR);
-                float hL = smoothstep(1.0, 0.0, tiltedEllipse(ap, aegyoHiL, eyeAngleL)) * eOutL;
-                float hR = smoothstep(1.0, 0.0, tiltedEllipse(ap, aegyoHiR, eyeAngleR)) * eOutR;
-                float sL = smoothstep(1.0, 0.0, tiltedEllipse(ap, aegyoShL, eyeAngleL)) * eOutL;
-                float sR = smoothstep(1.0, 0.0, tiltedEllipse(ap, aegyoShR, eyeAngleR)) * eOutR;
-                float hiM = max(hL * hL, hR * hR);
-                float shM = max(sL * sL, sR * sR);
+                float eOutL = smoothstep(0.88, 1.12, eL);
+                float eOutR = smoothstep(0.88, 1.12, eR);
+                float dhL = tiltedEllipse(ap, aegyoHiL, eyeAngleL);
+                float dhR = tiltedEllipse(ap, aegyoHiR, eyeAngleR);
+                float dsL = tiltedEllipse(ap, aegyoShL, eyeAngleL);
+                float dsR = tiltedEllipse(ap, aegyoShR, eyeAngleR);
+                float hL = exp(-dhL * dhL * 2.8) * smoothstep(1.0, 0.10, dhL) * eOutL;
+                float hR = exp(-dhR * dhR * 2.8) * smoothstep(1.0, 0.10, dhR) * eOutR;
+                float sL = exp(-dsL * dsL * 3.0) * smoothstep(1.0, 0.12, dsL) * eOutL;
+                float sR = exp(-dsR * dsR * 3.0) * smoothstep(1.0, 0.12, dsR) * eOutR;
+                float hiM = max(hL, hR);
+                float shM = max(sL, sR) * (1.0 - hiM * 0.75);
                 if (hiM > 0.001 || shM > 0.001) {
                     float l = dot(rgb, vec3(0.299, 0.587, 0.114));
-                    float skinGate = smoothstep(0.16, 0.34, l) * (1.0 - smoothstep(0.86, 0.97, l));
-                    rgb = clamp(rgb + vec3(0.22, 0.19, 0.17) * hiM * skinGate * aegyoSal * weight * (1.0 - l * 0.45),
-                                0.0, 1.0);
-                    vec3 creaseCol = rgb * vec3(0.78, 0.72, 0.70);
-                    rgb = mix(rgb, creaseCol, shM * skinGate * aegyoSal * weight * 0.34);
+                    float skinGate = smoothstep(0.16, 0.34, l) * (1.0 - smoothstep(0.84, 0.96, l));
+                    float k = skinGate * aegyoSal * weight;
+                    vec3 puff = rgb * (1.0 + 0.14 * hiM * k) +
+                                vec3(0.055, 0.048, 0.042) * hiM * k * (1.0 - l * 0.55);
+                    rgb = clamp(puff, 0.0, 1.0);
+                    vec3 creaseCol = rgb * vec3(0.90, 0.85, 0.82);
+                    rgb = mix(rgb, creaseCol, shM * k * 0.24);
                 }
             }
 
@@ -738,46 +749,46 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
         downY = -downY;
     }
 
-    // ---- 3. Blusher (4 styles) ----
-    float blushR = 0.94f, blushG = 0.48f, blushB = 0.52f;
+    // ---- 3. Blusher (4 wide diffused studio styles) ----
+    float blushR = 0.93f, blushG = 0.54f, blushB = 0.56f;
     float blushNose = 0.0f;
     float cLArr[4], cRArr[4], cNoseArr[4];
     float cAngL = faceAng, cAngR = faceAng;
     avgPt({1, 4, 195}, cNoseArr[0], cNoseArr[1]);
-    cNoseArr[2] = iod * 0.20f;
-    cNoseArr[3] = iod * 0.15f;
+    cNoseArr[2] = iod * 0.28f;
+    cNoseArr[3] = iod * 0.18f;
 
     if (p.blushStyle == 1) {
-        // 日系微醺: higher flush right under eyes + subtle nose bridge blush
-        blushR = 0.94f; blushG = 0.42f; blushB = 0.52f;
+        // 日系微醺: broad under-eye flush + subtle nose bridge glow
+        blushR = 0.93f; blushG = 0.48f; blushB = 0.55f;
         blushNose = 1.0f;
         avgPt({117, 118, 119, 50}, cLArr[0], cLArr[1]);
         avgPt({346, 347, 348, 280}, cRArr[0], cRArr[1]);
-        cLArr[2] = cRArr[2] = iod * 0.42f;
-        cLArr[3] = cRArr[3] = iod * 0.22f;
+        cLArr[2] = cRArr[2] = iod * 0.68f;
+        cLArr[3] = cRArr[3] = iod * 0.38f;
     } else if (p.blushStyle == 2) {
-        // 纯欲杏桃: soft warm apricot mid-high apple glow
-        blushR = 0.96f; blushG = 0.56f; blushB = 0.44f;
+        // 纯欲杏桃: soft wide warm apricot cheek wash
+        blushR = 0.95f; blushG = 0.60f; blushB = 0.49f;
         avgPt({118, 50, 101, 205}, cLArr[0], cLArr[1]);
         avgPt({347, 280, 330, 425}, cRArr[0], cRArr[1]);
-        cLArr[2] = cRArr[2] = iod * 0.38f;
-        cLArr[3] = cRArr[3] = iod * 0.28f;
+        cLArr[2] = cRArr[2] = iod * 0.64f;
+        cLArr[3] = cRArr[3] = iod * 0.46f;
     } else if (p.blushStyle == 3) {
-        // 斜扫氛围: outer cheekbone sculpted terracotta
-        blushR = 0.84f; blushG = 0.46f; blushB = 0.38f;
+        // 斜扫氛围: wide outer cheekbone sculpted terracotta sweep
+        blushR = 0.85f; blushG = 0.52f; blushB = 0.45f;
         avgPt({123, 50, 205, 187}, cLArr[0], cLArr[1]);
         avgPt({352, 280, 425, 411}, cRArr[0], cRArr[1]);
-        cLArr[2] = cRArr[2] = iod * 0.40f;
-        cLArr[3] = cRArr[3] = iod * 0.24f;
-        cAngL = faceAng - 0.35f * mirrorSign;
-        cAngR = faceAng + 0.35f * mirrorSign;
+        cLArr[2] = cRArr[2] = iod * 0.68f;
+        cLArr[3] = cRArr[3] = iod * 0.40f;
+        cAngL = faceAng - 0.32f * mirrorSign;
+        cAngR = faceAng + 0.32f * mirrorSign;
     } else {
-        // 元气苹果肌
-        blushR = 0.94f; blushG = 0.48f; blushB = 0.52f;
+        // 元气苹果肌: generous airy rose-peach cheek diffusion
+        blushR = 0.93f; blushG = 0.54f; blushB = 0.56f;
         avgPt({118, 50, 205, 101}, cLArr[0], cLArr[1]);
         avgPt({347, 280, 425, 330}, cRArr[0], cRArr[1]);
-        cLArr[2] = cRArr[2] = iod * 0.36f;
-        cLArr[3] = cRArr[3] = iod * 0.30f;
+        cLArr[2] = cRArr[2] = iod * 0.62f;
+        cLArr[3] = cRArr[3] = iod * 0.48f;
     }
 
     // ---- 4. 3D Contour & Nose-Bridge Highlight ----
@@ -892,28 +903,28 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
     addWing(lashRArr, eyeRArr[2]);
     const float linerWidth = std::max(0.0016f, iod * 0.017f);
 
-    // ---- 9. Aegyo-Sal (Lying Silkworm highlight pillow + lower shadow crease) ----
+    // ---- 9. Aegyo-Sal (Tight natural lower-lid puff + subtle lower shadow) ----
     float aegyoHiL[4], aegyoHiR[4], aegyoShL[4], aegyoShR[4];
     float bLx, bLy, bRx, bRy;
     pt(145, bLx, bLy);
     pt(374, bRx, bRy);
-    aegyoHiL[0] = bLx * aspect + downX * (eyeLArr[2] * 0.24f);
-    aegyoHiL[1] = bLy + downY * (eyeLArr[2] * 0.24f);
-    aegyoHiL[2] = eyeLArr[2] * 0.82f;
-    aegyoHiL[3] = std::max(0.0035f, eyeLArr[2] * 0.20f);
-    aegyoHiR[0] = bRx * aspect + downX * (eyeRArr[2] * 0.24f);
-    aegyoHiR[1] = bRy + downY * (eyeRArr[2] * 0.24f);
-    aegyoHiR[2] = eyeRArr[2] * 0.82f;
-    aegyoHiR[3] = std::max(0.0035f, eyeRArr[2] * 0.20f);
+    aegyoHiL[0] = bLx * aspect + downX * (eyeLArr[2] * 0.15f);
+    aegyoHiL[1] = bLy + downY * (eyeLArr[2] * 0.15f);
+    aegyoHiL[2] = eyeLArr[2] * 0.66f;
+    aegyoHiL[3] = std::max(0.0026f, eyeLArr[2] * 0.13f);
+    aegyoHiR[0] = bRx * aspect + downX * (eyeRArr[2] * 0.15f);
+    aegyoHiR[1] = bRy + downY * (eyeRArr[2] * 0.15f);
+    aegyoHiR[2] = eyeRArr[2] * 0.66f;
+    aegyoHiR[3] = std::max(0.0026f, eyeRArr[2] * 0.13f);
 
-    aegyoShL[0] = bLx * aspect + downX * (eyeLArr[2] * 0.44f);
-    aegyoShL[1] = bLy + downY * (eyeLArr[2] * 0.44f);
-    aegyoShL[2] = eyeLArr[2] * 0.78f;
-    aegyoShL[3] = std::max(0.0028f, eyeLArr[2] * 0.12f);
-    aegyoShR[0] = bRx * aspect + downX * (eyeRArr[2] * 0.44f);
-    aegyoShR[1] = bRy + downY * (eyeRArr[2] * 0.44f);
-    aegyoShR[2] = eyeRArr[2] * 0.78f;
-    aegyoShR[3] = std::max(0.0028f, eyeRArr[2] * 0.12f);
+    aegyoShL[0] = bLx * aspect + downX * (eyeLArr[2] * 0.285f);
+    aegyoShL[1] = bLy + downY * (eyeLArr[2] * 0.285f);
+    aegyoShL[2] = eyeLArr[2] * 0.54f;
+    aegyoShL[3] = std::max(0.0020f, eyeLArr[2] * 0.085f);
+    aegyoShR[0] = bRx * aspect + downX * (eyeRArr[2] * 0.285f);
+    aegyoShR[1] = bRy + downY * (eyeRArr[2] * 0.285f);
+    aegyoShR[2] = eyeRArr[2] * 0.54f;
+    aegyoShR[3] = std::max(0.0020f, eyeRArr[2] * 0.085f);
 
     // Combined eye zone AABB in UV for fast fragment reject
     const float ePadX = std::max(eyeLArr[2], eyeRArr[2]) * 1.9f / aspect;
