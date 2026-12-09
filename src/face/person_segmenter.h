@@ -30,7 +30,20 @@ struct PortraitMask {
     std::vector<uint8_t> rgba;  // width * height * 4 (R=G=B=alpha 0..255, A=255)
     bool valid = false;
     uint64_t seq = 0;
+
+    // The model always sees the complete camera frame, so the published matte is
+    // in RAW-frame space. fit* is the letterbox rect the model saw (uv) and
+    // srcAspect the raw frame aspect; both are needed to warp it onto the canvas.
+    bool rawSpace = false;
+    float fitX0 = 0.0f, fitY0 = 0.0f, fitW = 1.0f, fitH = 1.0f;
+    float srcAspect = 1.0f;
 };
+
+// Warps a raw-space matte onto the canvas with the CURRENT frame transform, so
+// the matte tracks crop / scale / offset with no one-frame lag while dragging.
+// Pixels outside the placed picture get alpha 0 (background shows through).
+void WarpPortraitMaskToCanvas(const PortraitMask& raw, const TransformParams& xf, int outW,
+                              int outH, PortraitMask& out);
 
 class PersonSegmenter {
 public:

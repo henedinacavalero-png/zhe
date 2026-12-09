@@ -191,6 +191,14 @@ public:
     // Processes one frame; result is available via Output() until the next call.
     bool Process(Frame& in, const BeautyParams& params);
 
+    // Final output orientation, independent of presets, framing and bypass.
+    // Set on the processing thread; takes effect on the next Process().
+    void SetPortraitOutput(bool enabled) { portraitOutput_ = enabled; }
+
+    // Copy a packed, top-down RGBA image into a distinct height-by-width buffer.
+    // Shared by the final output stage and the pixel/performance probe.
+    static void RotateRgba90Ccw(const uint8_t* src, int width, int height, uint8_t* dst);
+
     // Landmarks from FaceTracker; an invalid snapshot switches the face effects off.
     void SetLandmarks(const FaceLandmarks& lm) { landmarks_ = lm; }
 
@@ -258,6 +266,7 @@ private:
     std::shared_ptr<gpupixel::BlusherFilter> blusher_;
 
     std::vector<uint8_t> rgbaScratch_;
+    bool portraitOutput_ = false;
     std::vector<uint8_t> portraitScratch_;
 
     const uint8_t* outputBuffer_ = nullptr;

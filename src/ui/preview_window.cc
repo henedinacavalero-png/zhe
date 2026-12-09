@@ -719,10 +719,15 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
     // 60 Hz while the camera delivers 30 fps, and every redundant upload copies
     // 8 MB into a dynamic D3D11 texture - bandwidth that showed up as dropped
     // frames and freezes once a consumer app also competed for the GPU.
-    if (rgba && imgWidth > 0 && ui.frameStamp != lastFrameStamp_) {
+    const bool splitPair = ui.splitCompare && rawRgba != nullptr;
+    if (rgba && imgWidth > 0 && imgHeight > 0 &&
+        (ui.frameStamp != lastFrameStamp_ || imgWidth != texWidth_ || imgHeight != texHeight_ ||
+         splitPair != lastSplitPair_ || ui.portraitOutput != lastPortraitOutput_)) {
         UpdateTexture(rgba, imgWidth, imgHeight);
-        if (ui.splitCompare && rawRgba) UpdateRawTexture(rawRgba, imgWidth, imgHeight);
+        if (splitPair) UpdateRawTexture(rawRgba, imgWidth, imgHeight);
         lastFrameStamp_ = ui.frameStamp;
+        lastSplitPair_ = splitPair;
+        lastPortraitOutput_ = ui.portraitOutput;
     }
 
     ImGui_ImplDX11_NewFrame();
@@ -983,6 +988,10 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         } else if (kind == 6) {  // hold compare eye
             d->AddEllipse(c, ImVec2(r * 1.05f, r * 0.62f), col, 0.0f, 16, 1.2f * S);
             d->AddCircleFilled(c, r * 0.28f, col);
+        } else if (kind == 7) {  // upward menu chevron
+            ImVec2 pts[] = {{c.x - r * 0.8f, c.y + r * 0.35f}, {c.x, c.y - r * 0.45f},
+                            {c.x + r * 0.8f, c.y + r * 0.35f}};
+            d->AddPolyline(pts, 3, col, 0, 1.4f * S);
         }
     };
 
@@ -1000,7 +1009,14 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         }
         const float offX = canvasX0 + (canvasX1 - canvasX0 - drawW) * 0.5f;
         const float offY = canvasY0 + (canvasY1 - canvasY0 - drawH) * 0.5f;
-        if (ui.splitCompare && rawSrv_) {
+        // main supplies already-oriented frames. Only interactions need to undo
+        // the global CCW turn: display (u,v) corresponds to canvas (1-v,u).
+        const bool ccw = ui.portraitOutput;
+        auto displayUv = [&](ImVec2 mouse) {
+            return ImVec2(bwclamp((mouse.x - offX) / drawW, 0.0f, 1.0f),
+                          bwclamp((mouse.y - offY) / drawH, 0.0f, 1.0f));
+        };
+        if (splitPair && rawSrv_ && rawTexWidth_ == imgWidth && rawTexHeight_ == imgHeight) {
             const float r = bwclamp(ui.splitRatio, 0.05f, 0.95f);
             const float splitX = offX + drawW * r;
             // Left half: original frame (preview-only, never leaks to Softcam)
@@ -1030,8 +1046,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             dl->AddRectFilled(rMin, rMax, IM_COL32(15, 20, 28, 175), 6.0f * S);
             drawCentered(dl, fontSmall_, 11.5f * S, rMin, rMax, IM_COL32(255, 255, 255, 240),
                          "效果");
-            // Draggable divider interaction (disabled while eyedropper is active)
-            if (!ui.chromaPicking) {
+            // The picker and all eight crop handles take priority over the divider.
+            if (!ui.chromaPicking && !ui.cropMode) {
                 ImGui::SetCursorScreenPos(ImVec2(splitX - 16.0f * S, offY));
                 ImGui::InvisibleButton("##split_drag", ImVec2(32.0f * S, drawH));
                 if (ImGui::IsItemHovered() || ImGui::IsItemActive()) {
@@ -1047,103 +1063,200 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                          ImVec2(offX + drawW, offY + drawH));
         }
 
-        // ---- free crop / canvas placement interaction (v5.5) --------------
-        // Blue selection box + corner handles live ONLY in the preview layer;
-        // nothing here is drawn into the Softcam stream.
+        // ---- free crop / canvas placement interaction (v5.6) --------------
+        // Crop mode renders the FULL captured frame (see displayParams in main.cc)
+        // and overlays a YY-style crop rectangle on it, so the user can see what
+        // is being cut and drag any edge. Outside crop mode no box is drawn and
+        // dragging the picture repositions it. Preview-only; never streamed.
         if (!ui.chromaPicking) {
-            // Destination rectangle of the cropped picture inside the preview.
-            const float srcW = bwmax(0.05f, 1.0f - ui.params.cropL - ui.params.cropR);
-            const float srcH = bwmax(0.05f, 1.0f - ui.params.cropT - ui.params.cropB);
+            // Work in display axes for hit tests, cursor shapes and scaling. Bind the
+            // displayed L/R/T/B handles to the original T/B/R/L margins after a CCW turn.
+            float& left   = ccw ? ui.params.cropT : ui.params.cropL;
+            float& right  = ccw ? ui.params.cropB : ui.params.cropR;
+            float& top    = ccw ? ui.params.cropR : ui.params.cropT;
+            float& bottom = ccw ? ui.params.cropL : ui.params.cropB;
+            const float srcW = bwmax(0.05f, 1.0f - left - right);
+            const float srcH = bwmax(0.05f, 1.0f - top - bottom);
             const float sc   = bwclamp(ui.params.canvasScale, 0.15f, 2.0f);
-            const float rx0  = offX + (0.5f + ui.params.canvasOffX - 0.5f * srcW * sc) * drawW;
-            const float ry0  = offY + (0.5f + ui.params.canvasOffY - 0.5f * srcH * sc) * drawH;
-            const float rw   = srcW * sc * drawW;
-            const float rh   = srcH * sc * drawH;
+            const float cx   = 0.5f + (ccw ? ui.params.canvasOffY : ui.params.canvasOffX);
+            const float cy   = 0.5f + (ccw ? -ui.params.canvasOffX : ui.params.canvasOffY);
+            const float nL   = cx - 0.5f * srcW * sc;
+            const float nR   = cx + 0.5f * srcW * sc;
+            const float nT   = cy - 0.5f * srcH * sc;
+            const float nB   = cy + 0.5f * srcH * sc;
+            const float rx0  = offX + nL * drawW;
+            const float ry0  = offY + nT * drawH;
+            const float rw   = (nR - nL) * drawW;
+            const float rh   = (nB - nT) * drawH;
 
             const ImU32 boxCol = IM_COL32(64, 158, 255, 255);
-            const float hs = 7.0f * S;  // half handle size
+            const float hs = 7.0f * S;   // half corner-handle size
+            const float eh = 7.0f * S;   // edge grab band (half width)
 
-            ImGui::SetCursorScreenPos(ImVec2(offX, offY));
-            ImGui::InvisibleButton("##crop_surface", ImVec2(drawW, drawH));
+            // Cover the WHOLE canvas, not just the picture: in crop mode a click
+            // on the blank area above/below the frame must also commit.
+            ImGui::SetCursorScreenPos(ImVec2(canvasX0, canvasY0));
+            ImGui::InvisibleButton("##crop_surface", ImVec2(bwmax(1.0f, canvasX1 - canvasX0),
+                                                           bwmax(1.0f, canvasY1 - canvasY0)));
             const bool hovSurface = ImGui::IsItemHovered();
             const bool active = ImGui::IsItemActive();
             const ImVec2 mp = ImGui::GetIO().MousePos;
 
             if (ui.cropMode) {
-                // Dim everything outside the crop rectangle.
-                dl->AddRectFilled(ImVec2(offX, offY), ImVec2(offX + drawW, ry0),
-                                  IM_COL32(0, 0, 0, 120));
-                dl->AddRectFilled(ImVec2(offX, ry0 + rh), ImVec2(offX + drawW, offY + drawH),
-                                  IM_COL32(0, 0, 0, 120));
-                dl->AddRectFilled(ImVec2(offX, ry0), ImVec2(rx0, ry0 + rh),
-                                  IM_COL32(0, 0, 0, 120));
-                dl->AddRectFilled(ImVec2(rx0 + rw, ry0), ImVec2(offX + drawW, ry0 + rh),
-                                  IM_COL32(0, 0, 0, 120));
-            }
+                // The engine renders the FULL frame here, so offX/offY/drawW/drawH
+                // is the whole camera picture. The crop rectangle is a plain
+                // sub-rectangle of it — always inside the canvas.
+                const float cX0 = offX + left * drawW;
+                const float cX1 = offX + (1.0f - right) * drawW;
+                const float cY0 = offY + top * drawH;
+                const float cY1 = offY + (1.0f - bottom) * drawH;
 
-            // Blue border (always when in crop mode, otherwise on hover/active).
-            if (ui.cropMode || hovSurface || active) {
-                dl->AddRect(ImVec2(rx0, ry0), ImVec2(rx0 + rw, ry0 + rh), boxCol, 0.0f, 0,
-                            2.0f * S);
-                // Four solid square handles.
-                const ImVec2 corners[4] = {{rx0, ry0}, {rx0 + rw, ry0},
-                                           {rx0, ry0 + rh}, {rx0 + rw, ry0 + rh}};
+                // Dim everything that will be cut away.
+                const ImU32 dimCol = IM_COL32(0, 0, 0, 135);
+                dl->AddRectFilled(ImVec2(offX, offY), ImVec2(offX + drawW, cY0), dimCol);
+                dl->AddRectFilled(ImVec2(offX, cY1), ImVec2(offX + drawW, offY + drawH), dimCol);
+                dl->AddRectFilled(ImVec2(offX, cY0), ImVec2(cX0, cY1), dimCol);
+                dl->AddRectFilled(ImVec2(cX1, cY0), ImVec2(offX + drawW, cY1), dimCol);
+
+                dl->AddRect(ImVec2(cX0, cY0), ImVec2(cX1, cY1), boxCol, 0.0f, 0, 2.0f * S);
+
+                // Corner + edge grips.
+                const ImVec2 corners[4] = {{cX0, cY0}, {cX1, cY0}, {cX0, cY1}, {cX1, cY1}};
                 for (int i = 0; i < 4; ++i) {
                     dl->AddRectFilled(ImVec2(corners[i].x - hs, corners[i].y - hs),
                                       ImVec2(corners[i].x + hs, corners[i].y + hs), boxCol,
-                                      1.0f);
+                                      1.5f);
+                }
+                const ImVec2 mids[4] = {{(cX0 + cX1) * 0.5f, cY0}, {(cX0 + cX1) * 0.5f, cY1},
+                                        {cX0, (cY0 + cY1) * 0.5f}, {cX1, (cY0 + cY1) * 0.5f}};
+                for (int i = 0; i < 4; ++i) {
+                    const ImVec2 a(mids[i].x - hs, mids[i].y - hs);
+                    const ImVec2 b(mids[i].x + hs, mids[i].y + hs);
+                    dl->AddRectFilled(a, b, boxCol, 1.5f);
+                    dl->AddRect(a, b, IM_COL32(255, 255, 255, 230), 1.5f, 0, 1.2f);
+                }
+
+                if (hovSurface || active) {
+                    int hitKind = 0;
+                    for (int i = 0; i < 4; ++i) {
+                        if (fabs(mp.x - corners[i].x) <= hs * 1.8f &&
+                            fabs(mp.y - corners[i].y) <= hs * 1.8f) {
+                            hitKind = 2 + i;
+                            break;
+                        }
+                    }
+                    if (hitKind == 0) {
+                        const bool inY = mp.y > cY0 - eh && mp.y < cY1 + eh;
+                        const bool inX = mp.x > cX0 - eh && mp.x < cX1 + eh;
+                        if (inY && fabs(mp.x - cX0) <= eh)                 hitKind = 6;  // left
+                        else if (inY && fabs(mp.x - cX1) <= eh)             hitKind = 7;  // right
+                        else if (inX && fabs(mp.y - cY0) <= eh)             hitKind = 8;  // top
+                        else if (inX && fabs(mp.y - cY1) <= eh)             hitKind = 9;  // bottom
+                    }
+
+                    if (hitKind == 2 || hitKind == 5)
+                        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNWSE);
+                    else if (hitKind == 3 || hitKind == 4)
+                        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNESW);
+                    else if (hitKind == 6 || hitKind == 7)
+                        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+                    else if (hitKind == 8 || hitKind == 9)
+                        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+
+                    if (hitKind > 0 && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+                        ui.cropDrag = hitKind;
+
+                    // Clicking the dimmed (cut-away) area, or the blank canvas
+                    // above/below the picture, applies the crop immediately —
+                    // one click instead of walking to the drawer.
+                    const bool insideCrop =
+                        mp.x > cX0 && mp.x < cX1 && mp.y > cY0 && mp.y < cY1;
+                    if (hitKind == 0 && !insideCrop &&
+                        ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                        ui.cropMode = false;
+                    }
+                }
+            } else if (hovSurface || active) {
+                // Normal mode: no box. Grab an edge to scale the placed picture
+                // uniformly, grab the inside to move it.
+                const float th = 10.0f * S;
+                const bool inXBand = mp.x > rx0 - th && mp.x < rx0 + rw + th;
+                const bool inYBand = mp.y > ry0 - th && mp.y < ry0 + rh + th;
+                const bool nearL = inYBand && fabs(mp.x - rx0) <= th;
+                const bool nearR = inYBand && fabs(mp.x - (rx0 + rw)) <= th;
+                const bool nearT = inXBand && fabs(mp.y - ry0) <= th;
+                const bool nearB = inXBand && fabs(mp.y - (ry0 + rh)) <= th;
+                const bool horiz = (nearL || nearR) && !(nearT || nearB);
+                const bool vert = (nearT || nearB) && !(nearL || nearR);
+                const bool corner = (nearL || nearR) && (nearT || nearB);
+                const bool inside =
+                    mp.x > rx0 && mp.x < rx0 + rw && mp.y > ry0 && mp.y < ry0 + rh;
+
+                if (corner) {
+                    const bool tl = nearL && nearT, br = nearR && nearB;
+                    ImGui::SetMouseCursor(tl || br ? ImGuiMouseCursor_ResizeNWSE
+                                                   : ImGuiMouseCursor_ResizeNESW);
+                } else if (horiz) {
+                    ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+                } else if (vert) {
+                    ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+                } else if (inside) {
+                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                }
+
+                if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                    if (corner)      ui.cropDrag = 12;  // uniform scale
+                    else if (horiz)  ui.cropDrag = 10;  // scale by width
+                    else if (vert)   ui.cropDrag = 11;  // scale by height
+                    else if (inside) {
+                        ui.cropDrag = 1;
+                        moveStartX_ = ui.params.canvasOffX;
+                        moveStartY_ = ui.params.canvasOffY;
+                    }
                 }
             }
 
-            // ---- drag handling ------------------------------------------
-            if (hovSurface || active) {
-                // Which handle is under the cursor?
-                int corner = -1;
-                const ImVec2 corners[4] = {{rx0, ry0}, {rx0 + rw, ry0},
-                                           {rx0, ry0 + rh}, {rx0 + rw, ry0 + rh}};
-                for (int i = 0; i < 4; ++i) {
-                    if (fabs(mp.x - corners[i].x) <= hs * 2 && fabs(mp.y - corners[i].y) <= hs * 2) {
-                        corner = i;
-                        break;
-                    }
-                }
-                if (corner >= 0)
-                    ImGui::SetMouseCursor(corner == 0 || corner == 3 ? ImGuiMouseCursor_ResizeNWSE
-                                                                     : ImGuiMouseCursor_ResizeNESW);
-                else if (mp.x > rx0 && mp.x < rx0 + rw && mp.y > ry0 && mp.y < ry0 + rh)
-                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-
-                if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-                    if (corner >= 0) ui.cropDrag = 2 + corner;
-                    else if (mp.x > rx0 && mp.x < rx0 + rw && mp.y > ry0 && mp.y < ry0 + rh)
-                        ui.cropDrag = 1;
-                }
-
-                if (ui.cropDrag == 1 && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
-                    const ImVec2 d = ImGui::GetIO().MouseDelta;
-                    ui.params.canvasOffX = bwclamp(ui.params.canvasOffX + d.x / bwmax(1.0f, drawW),
-                                                  -1.0f, 1.0f);
-                    ui.params.canvasOffY = bwclamp(ui.params.canvasOffY + d.y / bwmax(1.0f, drawH),
-                                                  -1.0f, 1.0f);
-                    // Soft snap near the centre / edges (~8 px).
-                    const float snapPx = 8.0f / bwmax(1.0f, drawW);
-                    if (fabs(ui.params.canvasOffX) < snapPx) ui.params.canvasOffX = 0.0f;
-                    if (fabs(ui.params.canvasOffY) < 8.0f / bwmax(1.0f, drawH))
-                        ui.params.canvasOffY = 0.0f;
-                } else if (ui.cropDrag >= 2 && ui.cropDrag <= 5 &&
-                           ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
-                    // Corner drag: proportional zoom around the fixed opposite corner.
-                    const int ci = ui.cropDrag - 2;
-                    const float centreX = rx0 + rw * 0.5f;
-                    const float centreY = ry0 + rh * 0.5f;
-                    const float halfW = bwmax(4.0f, fabs(mp.x - centreX));
-                    const float newScaleX = (halfW * 2.0f) / bwmax(1.0f, srcW * drawW);
-                    const float halfH = bwmax(4.0f, fabs(mp.y - centreY));
-                    const float newScaleY = (halfH * 2.0f) / bwmax(1.0f, srcH * drawH);
-                    ui.params.canvasScale =
-                        bwclamp(bwmax(newScaleX, newScaleY), 0.15f, 2.0f);
-                    (void)ci;
-                }
+            // ---- apply the active drag -----------------------------------
+            const bool dragging = ImGui::IsMouseDragging(ImGuiMouseButton_Left);
+            if (ui.cropDrag == 1 && dragging) {
+                // Total displacement from mouse-down lets a slow drag escape the centre snap.
+                const ImVec2 d = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left);
+                const float dx = d.x / drawW, dy = d.y / drawH;
+                ui.params.canvasOffX = bwclamp(moveStartX_ + (ccw ? -dy : dx), -1.0f, 1.0f);
+                ui.params.canvasOffY = bwclamp(moveStartY_ + (ccw ? dx : dy), -1.0f, 1.0f);
+                if (fabs(ui.params.canvasOffX) < 8.0f / (ccw ? drawH : drawW))
+                    ui.params.canvasOffX = 0.0f;
+                if (fabs(ui.params.canvasOffY) < 8.0f / (ccw ? drawW : drawH))
+                    ui.params.canvasOffY = 0.0f;
+            } else if (ui.cropDrag >= 2 && ui.cropDrag <= 9 && dragging) {
+                // Crop mode: map the pointer straight onto the crop margins. The
+                // full frame is on screen, so this is a 1:1 drag — no scale or
+                // offset arithmetic involved.
+                const ImVec2 uv = displayUv(mp);
+                // 2..5 = TL/TR/BL/BR corners, 6..9 = left/right/top/bottom edges.
+                const bool doL = (ui.cropDrag == 6 || ui.cropDrag == 2 || ui.cropDrag == 4);
+                const bool doR = (ui.cropDrag == 7 || ui.cropDrag == 3 || ui.cropDrag == 5);
+                const bool doT = (ui.cropDrag == 8 || ui.cropDrag == 2 || ui.cropDrag == 3);
+                const bool doB = (ui.cropDrag == 9 || ui.cropDrag == 4 || ui.cropDrag == 5);
+                auto margin = [&](float value, float opposite) {
+                    return bwclamp(value, 0.0f, bwclamp(0.85f - opposite, 0.0f, 0.45f));
+                };
+                if (doL) left   = margin(uv.x, right);
+                if (doR) right  = margin(1.0f - uv.x, left);
+                if (doT) top    = margin(uv.y, bottom);
+                if (doB) bottom = margin(1.0f - uv.y, top);
+            } else if (ui.cropDrag >= 10 && ui.cropDrag <= 12 && dragging) {
+                // Normal mode edge/corner drag: uniform scale about the picture
+                // centre. 10 = width-led, 11 = height-led, 12 = corner.
+                const float ccx = rx0 + rw * 0.5f;
+                const float ccy = ry0 + rh * 0.5f;
+                const float halfW = bwmax(6.0f, fabs(mp.x - ccx));
+                const float halfH = bwmax(6.0f, fabs(mp.y - ccy));
+                const float sX = (halfW * 2.0f) / bwmax(1.0f, srcW * drawW);
+                const float sY = (halfH * 2.0f) / bwmax(1.0f, srcH * drawH);
+                float s = (ui.cropDrag == 10) ? sX : (ui.cropDrag == 11) ? sY
+                                                                        : (sX + sY) * 0.5f;
+                ui.params.canvasScale = bwclamp(s, 0.15f, 2.0f);
             }
             if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) ui.cropDrag = 0;
         }
@@ -1178,8 +1291,9 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 dl->AddLine(ImVec2(mp.x, mp.y - 18.0f * S), ImVec2(mp.x, mp.y + 18.0f * S),
                             IM_COL32(255, 255, 255, 220), 1.2f);
                 if (ImGui::IsMouseClicked(0)) {
-                    ui.chromaPickU = bwclamp((mp.x - offX) / bwmax(1.0f, drawW), 0.0f, 1.0f);
-                    ui.chromaPickV = bwclamp((mp.y - offY) / bwmax(1.0f, drawH), 0.0f, 1.0f);
+                    const ImVec2 uv = displayUv(mp);
+                    ui.chromaPickU = ccw ? 1.0f - uv.y : uv.x;
+                    ui.chromaPickV = ccw ? uv.x : uv.y;
                     ui.chromaPickCommit = true;
                     ui.chromaPicking = false;
                 }
@@ -3022,34 +3136,43 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
 
             // Crop-mode controls
             if (ui.cropMode) {
-                sectionHdr("裁剪比例与重置");
-                struct RatioBtn { const char* label; float l, r, t, b; };
-                const RatioBtn ratios[] = {
-                    {"自由", 0.0f, 0.0f, 0.0f, 0.0f},
-                    {"3:4",  0.125f, 0.125f, 0.0f, 0.0f},
-                    {"1:1",  0.125f, 0.125f, 0.0f, 0.0f},
-                    {"4:3",  0.0f, 0.0f, 0.0f, 0.0f},
-                };
-                const float rGap = 5.0f * S;
-                const float rW = (cdw - 3 * rGap) / 4.0f;
-                for (int ri = 0; ri < 4; ++ri) {
-                    const ImVec2 mn(cdx + ri * (rW + rGap), cy);
-                    const ImVec2 mx(mn.x + rW, mn.y + 28.0f * S);
-                    char rid[24];
-                    std::snprintf(rid, sizeof(rid), "##ratio_%d", ri);
-                    auto hit = cprobe(rid, mn, mx);
-                    cdl->AddRectFilled(mn, mx, hit.first ? JellyU32(theme_.tagBg) : colWhite,
-                                       5.0f * S);
-                    cdl->AddRect(mn, mx, hit.first ? colInkDim : colLine, 5.0f * S, 0, 1.0f);
-                    drawCentered(cdl, fontSmall_, 11.2f * S, mn, mx, colInk, ratios[ri].label);
-                    if (hit.second) {
-                        ui.params.cropL = ratios[ri].l;
-                        ui.params.cropR = ratios[ri].r;
-                        ui.params.cropT = ratios[ri].t;
-                        ui.params.cropB = ratios[ri].b;
-                    }
+                sectionHdr("画面大小");
+                {
+                    // Step the placed picture up/down. Dragging corners used to
+                    // do this, but that collided with the crop gesture.
+                    const float sGap = 6.0f * S;
+                    const float sW = (cdw - sGap) * 0.5f;
+                    const ImVec2 zMin(cdx, cy), zMax(cdx + sW, cy + 28.0f * S);
+                    auto zHit = cprobe("##scale_down", zMin, zMax);
+                    cdl->AddRectFilled(zMin, zMax,
+                                       zHit.first ? JellyU32(theme_.tagBg) : colWhite, 5.0f * S);
+                    cdl->AddRect(zMin, zMax, zHit.first ? colInkDim : colLine, 5.0f * S, 0,
+                                 1.0f);
+                    drawCentered(cdl, fontSmall_, 11.8f * S, zMin, zMax, colInk, "缩小");
+                    if (zHit.second || ImGui::IsItemActive())
+                        ui.params.canvasScale =
+                            bwclamp(ui.params.canvasScale * 0.94f, 0.15f, 2.0f);
+
+                    const ImVec2 gMin(cdx + sW + sGap, cy),
+                                 gMax(cdx + cdw, cy + 28.0f * S);
+                    auto gHit = cprobe("##scale_up", gMin, gMax);
+                    cdl->AddRectFilled(gMin, gMax,
+                                       gHit.first ? JellyU32(theme_.tagBg) : colWhite, 5.0f * S);
+                    cdl->AddRect(gMin, gMax, gHit.first ? colInkDim : colLine, 5.0f * S, 0,
+                                 1.0f);
+                    drawCentered(cdl, fontSmall_, 11.8f * S, gMin, gMax, colInk, "放大");
+                    if (gHit.second || ImGui::IsItemActive())
+                        ui.params.canvasScale =
+                            bwclamp(ui.params.canvasScale / 0.94f, 0.15f, 2.0f);
                 }
-                cy += 28.0f * S + 10.0f * S;
+                cy += 28.0f * S + 6.0f * S;
+                {
+                    char pct[32];
+                    std::snprintf(pct, sizeof(pct), "当前 %d%%",
+                                  (int)std::lround(ui.params.canvasScale * 100.0f));
+                    cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx, cy), colInkDim, pct);
+                }
+                cy += 20.0f * S;
 
                 // 完成裁剪 / 重置画面
                 const float actW = (cdw - 6.0f * S) * 0.5f;
@@ -3073,7 +3196,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 }
                 cy += 38.0f * S;
                 cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx, cy), colInkDim,
-                             "预览区拖动蓝色边框移动画面，拖四角等比缩放。");
+                             "拖动蓝框的边或角即可裁剪，点「完成裁剪」后可在画布上拖动摆位。");
                 cy += 18.0f * S;
             }
             cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx, cy), colInkDim,
@@ -3619,7 +3742,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             cy += 22.0f * S;
         } else if (ui.drawer == 8) {
             char res[96];
-            std::snprintf(res, sizeof(res), "当前采集 %dx%d · %d fps", imgWidth, imgHeight,
+            std::snprintf(res, sizeof(res), "当前输出 %dx%d · %d fps", imgWidth, imgHeight,
                           (int)(ui.fps + 0.5f));
             cdl->AddText(fontSmall_, 12.0f * S, ImVec2(cdx, cy), colInkDim, res);
             cy += 26.0f * S;
@@ -3995,6 +4118,65 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     std::string("自由裁剪与画面摆位 (" + FormatHotkey(ui.hotkeys.crop) + ")").c_str())
                 .second) {
             ui.cropMode = !ui.cropMode;
+        }
+
+        const float orientationX = bx;
+        static double orientationOpenedAt = 0.0;
+        if (botPill("##bot_orientation", 7, ui.portraitOutput ? "竖屏" : "横屏", bx,
+                    ImGui::IsPopupOpen("##orientation_menu"), "切换横竖屏").second) {
+            orientationOpenedAt = ImGui::GetTime();
+            ImGui::OpenPopup("##orientation_menu");
+        }
+        if (ImGui::IsPopupOpen("##orientation_menu")) {
+            const float t = bwclamp(float((ImGui::GetTime() - orientationOpenedAt) / 0.14), 0.0f, 1.0f);
+            const float remaining = (1.0f - t) * (1.0f - t) * (1.0f - t);
+            ImGui::SetNextWindowPos(ImVec2(orientationX, by + (5.0f + 5.0f * remaining) * S),
+                                    ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * (1.0f - 0.75f * remaining));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(5.0f * S, 5.0f * S));
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 3.0f * S));
+            ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 10.0f * S);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f * S);
+            ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f * S);
+            ImGui::PushStyleColor(ImGuiCol_PopupBg, theme_.white);
+            ImGui::PushStyleColor(ImGuiCol_Border, theme_.line);
+            if (ImGui::BeginPopup("##orientation_menu")) {
+                ImDrawList* menu = ImGui::GetWindowDrawList();
+                for (int i = 0; i < 2; ++i) {
+                    const bool portrait = i == 1;
+                    const bool selected = ui.portraitOutput == portrait;
+                    const char* label = portrait ? "竖屏" : "横屏";
+                    ImGui::PushStyleColor(ImGuiCol_Button, selected ? theme_.selBg : theme_.white);
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, selected ? theme_.selBg : theme_.pillBg);
+                    ImGui::PushStyleColor(ImGuiCol_ButtonActive, theme_.selBg);
+                    const bool clicked = ImGui::Button(portrait ? "##portrait" : "##landscape",
+                                                       ImVec2(100.0f * S, 28.0f * S));
+                    ImGui::PopStyleColor(3);
+                    const ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
+                    const float cy = (mn.y + mx.y) * 0.5f;
+                    const ImU32 ink = ImGui::GetColorU32(selected ? theme_.ink : theme_.inkDim);
+                    const ImVec2 half = portrait ? ImVec2(3.5f * S, 5.5f * S) : ImVec2(5.5f * S, 3.5f * S);
+                    const float cx = mn.x + 14.0f * S;
+                    menu->AddRect(ImVec2(cx - half.x, cy - half.y), ImVec2(cx + half.x, cy + half.y),
+                                  ink, 2.0f * S, 0, 1.2f * S);
+                    const float fs = 12.5f * S;
+                    const float th = measureSize(fontBody_, fs, label).y;
+                    menu->AddText(fontBody_, fs, ImVec2(mn.x + 27.0f * S, cy - th * 0.5f), ink, label);
+                    if (selected) {
+                        menu->AddRect(mn, mx, ImGui::GetColorU32(theme_.selBorder), 6.0f * S);
+                        const float x = mx.x - 15.0f * S;
+                        const ImVec2 tick[] = {{x - 4*S, cy}, {x - S, cy + 3*S}, {x + 4*S, cy - 3*S}};
+                        menu->AddPolyline(tick, 3, ink, 0, 1.5f * S);
+                    }
+                    if (clicked) {
+                        ui.portraitOutput = portrait;
+                        ImGui::CloseCurrentPopup();
+                    }
+                }
+                ImGui::EndPopup();
+            }
+            ImGui::PopStyleColor(2);
+            ImGui::PopStyleVar(6);
         }
 
         // Right group: 分屏 | 镜像 | 拍照 | 按住对比 | 黄色主推流按钮 (with live status dot)

@@ -230,6 +230,25 @@ void BeautyEngine::Shutdown() {
     outputHeight_ = 0;
 }
 
+void BeautyEngine::RotateRgba90Ccw(const uint8_t* src, int width, int height, uint8_t* dst) {
+    // In top-down coordinates (x,y) -> (y,width-1-x). Keep a tile of
+    // source rows hot while writing contiguous runs in each destination row.
+    constexpr int tile = 32;
+    for (int y0 = 0; y0 < height; y0 += tile) {
+        const int rows = (std::min)(tile, height - y0);
+        for (int x0 = 0; x0 < width; x0 += tile) {
+            const int cols = (std::min)(tile, width - x0);
+            for (int x = x0; x < x0 + cols; ++x) {
+                const uint8_t* s = src + (static_cast<size_t>(y0) * width + x) * 4;
+                uint8_t* d = dst + (static_cast<size_t>(width - 1 - x) * height + y0) * 4;
+                for (int i = 0; i < rows; ++i) {
+                    std::memcpy(d + i * 4, s + static_cast<size_t>(i) * width * 4, 4);
+                }
+            }
+        }
+    }
+}
+
 bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     if (!inited_) {
         lastError_ = "engine not initialised";
@@ -803,8 +822,16 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     const int rawH = sink_->GetHeight();
     if (rawW <= 0 || rawH <= 0) return false;
 
-    outputBuffer_ = out;
-    outputWidth_ = rawW;
-    outputHeight_ = rawH;
+    if (portraitOutput_) {
+        portraitScratch_.resize(static_cast<size_t>(rawW) * rawH * 4);
+        RotateRgba90Ccw(out, rawW, rawH, portraitScratch_.data());
+        outputBuffer_ = portraitScratch_.data();
+        outputWidth_ = rawH;
+        outputHeight_ = rawW;
+    } else {
+        outputBuffer_ = out;
+        outputWidth_ = rawW;
+        outputHeight_ = rawH;
+    }
     return true;
 }

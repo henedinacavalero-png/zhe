@@ -33,7 +33,7 @@ public:
     bool Start(int width, int height, int targetFps, std::string& error);
     void Stop();
 
-    // Non-blocking; converts RGBA (top-down) to packed BGR into the slot.
+    // Queues a top-down RGBA frame. Input geometry can vary without restarting the stream.
     void Push(const uint8_t* rgba, int width, int height);
 
     bool IsConnected() const;
@@ -51,6 +51,7 @@ private:
     std::vector<uint8_t> slot_;      // producer side, RGBA (written by Push)
     std::vector<uint8_t> sendRgba_;  // consumer side, RGBA (read by sender thread)
     std::vector<uint8_t> sendBuf_;   // BGR staging handed to scSendFrame
+    int slotW_ = 0, slotH_ = 0;  // dimensions travel with the queued pixels
     bool hasNew_ = false;
     int width_ = 0;
     int height_ = 0;

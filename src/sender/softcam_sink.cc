@@ -11,6 +11,8 @@
 #include <intrin.h>
 #include <tmmintrin.h>
 
+#include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -86,6 +88,55 @@ void RgbaToBgr(const uint8_t* __restrict src, uint8_t* __restrict dst, int width
     }
 }
 
+// Pixel-centred bilinear sampling. Rebuild these tables only when input geometry changes.
+struct Tap { int lo, hi, frac; };
+void BuildAxis(std::vector<Tap>& axis, int source, int dest) {
+    axis.resize(dest);
+    for (int i = 0; i < dest; ++i) {
+        const double at = std::clamp((i + 0.5) * source / dest - 0.5, 0.0, double(source - 1));
+        const int lo = int(at);
+        axis[i] = {lo, std::min(lo + 1, source - 1), int((at - lo) * 256 + 0.5)};
+    }
+}
+
+struct StreamFit {
+    int srcW = 0, srcH = 0, left = 0, top = 0;
+    std::vector<Tap> xs, ys;
+
+    void Convert(const uint8_t* rgba, int w, int h, std::vector<uint8_t>& bgr, int dw, int dh) {
+        if (w == dw && h == dh) {
+            RgbaToBgr(rgba, bgr.data(), w, h);
+            srcW = w; srcH = h;
+            return;
+        }
+        if (srcW != w || srcH != h) {
+            srcW = w; srcH = h;
+            const double scale = std::min(double(dw) / w, double(dh) / h);
+            const int fw = std::clamp(int(std::lround(w * scale)), 1, dw);
+            const int fh = std::clamp(int(std::lround(h * scale)), 1, dh);
+            left = (dw - fw) / 2;
+            top = (dh - fh) / 2;
+            BuildAxis(xs, w, fw);
+            BuildAxis(ys, h, fh);
+            std::fill(bgr.begin(), bgr.end(), 0);  // clear newly exposed bars once
+        }
+        for (size_t y = 0; y < ys.size(); ++y) {
+            const Tap ty = ys[y];
+            const uint8_t* a = rgba + size_t(ty.lo) * w * 4;
+            const uint8_t* b = rgba + size_t(ty.hi) * w * 4;
+            uint8_t* d = bgr.data() + ((top + y) * dw + left) * 3;
+            for (const Tap& tx : xs) {
+                for (int c = 2; c >= 0; --c) {
+                    const int l = tx.lo * 4 + c, r = tx.hi * 4 + c;
+                    const int ab = a[l] * (256 - tx.frac) + a[r] * tx.frac;
+                    const int cd = b[l] * (256 - tx.frac) + b[r] * tx.frac;
+                    *d++ = uint8_t((ab * (256 - ty.frac) + cd * ty.frac + 32768) >> 16);
+                }
+            }
+        }
+    }
+};
+
 bool TraceEnabled() {
     static const bool on = std::getenv("SOFTCAM_TRACE") != nullptr;
     return on;
@@ -123,6 +174,7 @@ bool SoftcamSink::Start(int width, int height, int targetFps, std::string& error
     slot_.assign((size_t)width_ * height_ * 4, 0);
     sendRgba_.assign((size_t)width_ * height_ * 4, 0);
     sendBuf_.assign((size_t)width_ * height_ * 3, 0);
+    hasNew_ = false;
     running_.store(true);
     thread_ = std::thread(&SoftcamSink::ThreadMain, this);
     return true;
@@ -140,14 +192,17 @@ void SoftcamSink::Stop() {
 
 void SoftcamSink::Push(const uint8_t* rgba, int width, int height) {
     if (!running_.load() || !rgba) return;
-    if (width != width_ || height != height_) return;
+    if (width <= 0 || height <= 0) return;
 
     std::lock_guard<std::mutex> lock(mutex_);
     if (hasNew_) ++stats_.dropped;  // previous frame never got sent
 
     // Engine output is tightly packed RGBA, so this is one linear copy: the
     // per-pixel work moved to ThreadMain (see SoftcamSink::ThreadMain).
-    std::memcpy(slot_.data(), rgba, (size_t)width_ * height_ * 4);
+    slotW_ = width;
+    slotH_ = height;
+    slot_.resize((size_t)width * height * 4);
+    std::memcpy(slot_.data(), rgba, slot_.size());
     hasNew_ = true;
     ++stats_.pushed;
     cv_.notify_one();
@@ -171,12 +226,16 @@ void SoftcamSink::ThreadMain() {
     int traceFrames = 0;
     auto traceStart = std::chrono::steady_clock::now();
 
+    StreamFit fit;
+    int frameW = 0, frameH = 0;
     while (running_.load()) {
         bool fresh = false;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             if (hasNew_) {
-                sendRgba_.swap(slot_);  // both buffers stay full size: pointer swap
+                sendRgba_.swap(slot_);
+                frameW = slotW_;
+                frameH = slotH_;
                 hasNew_ = false;
                 fresh = true;
             }
@@ -195,7 +254,7 @@ void SoftcamSink::ThreadMain() {
         }
 
         const auto t0 = std::chrono::steady_clock::now();
-        RgbaToBgr(sendRgba_.data(), sendBuf_.data(), width_, height_);
+        if (fresh) fit.Convert(sendRgba_.data(), frameW, frameH, sendBuf_, width_, height_);
         const auto t1 = std::chrono::steady_clock::now();
         scSendFrame(camera_, sendBuf_.data());
         const auto t2 = std::chrono::steady_clock::now();

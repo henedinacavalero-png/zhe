@@ -36,6 +36,8 @@ private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     void Paint(HDC hdc);
+    // Keep the current monitor and long-edge size when the output aspect changes.
+    void FitToSource(int longEdge);
     // Ensures the off-screen (double-buffer) DC matches the current client size.
     void EnsureMemDC(HDC refDc, int cw, int ch);
     void ReleaseMemDC();

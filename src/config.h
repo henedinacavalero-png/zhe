@@ -92,6 +92,7 @@ struct AppConfig {
     std::string preset = "natural";
     bool push = true;
     bool minimized = false;
+    bool portraitOutput = false;  // global orientation, independent of the scene
     HotkeyConfig hotkeys;
 
     // key = "<device name>.<CameraProps::Key>", e.g. "HP FHD Camera.brightness"

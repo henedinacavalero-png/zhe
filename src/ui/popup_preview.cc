@@ -4,6 +4,7 @@
 #include "ui/popup_preview.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #ifndef NOMINMAX
@@ -39,8 +40,9 @@ void PopupPreviewWindow::EnsureMemDC(HDC refDc, int cw, int ch) {
 }
 
 void PopupPreviewWindow::ReleaseMemDC() {
-    if (memBmp_) { DeleteObject(memBmp_); memBmp_ = nullptr; }
+    // Release the DC first: its selected bitmap cannot be deleted while selected.
     if (memDc_)  { DeleteDC(memDc_);     memDc_  = nullptr; }
+    if (memBmp_) { DeleteObject(memBmp_); memBmp_ = nullptr; }
     memBmpW_ = memBmpH_ = 0;
 }
 
@@ -54,6 +56,8 @@ bool PopupPreviewWindow::Create(int width, int height) {
         return true;
     }
 
+    if (width <= 0 || height <= 0) return false;
+    srcAspect_ = static_cast<float>(width) / height;
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
@@ -117,6 +121,29 @@ void PopupPreviewWindow::SetTopmost(bool topmost) {
     }
 }
 
+void PopupPreviewWindow::FitToSource(int longEdge) {
+    RECT rect;
+    if (!GetWindowRect(hwnd_, &rect)) return;
+    const int currentW = rect.right - rect.left, currentH = rect.bottom - rect.top;
+    if (longEdge <= 0) longEdge = std::max(currentW, currentH);
+    const float widthFactor = std::min(1.0f, srcAspect_);
+    const float heightFactor = std::min(1.0f, 1.0f / srcAspect_);
+    MONITORINFO mi = {sizeof(mi)};
+    const bool haveWorkArea = GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi);
+    if (haveWorkArea) {
+        longEdge = std::min(longEdge, static_cast<int>((mi.rcWork.right - mi.rcWork.left) / widthFactor));
+        longEdge = std::min(longEdge, static_cast<int>((mi.rcWork.bottom - mi.rcWork.top) / heightFactor));
+    }
+    const int w = std::max(1, static_cast<int>(std::lround(longEdge * widthFactor)));
+    const int h = std::max(1, static_cast<int>(std::lround(longEdge * heightFactor)));
+    LONG x = rect.left, y = rect.top;
+    if (haveWorkArea) {
+        x = std::clamp(x, mi.rcWork.left, mi.rcWork.right - w);
+        y = std::clamp(y, mi.rcWork.top, mi.rcWork.bottom - h);
+    }
+    SetWindowPos(hwnd_, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
 // ---------------------------------------------------------------------------
 // PresentRgba – called from the render thread ~20 Hz
 // ---------------------------------------------------------------------------
@@ -124,10 +151,14 @@ void PopupPreviewWindow::SetTopmost(bool topmost) {
 void PopupPreviewWindow::PresentRgba(const uint8_t* rgba, int w, int h) {
     if (!IsOpen() || !rgba || w <= 0 || h <= 0) return;
 
-    if (w > 0 && h > 0) srcAspect_ = (float)w / (float)h;
+    const float aspect = static_cast<float>(w) / h;
+    if (aspect != srcAspect_) {
+        srcAspect_ = aspect;
+        FitToSource(0);
+    }
 
-    // Downsample 2x when source >= 1280px so GDI copy & stretch stay < 0.25 ms.
-    const int step = (w >= 1280) ? 2 : 1;
+    // Use the same downsampling budget for landscape and portrait frames.
+    const int step = (std::max(w, h) >= 1280 && std::min(w, h) >= 2) ? 2 : 1;
     const int dw = w / step;
     const int dh = h / step;
     if (dw <= 0 || dh <= 0) return;
@@ -346,7 +377,7 @@ LRESULT PopupPreviewWindow::HandleMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             HMENU menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING | (topmost_ ? MF_CHECKED : 0), kCmdToggleTopmost,
                         L"置顶显示");
-            AppendMenuW(menu, MF_STRING, kCmdResetSize, L"恢复默认大小 (384×216)");
+            AppendMenuW(menu, MF_STRING, kCmdResetSize, L"恢复默认大小");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, kCmdClosePopup, L"关闭悬浮窗");
             SetForegroundWindow(hwnd);
@@ -356,9 +387,7 @@ LRESULT PopupPreviewWindow::HandleMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (cmd == kCmdToggleTopmost) {
                 SetTopmost(!topmost_);
             } else if (cmd == kCmdResetSize) {
-                // Reset to exactly 16:9 at the default size.
-                SetWindowPos(hwnd, nullptr, 0, 0, 384, 216,
-                             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                FitToSource(384);
             } else if (cmd == kCmdClosePopup) {
                 Destroy();
             }
@@ -367,8 +396,8 @@ LRESULT PopupPreviewWindow::HandleMsg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
-            mmi->ptMinTrackSize.x = 160;
-            mmi->ptMinTrackSize.y = 90;
+            mmi->ptMinTrackSize.x = std::max(1L, std::lround(160 * std::min(1.0f, srcAspect_)));
+            mmi->ptMinTrackSize.y = std::max(1L, std::lround(160 * std::min(1.0f, 1.0f / srcAspect_)));
             return 0;
         }
 

@@ -39,6 +39,7 @@ struct UiState {
     bool deviceRefreshRequested = false; // user clicked refresh inside camera picker
     bool saveRequested = false;   // "保存为默认配置"
     bool nativePropsRequested = false;  // "画面调整…" -> open the driver property sheet
+    bool portraitOutput = false;  // Global final-output 90° CCW rotation, independent of scene crop.
     bool pushEnabled = true;
     bool pushConnected = false;
     unsigned long long sentFrames = 0;
@@ -158,6 +159,7 @@ public:
     void Destroy();
 
     // Renders one UI frame. Returns false when the window has been closed.
+    // Both RGBA buffers and their dimensions are in final output orientation.
     // rawRgba is optional and only used when ui.splitCompare is enabled.
     bool Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int imgHeight,
               const uint8_t* rawRgba = nullptr);
@@ -218,6 +220,9 @@ private:
     int                         rawTexWidth_ = 0;
     int                         rawTexHeight_ = 0;
     uint64_t                    lastFrameStamp_ = 0;
+    bool                        lastSplitPair_ = false;
+    bool                        lastPortraitOutput_ = false;
+    float                       moveStartX_ = 0.0f, moveStartY_ = 0.0f;
     int                         texWidth_ = 0;
     int                         texHeight_ = 0;
     int                         clientWidth_ = 0;

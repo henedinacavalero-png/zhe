@@ -47,68 +47,55 @@ double NowMs() {
     return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
 }
 
-// Exact CPU counterpart of TransformFilter's inverse UV mapping so both 256x144
-// (MediaPipe) and 512x288 (RVM HD) align pixel-for-pixel with ChromaKeyFilter slot 0.
-void SampleTransformedPlanarRgb(const uint8_t* bgra, int w, int h, int stride,
-                                const TransformParams& xf, int dstW, int dstH,
-                                std::vector<float>& outNchw) {
+// The matte model ALWAYS sees the complete camera frame. Feeding it the cropped
+// / re-placed canvas made it read the black margins beside the picture as
+// foreground (the dark band under the feet) and made it lose the person as soon
+// as the picture was dragged partly off the canvas. So the model input is now a
+// plain aspect-fit downscale of the raw frame and crop / canvas placement is
+// applied to the OUTPUT mask instead (see WarpMaskToCanvas).
+struct FrameFit {
+    float x0 = 0.0f, y0 = 0.0f, w = 1.0f, h = 1.0f;  // used source region, in uv
+};
+
+FrameFit ComputeFit(int srcW, int srcH, int dstW, int dstH) {
+    FrameFit f;
+    const float srcAspect = (float)srcW / (float)std::max(1, srcH);
+    const float dstAspect = (float)dstW / (float)std::max(1, dstH);
+    if (srcAspect > dstAspect) {
+        f.h = dstAspect / srcAspect;  // letterbox top / bottom
+        f.y0 = 0.5f * (1.0f - f.h);
+    } else if (srcAspect < dstAspect) {
+        f.w = srcAspect / dstAspect;  // pillarbox left / right
+        f.x0 = 0.5f * (1.0f - f.w);
+    }
+    return f;
+}
+
+void SampleRawPlanarRgb(const uint8_t* bgra, int w, int h, int stride, const FrameFit& fit,
+                        int dstW, int dstH, std::vector<float>& outNchw) {
     const size_t plane = (size_t)dstW * dstH;
     outNchw.resize(plane * 3);
     float* rPlane = outNchw.data();
     float* gPlane = outNchw.data() + plane;
     float* bPlane = outNchw.data() + plane * 2;
 
-    const float aspect = (float)w / (float)std::max(1, h);
-    const float z = std::max(xf.zoom, 1.0f);
-    const bool hasZoom = z > 1.001f;
-    const float invZ = 1.0f / z;
-    const float maxShift = 0.5f * (1.0f - invZ);
-    const float cx = 0.5f + xf.panX * maxShift;
-    const float cy = 0.5f + xf.panY * maxShift;
-    const bool identity = !hasZoom && !xf.mirror && !xf.flipV && xf.rotation == 0;
+    constexpr float kBarR = 0.067f, kBarG = 0.075f, kBarB = 0.094f;
+    constexpr float kInv255 = 1.0f / 255.0f;
 
     for (int y = 0; y < dstH; ++y) {
-        const float outV = ((float)y + 0.5f) / (float)dstH;
+        const float my = ((float)y + 0.5f) / (float)dstH;
         const size_t rowOff = (size_t)y * dstW;
+        const bool rowInBar = (my < fit.y0 || my >= fit.y0 + fit.h);
         for (int x = 0; x < dstW; ++x) {
-            const float outU = ((float)x + 0.5f) / (float)dstW;
-            if ((xf.portrait916 && (outU < 0.3418f || outU > 0.6582f)) ||
-                (!xf.portrait916 && xf.crop43 && (outU < 0.125f || outU > 0.875f))) {
-                rPlane[rowOff + x] = 0.067f;
-                gPlane[rowOff + x] = 0.075f;
-                bPlane[rowOff + x] = 0.094f;
+            const float mx = ((float)x + 0.5f) / (float)dstW;
+            if (rowInBar || mx < fit.x0 || mx >= fit.x0 + fit.w) {
+                rPlane[rowOff + x] = kBarR;
+                gPlane[rowOff + x] = kBarG;
+                bPlane[rowOff + x] = kBarB;
                 continue;
             }
-
-            float u = outU;
-            float v = outV;
-            if (!identity) {
-                if (hasZoom) {
-                    u = (u - 0.5f) * invZ + cx;
-                    v = (v - 0.5f) * invZ + cy;
-                }
-                if (xf.mirror) u = 1.0f - u;
-                if (xf.flipV) v = 1.0f - v;
-                if (xf.rotation == 2) {
-                    u = 1.0f - u;
-                    v = 1.0f - v;
-                } else if (xf.rotation == 1 || xf.rotation == 3) {
-                    const float dx = (u - 0.5f) * aspect;
-                    const float dy = v - 0.5f;
-                    const float rx = (xf.rotation == 1) ? dy : -dy;
-                    const float ry = ((xf.rotation == 1) ? -dx : dx) * aspect;
-                    u = rx + 0.5f;
-                    v = ry + 0.5f;
-                    if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) {
-                        rPlane[rowOff + x] = 0.067f;
-                        gPlane[rowOff + x] = 0.075f;
-                        bPlane[rowOff + x] = 0.094f;
-                        continue;
-                    }
-                }
-                u = std::max(0.0f, std::min(1.0f, u));
-                v = std::max(0.0f, std::min(1.0f, v));
-            }
+            const float u = (mx - fit.x0) / fit.w;
+            const float v = (my - fit.y0) / fit.h;
 
             const float fx = std::max(0.0f, std::min((float)(w - 1), u * (float)w - 0.5f));
             const float fy = std::max(0.0f, std::min((float)(h - 1), v * (float)h - 0.5f));
@@ -132,7 +119,6 @@ void SampleTransformedPlanarRgb(const uint8_t* bgra, int w, int h, int stride,
             const float g = p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11;
             const float r = p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11;
 
-            constexpr float kInv255 = 1.0f / 255.0f;
             rPlane[rowOff + x] = r * kInv255;
             gPlane[rowOff + x] = g * kInv255;
             bPlane[rowOff + x] = b * kInv255;
@@ -140,7 +126,134 @@ void SampleTransformedPlanarRgb(const uint8_t* bgra, int w, int h, int stride,
     }
 }
 
+// Warps the raw-frame-space matte onto the canvas the shader draws:
+// canvas uv -> cropped source uv -> zoom / mirror / flip / rotation -> raw uv
+// -> mask texel. Exact CPU counterpart of TransformFilter's inverse UV mapping,
+// so the matte stays locked to the person under any crop / scale / offset.
+// Outside the placed picture (and outside the 4:3 bars) alpha is 0, so the
+// virtual background shows through instead of a stale silhouette.
+void WarpMaskToCanvas(const uint8_t* maskRgba, int mw, int mh, const FrameFit& fit,
+                      float srcAspect, const TransformParams& xf, int outW, int outH,
+                      std::vector<uint8_t>& rgbaOut) {
+    rgbaOut.assign((size_t)outW * outH * 4, 0);
+    if (!maskRgba || mw <= 0 || mh <= 0) return;
+
+    const float aspect = std::max(0.01f, srcAspect);
+    const float z = std::max(xf.zoom, 1.0f);
+    const bool hasZoom = z > 1.001f;
+    const float invZ = 1.0f / z;
+    const float maxShift = 0.5f * (1.0f - invZ);
+    const float cx = 0.5f + xf.panX * maxShift;
+    const float cy = 0.5f + xf.panY * maxShift;
+    const bool identity = !hasZoom && !xf.mirror && !xf.flipV && xf.rotation == 0;
+
+    const float cropSrcW = 1.0f - xf.cropL - xf.cropR;
+    const float cropSrcH = 1.0f - xf.cropT - xf.cropB;
+    const float cScale = std::max(0.01f, xf.canvasScale);
+    const float dstWn = cropSrcW * cScale;
+    const float dstHn = cropSrcH * cScale;
+    const float dstMinX = (0.5f + xf.canvasOffX) - dstWn * 0.5f;
+    const float dstMinY = (0.5f + xf.canvasOffY) - dstHn * 0.5f;
+    const bool frameIdentity = xf.FrameIdentity();
+
+    for (int y = 0; y < outH; ++y) {
+        const float outV = ((float)y + 0.5f) / (float)outH;
+        for (int x = 0; x < outW; ++x) {
+            const float outU = ((float)x + 0.5f) / (float)outW;
+
+            float u = outU;
+            float v = outV;
+            bool visible = true;
+            if (!frameIdentity) {
+                if (outU < dstMinX || outU > dstMinX + dstWn || outV < dstMinY ||
+                    outV > dstMinY + dstHn) {
+                    visible = false;
+                } else {
+                    // Canvas -> cropped source region (same maths as the shader).
+                    u = xf.cropL + (outU - dstMinX) / dstWn * cropSrcW;
+                    v = xf.cropT + (outV - dstMinY) / dstHn * cropSrcH;
+                }
+            }
+            if (visible && frameIdentity && xf.crop43 && (outU < 0.125f || outU > 0.875f))
+                visible = false;
+
+            if (visible && !identity) {
+                if (hasZoom) {
+                    u = (u - 0.5f) * invZ + cx;
+                    v = (v - 0.5f) * invZ + cy;
+                }
+                if (xf.mirror) u = 1.0f - u;
+                if (xf.flipV) v = 1.0f - v;
+                if (xf.rotation == 2) {
+                    u = 1.0f - u;
+                    v = 1.0f - v;
+                } else if (xf.rotation == 1 || xf.rotation == 3) {
+                    const float dx = (u - 0.5f) * aspect;
+                    const float dy = v - 0.5f;
+                    const float rx = (xf.rotation == 1) ? dy : -dy;
+                    const float ry = ((xf.rotation == 1) ? -dx : dx) * aspect;
+                    u = rx + 0.5f;
+                    v = ry + 0.5f;
+                    if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) visible = false;
+                }
+                if (visible) {
+                    u = std::max(0.0f, std::min(1.0f, u));
+                    v = std::max(0.0f, std::min(1.0f, v));
+                }
+            }
+            if (!visible) continue;  // pre-zeroed -> alpha 0 -> background shows
+
+            // raw uv -> model mask grid (the fit rect is exactly what the model saw)
+            const float fx = ((u - fit.x0) / fit.w) * (float)mw - 0.5f;
+            const float fy = ((v - fit.y0) / fit.h) * (float)mh - 0.5f;
+            const float sx = std::max(0.0f, std::min((float)(mw - 1), fx));
+            const float sy = std::max(0.0f, std::min((float)(mh - 1), fy));
+            const int x0 = (int)sx;
+            const int y0 = (int)sy;
+            const int x1 = std::min(mw - 1, x0 + 1);
+            const int y1 = std::min(mh - 1, y0 + 1);
+            const float wx = sx - (float)x0;
+            const float wy = sy - (float)y0;
+
+            const float a =
+                (float)maskRgba[((size_t)y0 * mw + x0) * 4] * (1.0f - wx) * (1.0f - wy) +
+                (float)maskRgba[((size_t)y0 * mw + x1) * 4] * wx * (1.0f - wy) +
+                (float)maskRgba[((size_t)y1 * mw + x0) * 4] * (1.0f - wx) * wy +
+                (float)maskRgba[((size_t)y1 * mw + x1) * 4] * wx * wy;
+            const uint8_t q = (uint8_t)std::max(0, std::min(255, (int)(a + 0.5f)));
+            uint8_t* px = rgbaOut.data() + ((size_t)y * outW + x) * 4;
+            px[0] = q;
+            px[1] = q;
+            px[2] = q;
+            px[3] = 255;
+        }
+    }
+}
+
+constexpr int kCanvasMaskWidth = 512;  // canvas-space matte resolution
+
 }  // namespace
+
+void WarpPortraitMaskToCanvas(const PortraitMask& raw, const TransformParams& xf, int outW,
+                              int outH, PortraitMask& out) {
+    out = PortraitMask{};
+    if (!raw.valid || raw.width <= 0 || raw.height <= 0 || outW <= 0 || outH <= 0) return;
+    if (raw.rgba.size() < (size_t)raw.width * raw.height * 4) return;
+
+    FrameFit fit;
+    fit.x0 = raw.fitX0;
+    fit.y0 = raw.fitY0;
+    fit.w = raw.fitW;
+    fit.h = raw.fitH;
+
+    WarpMaskToCanvas(raw.rgba.data(), raw.width, raw.height, fit, raw.srcAspect, xf, outW, outH,
+                     out.rgba);
+    out.width = outW;
+    out.height = outH;
+    out.valid = true;
+    out.seq = raw.seq;
+    out.srcAspect = raw.srcAspect;
+}
 
 struct PersonSegmenter::Impl {
     std::string modelDir;
@@ -173,6 +286,9 @@ struct PersonSegmenter::Impl {
     int pendingEngine = 0;
     uint64_t pendingSeq = 0;
     bool hasPending = false;
+    // Everything needed to map the raw-space matte back to the model grid.
+    FrameFit pendingFit;
+    float pendingSrcAspect = 1.0f;
     bool busy = false;
     bool stop = false;
     bool resetTemporalReq = false;
@@ -229,6 +345,7 @@ struct PersonSegmenter::Impl {
     void RunLoop() {
         auto mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
         std::vector<float> localIn;
+        std::vector<float> rawMask;
         std::vector<float> nhwcScratch;
         std::vector<uint8_t> rgbaOut;
         int lastEngineUsed = -1;
@@ -246,6 +363,8 @@ struct PersonSegmenter::Impl {
         for (;;) {
             uint64_t seq = 0;
             int w = 0, h = 0, eng = 0;
+            FrameFit fit;
+            float srcAspect = 1.0f;
             bool doReset = false;
             {
                 std::unique_lock<std::mutex> lk(inMu);
@@ -256,6 +375,8 @@ struct PersonSegmenter::Impl {
                 h = pendingH;
                 eng = pendingEngine;
                 seq = pendingSeq;
+                fit = pendingFit;
+                srcAspect = pendingSrcAspect;
                 hasPending = false;
                 doReset = resetTemporalReq;
                 resetTemporalReq = false;
@@ -274,8 +395,6 @@ struct PersonSegmenter::Impl {
             const double t0 = NowMs();
             bool ok = false;
             double fgRatio = 0.0;
-            int outW = w;
-            int outH = h;
 
             try {
                 if (useRvm) {
@@ -309,23 +428,16 @@ struct PersonSegmenter::Impl {
                     const size_t pixCount = (size_t)w * h;
                     const float* pha = outs[1].GetTensorData<float>();
                     if (pha && phaInfo.GetElementCount() == pixCount) {
-                        rgbaOut.resize(pixCount * 4);
+                        rawMask.resize(pixCount);
                         double fgAccum = 0.0;
                         for (size_t i = 0; i < pixCount; ++i) {
                             float a = pha[i];
                             if (a < 0.0f) a = 0.0f;
                             if (a > 1.0f) a = 1.0f;
+                            rawMask[i] = a;
                             fgAccum += a;
-                            const uint8_t q =
-                                (uint8_t)std::max(0, std::min(255, (int)(a * 255.0f + 0.5f)));
-                            rgbaOut[i * 4 + 0] = q;
-                            rgbaOut[i * 4 + 1] = q;
-                            rgbaOut[i * 4 + 2] = q;
-                            rgbaOut[i * 4 + 3] = 255;
                         }
                         fgRatio = fgAccum / (double)pixCount;
-                        outW = w;
-                        outH = h;
                         ok = true;
                     }
                 } else if (fastSess && w == fastW && h == fastH) {
@@ -363,7 +475,6 @@ struct PersonSegmenter::Impl {
                             emaAlpha.assign(pixCount, 0.0f);
                             emaPrimed = false;
                         }
-                        rgbaOut.resize(pixCount * 4);
                         double fgAccum = 0.0;
                         for (size_t i = 0; i < pixCount; ++i) {
                             float a = twoCh ? raw[i * 2 + 1] : raw[i];
@@ -379,18 +490,10 @@ struct PersonSegmenter::Impl {
                             }
                             emaAlpha[i] = sm;
                             fgAccum += sm;
-
-                            const uint8_t q =
-                                (uint8_t)std::max(0, std::min(255, (int)(sm * 255.0f + 0.5f)));
-                            rgbaOut[i * 4 + 0] = q;
-                            rgbaOut[i * 4 + 1] = q;
-                            rgbaOut[i * 4 + 2] = q;
-                            rgbaOut[i * 4 + 3] = 255;
                         }
+                        rawMask = emaAlpha;  // raw-space alpha; canvas warp is applied below
                         emaPrimed = true;
                         fgRatio = fgAccum / (double)pixCount;
-                        outW = fastW;
-                        outH = fastH;
                         ok = true;
                     }
                 }
@@ -407,13 +510,29 @@ struct PersonSegmenter::Impl {
             recentMs.store(prevMs <= 0.01f ? (float)dt : (prevMs * 0.8f + (float)dt * 0.2f));
 
             if (ok) {
+                // Publish the RAW-space matte. Warping it onto the canvas happens
+                // in the render loop with the CURRENT frame transform, otherwise
+                // the matte would trail the picture by one frame while dragging.
+                rgbaOut.assign((size_t)w * h * 4, 255);
+                for (size_t i = 0; i < (size_t)w * h; ++i) {
+                    const uint8_t q = (uint8_t)std::max(
+                        0, std::min(255, (int)(rawMask[i] * 255.0f + 0.5f)));
+                    uint8_t* p = rgbaOut.data() + i * 4;
+                    p[0] = p[1] = p[2] = q;
+                }
                 {
                     std::lock_guard<std::mutex> lk(outMu);
-                    latest.width = outW;
-                    latest.height = outH;
+                    latest.width = w;
+                    latest.height = h;
                     latest.rgba = rgbaOut;
                     latest.valid = true;
                     latest.seq = seq;
+                    latest.rawSpace = true;
+                    latest.fitX0 = fit.x0;
+                    latest.fitY0 = fit.y0;
+                    latest.fitW = fit.w;
+                    latest.fitH = fit.h;
+                    latest.srcAspect = srcAspect;
                 }
                 outCv.notify_all();
 
@@ -548,8 +667,13 @@ void PersonSegmenter::Submit(const uint8_t* bgra, int width, int height, int str
                          ? kRvmHeight
                          : impl_->fastH;
 
+    const FrameFit fit = ComputeFit(width, height, dstW, dstH);
     std::vector<float> buf;
-    SampleTransformedPlanarRgb(bgra, width, height, stride, xf, dstW, dstH, buf);
+    SampleRawPlanarRgb(bgra, width, height, stride, fit, dstW, dstH, buf);
+
+    // The transform is applied to the OUTPUT matte (WarpPortraitMaskToCanvas) with
+    // the current frame's parameters, never to what the model sees.
+    (void)xf;
 
     {
         std::lock_guard<std::mutex> lk(impl_->inMu);
@@ -558,6 +682,8 @@ void PersonSegmenter::Submit(const uint8_t* bgra, int width, int height, int str
         impl_->pendingH = dstH;
         impl_->pendingEngine = eng;
         impl_->pendingSeq = seq;
+        impl_->pendingFit = fit;
+        impl_->pendingSrcAspect = (float)width / (float)std::max(1, height);
         impl_->hasPending = true;
     }
     impl_->inCv.notify_one();

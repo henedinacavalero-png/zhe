@@ -2166,6 +2166,71 @@ int RunBeautyProbe(const std::string& root) {
         }
     }
 
+    // Fixed RGBA oracle (including non-opaque alpha): ABC/DEF -> CF/BE/AD.
+    const uint8_t pixels[] = {1,2,3,4, 5,6,7,8, 9,10,11,12,
+                              13,14,15,16, 17,18,19,20, 21,22,23,24};
+    const uint8_t expected[] = {9,10,11,12, 21,22,23,24, 5,6,7,8,
+                                17,18,19,20, 1,2,3,4, 13,14,15,16};
+    uint8_t rotated[sizeof(pixels)] = {};
+    BeautyEngine::RotateRgba90Ccw(pixels, 3, 2, rotated);
+    const bool matrixOk = std::memcmp(expected, rotated, sizeof(expected)) == 0;
+    uint8_t back[sizeof(pixels)] = {};
+    BeautyEngine::RotateRgba90Ccw(rotated, 2, 3, back);
+    BeautyEngine::RotateRgba90Ccw(back, 3, 2, rotated);
+    BeautyEngine::RotateRgba90Ccw(rotated, 2, 3, back);
+    const bool cycleOk = std::memcmp(pixels, back, sizeof(pixels)) == 0;
+    bool portraitOk = matrixOk && cycleOk;
+    printf("portrait matrix  : 3x2 -> 2x3 CCW RGBA=%s, four-turn cycle=%s\n",
+           matrixOk ? "OK" : "FAIL", cycleOk ? "OK" : "FAIL");
+
+    // Check the *published* bytes, not just swapped dimensions. Use the
+    // filtered landscape readback as oracle (the GPU may round colours).
+    // Start without calling the setter, so this also checks the default.
+    auto checkOrientation = [&](bool bypass) {
+        BeautyParams p;
+        p.brightness = 0.2f;
+        p.bypass = bypass;
+        auto processSize = [&](int w, int h) {
+            return engine.Process(in, p) && engine.Output() &&
+                   engine.OutputWidth() == w && engine.OutputHeight() == h;
+        };
+        if (!processSize(W, H)) return false;
+        const std::vector<uint8_t> landscape(engine.Output(), engine.Output() + size_t(W) * H * 4);
+        engine.SetPortraitOutput(true);
+        bool ccw = processSize(H, W);
+        for (int row = 0; ccw && row < W; ++row) {
+            for (int col = 0; col < H; ++col) {
+                const auto* want = landscape.data() + (size_t(col) * W + W - 1 - row) * 4;
+                const auto* got = engine.Output() + (size_t(row) * H + col) * 4;
+                if (std::memcmp(got, want, 4) != 0) { ccw = false; break; }
+            }
+        }
+        engine.SetPortraitOutput(false);
+        const bool restored = processSize(W, H) &&
+                              std::memcmp(engine.Output(), landscape.data(), landscape.size()) == 0;
+        return ccw && restored;
+    };
+    for (bool bypass : {false, true}) {
+        const bool ok = checkOrientation(bypass);
+        printf("portrait toggle  : landscape -> CCW -> landscape (%s) -> %s\n",
+               bypass ? "bypass" : "filtered", ok ? "OK" : "FAIL");
+        portraitOk = portraitOk && ok;
+    }
+
+    // Time the production copy alone, excluding GPU readback and allocation.
+    {
+        constexpr int w = 1920, h = 1080, runs = 40;
+        std::vector<uint8_t> src(size_t(w) * h * 4, 123), dst(src.size());
+        // Keep identical timed calls observable even under link-time optimization.
+        auto* volatile copy = &BeautyEngine::RotateRgba90Ccw;
+        copy(src.data(), w, h, dst.data());  // warm up
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < runs; ++i) copy(src.data(), w, h, dst.data());
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - start).count() / runs;
+        printf("portrait copy    : 1920x1080 RGBA, %d warm copies, %.3f ms/frame\n", runs, ms);
+    }
+
     struct Case {
         const char* name;
         float smooth, white, sharpen, brightness;
@@ -2442,8 +2507,84 @@ int RunBeautyProbe(const std::string& root) {
         } else {
             printf("ai seg model     : skipped (%s)\n", serr.c_str());
         }
+        // Matte warp: the raw-space mask must land exactly where the shader draws
+        // the cropped / placed picture, and be empty outside it.
+        {
+            PortraitMask rawMask;
+            rawMask.width = PortraitMask::kDefaultWidth;
+            rawMask.height = PortraitMask::kDefaultHeight;
+            rawMask.rgba.assign((size_t)rawMask.width * rawMask.height * 4, 0);
+            for (int y = 0; y < rawMask.height; ++y) {
+                for (int x = 0; x < rawMask.width; ++x) {
+                    const float u = ((float)x + 0.5f) / (float)rawMask.width;
+                    const float v = ((float)y + 0.5f) / (float)rawMask.height;
+                    if (u > 0.70f && u < 0.80f && v > 0.70f && v < 0.80f) {
+                        uint8_t* d = rawMask.rgba.data() +
+                                     ((size_t)y * rawMask.width + x) * 4;
+                        d[0] = d[1] = d[2] = 255;
+                        d[3] = 255;
+                    }
+                }
+            }
+            rawMask.valid = true;
+            rawMask.rawSpace = true;
+            rawMask.srcAspect = 16.0f / 9.0f;
+
+            TransformParams wxf;
+            wxf.cropL = 0.5f;        // keep the right half
+            wxf.canvasOffX = 0.0f;
+            wxf.canvasScale = 1.0f;  // picture fills the canvas
+            PortraitMask warped;
+            WarpPortraitMaskToCanvas(rawMask, wxf, 512, 288, warped);
+            bool insideOk = false, outsideOk = true;
+            int hits = 0;
+            for (int y = 0; y < warped.height; ++y) {
+                for (int x = 0; x < warped.width; ++x) {
+                    const float u = ((float)x + 0.5f) / (float)warped.width;
+                    const float v = ((float)y + 0.5f) / (float)warped.height;
+                    const uint8_t a = warped.rgba[((size_t)y * warped.width + x) * 4];
+                    // Raw u=0.75 is the middle of the kept right half, and the
+                    // shader draws that half across the whole canvas.
+                    if (u > 0.49f && u < 0.51f && v > 0.74f && v < 0.76f) {
+                        insideOk = (a > 200);
+                    }
+                    // The left half of the raw frame was cropped away, so nothing
+                    // may survive at canvas u < 0.5 where it used to be.
+                    if (u > 0.05f && u < 0.15f && a > 12) outsideOk = false;
+                    if (a > 200) ++hits;
+                }
+            }
+            // Same picture shrunk to half size and pushed right: it must appear
+            // only inside its new rect, and be empty on the canvas to its left.
+            TransformParams sxf;
+            sxf.cropL = 0.5f;
+            sxf.canvasScale = 0.5f;
+            sxf.canvasOffX = 0.2f;
+            PortraitMask shrunk;
+            WarpPortraitMaskToCanvas(rawMask, sxf, 512, 288, shrunk);
+            bool shrunkOk = true;
+            for (int y = 0; y < shrunk.height; ++y) {
+                for (int x = 0; x < shrunk.width; ++x) {
+                    const float u = ((float)x + 0.5f) / (float)shrunk.width;
+                    const uint8_t a = shrunk.rgba[((size_t)y * shrunk.width + x) * 4];
+                    if ((u < 0.57f || u > 0.83f) && a > 12) shrunkOk = false;
+                }
+            }
+            const bool warpOk = warped.valid && insideOk && outsideOk && shrunkOk && hits > 100;
+            // Per-frame cost budget: the warp runs on the render thread.
+            const auto wt0 = std::chrono::steady_clock::now();
+            constexpr int kWarps = 30;
+            for (int i = 0; i < kWarps; ++i) WarpPortraitMaskToCanvas(rawMask, wxf, 512, 288, warped);
+            const double warpMs = std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - wt0)
+                                      .count() /
+                                  (double)kWarps;
+            printf("matte warp       : inside=%d outside=%d shrunk=%d hits=%d %.2fms -> %s\n",
+                   insideOk ? 1 : 0, outsideOk ? 1 : 0, shrunkOk ? 1 : 0, hits, warpMs,
+                   warpOk ? "OK" : "FAIL");
+            aiMatteOk = solidOk && blurOk && segModelOk && warpOk;
+        }
         engine.SetPortraitMask(PortraitMask{});
-        aiMatteOk = solidOk && blurOk && segModelOk;
     }
     // Animated FX + 9:16 portrait crop (compat pillarbox + native vertical) check
     bool animFxOk = false;
@@ -2607,7 +2748,7 @@ int RunBeautyProbe(const std::string& root) {
     fflush(stdout);
     engine.Shutdown();
     return (detailSharp > detailSmooth && sharpAloneOk && lutOk && chromaOk && aiMatteOk &&
-            animFxOk && bypassOk)
+            animFxOk && bypassOk && portraitOk)
                ? 0
                : 3;
 }
@@ -2712,6 +2853,7 @@ int RunConfigProbe(const std::string& root) {
     const std::string path = root + "\\logs\\config_probe.json";
 
     AppConfig a;
+    a.portraitOutput = true;
     a.deviceName = "HP FHD Camera";
     a.width = 960;
     a.height = 720;
@@ -2933,6 +3075,20 @@ int RunConfigProbe(const std::string& root) {
               b.beauty.chromaBgPath == a.beauty.chromaBgPath);
     check("mirror", b.beauty.mirror == a.beauty.mirror);
     check("preset", b.preset == a.preset);
+    check("output_portrait", b.portraitOutput);
+    {
+        const std::string legacyPath = root + "/logs/orientation_legacy_probe.json";
+        const std::wstring legacyW = Utf8ToWideLocal(legacyPath);
+        FILE* legacyFile = nullptr;
+        AppConfig legacy;
+        bool written = false;
+        if (_wfopen_s(&legacyFile, legacyW.c_str(), L"wb") == 0 && legacyFile) {
+            written = fputs("{\"portrait_916\":true,\"portrait_native\":true}", legacyFile) >= 0;
+            written = fclose(legacyFile) == 0 && written;
+        }
+        check("legacy portrait not activated", written && LoadConfig(legacyPath, legacy) &&
+              legacy.beauty.portrait916 && !legacy.portraitOutput);
+    }
     check("minimized", b.minimized == a.minimized);
     check("camera_hw count", b.cameraHw.size() == a.cameraHw.size());
     for (const auto& kv : a.cameraHw) {
@@ -2995,24 +3151,31 @@ bool SampleFramePatchRgb(const Frame& f, const BeautyParams& bp, float u, float 
                          float& outG, float& outB) {
     if (!f.Valid()) return false;
     float x = u, y = v;
-    if (bp.mirror) x = 1.0f - x;
-    if (bp.flipV) y = 1.0f - y;
-    const float z = bp.zoom < 1.0f ? 1.0f : (bp.zoom > 2.0f ? 2.0f : bp.zoom);
+    const float scale = std::clamp(bp.canvasScale, 0.15f, 2.0f);
+    const float fw = 1.0f - bp.cropL - bp.cropR, fh = 1.0f - bp.cropT - bp.cropB;
+    const float left = 0.5f + bp.canvasOffX - fw * scale * 0.5f;
+    const float top = 0.5f + bp.canvasOffY - fh * scale * 0.5f;
+    if (u < left || u > left + fw * scale || v < top || v > top + fh * scale) return false;
+    if (bp.crop43 && fw == 1.0f && fh == 1.0f && scale == 1.0f &&
+        bp.canvasOffX == 0 && bp.canvasOffY == 0 && (u < 0.125f || u > 0.875f)) return false;
+    x = bp.cropL + (u - left) / scale;
+    y = bp.cropT + (v - top) / scale;
+    const float z = std::clamp(bp.zoom, 1.0f, 2.0f);
     const float maxPan = (1.0f - 1.0f / z) * 0.5f;
     x = (x - 0.5f) / z + 0.5f + bp.panX * maxPan;
     y = (y - 0.5f) / z + 0.5f + bp.panY * maxPan;
+    if (bp.mirror) x = 1.0f - x;
+    if (bp.flipV) y = 1.0f - y;
     const int rot = bp.rotation & 3;
     if (rot == 2) {
         x = 1.0f - x;
         y = 1.0f - y;
     } else if (rot == 1 || rot == 3) {
-        const float asp = (float)f.width / (float)std::max(1, f.height);
-        const float dx = x - 0.5f;
-        const float dy = (y - 0.5f) / asp;
-        const float rx = (rot == 1) ? dy : -dy;
-        const float ry = (rot == 1) ? -dx : dx;
-        x = rx + 0.5f;
-        y = ry * asp + 0.5f;
+        const float aspect = (float)f.width / f.height;
+        const float dx = (x - 0.5f) * aspect * aspect, dy = y - 0.5f;
+        x = 0.5f + (rot == 1 ? dy : -dy);
+        y = 0.5f + (rot == 1 ? -dx : dx);
+        if (x < 0 || x > 1 || y < 0 || y > 1) return false;
     }
     const int cx = std::max(0, std::min(f.width - 1, (int)(x * (float)f.width)));
     const int cy = std::max(0, std::min(f.height - 1, (int)(y * (float)f.height)));
@@ -3781,6 +3944,7 @@ int main(int argc, char** argv) {
                                                              : (cfg.width > 0 ? cfg.width : 1920);
     int sinkH = (autoOpenForSnapshot && capture.Height() > 0) ? capture.Height()
                                                               : (cfg.height > 0 ? cfg.height : 1080);
+    if (cfg.portraitOutput) std::swap(sinkW, sinkH);
     int sinkFps = autoOpenForSnapshot ? EffectiveFps(capture, cfg.fps)
                                       : (cfg.fps > 0 ? cfg.fps : 30);
     // Always enable virtual camera streaming by default on launch
@@ -3837,6 +4001,8 @@ int main(int argc, char** argv) {
     ui.userPresets = ScanUserPresets(presetsDir);
     ui.softcamRegistered = IsSoftcamRegistered();
     ui.autoStartEnabled = IsAutoStartEnabledW();
+    ui.portraitOutput = cfg.portraitOutput;
+    engine.SetPortraitOutput(ui.portraitOutput);
     ui.hotkeys = cfg.hotkeys;  // load persisted hotkey bindings into UI state
     {
         const std::wstring rvmW = ExeDirW() + L"\\models\\rvm_mobilenetv3_fp32.onnx";
@@ -3917,8 +4083,9 @@ int main(int argc, char** argv) {
     int standbyW = 0, standbyH = 0;
     double nextStandbyPushMs = 0.0;
     auto pushStandbyToOutputs = [&]() {
-        const int w = sinkW > 0 ? sinkW : 1920;
-        const int h = sinkH > 0 ? sinkH : 1080;
+        int w = cfg.width > 0 ? cfg.width : 1920;
+        int h = cfg.height > 0 ? cfg.height : 1080;
+        if (ui.portraitOutput) std::swap(w, h);
         if (standbyW != w || standbyH != h || standbyRgba.size() != (size_t)w * h * 4) {
             standbyW = w;
             standbyH = h;
@@ -4079,21 +4246,6 @@ int main(int argc, char** argv) {
         ui.props = capture.Props();
         if (!ui.activeUserPreset.empty()) sessionSceneCamera[ui.activeUserPreset] = devices[idx];
 
-        const int cw2 = capture.Width() > 0 ? capture.Width() : 1920;
-        const int ch2 = capture.Height() > 0 ? capture.Height() : 1080;
-        const int cfps = EffectiveFps(capture, cfg.fps);
-        if (pushEnabled && (!sink.Running() || sinkW != cw2 || sinkH != ch2)) {
-            sink.Stop();
-            std::string err;
-            if (sink.Start(cw2, ch2, cfps, err)) {
-                sinkW = cw2;
-                sinkH = ch2;
-                sinkFps = cfps;
-                Logf("[PUSH] DirectShow Softcam synced to %dx%d", sinkW, sinkH);
-            } else {
-                Logf("[ERR] softcam restart failed: %s", err.c_str());
-            }
-        }
         personSegmenter.ResetTemporal();
         saveActiveSceneNow();
         syncSavedDigest();
@@ -4232,6 +4384,7 @@ int main(int argc, char** argv) {
             out.beauty.bypass = false;  // the button state is never persisted
             out.preset = PresetKey(MatchPreset(out.beauty));
             out.push = pushEnabled;
+            out.portraitOutput = ui.portraitOutput;
             out.minimized = cfg.minimized;
             out.hotkeys = ui.hotkeys;  // persist any hotkey changes from settings page
             saveActiveSceneNow();
@@ -4300,8 +4453,14 @@ int main(int argc, char** argv) {
         if (ui.chromaPickCommit) {
             ui.chromaPickCommit = false;
             float r = 0.0f, g = 0.0f, b = 0.0f;
+            BeautyParams pickParams = ui.params;
+            if (ui.cropMode) {
+                pickParams.cropL = pickParams.cropR = pickParams.cropT = pickParams.cropB = 0;
+                pickParams.canvasScale = 1;
+                pickParams.canvasOffX = pickParams.canvasOffY = 0;
+            }
             if (ui.cameraAdded && work.Valid() &&
-                SampleFramePatchRgb(work, ui.params, ui.chromaPickU, ui.chromaPickV, r, g, b)) {
+                SampleFramePatchRgb(work, pickParams, ui.chromaPickU, ui.chromaPickV, r, g, b)) {
                 ui.params.chromaKeyR = r;
                 ui.params.chromaKeyG = g;
                 ui.params.chromaKeyB = b;
@@ -4694,7 +4853,7 @@ int main(int argc, char** argv) {
             if (popupWin.IsOpen()) {
                 popupWin.Destroy();
             } else {
-                popupWin.Create(384, 216);
+                popupWin.Create(ui.portraitOutput ? 216 : 384, ui.portraitOutput ? 384 : 216);
                 if (!ui.cameraAdded) pushStandbyToOutputs();
             }
         }
@@ -4716,8 +4875,9 @@ int main(int argc, char** argv) {
                 swprintf_s(fn, L"清颜截图_%04d%02d%02d_%02d%02d%02d.png", st.wYear, st.wMonth,
                            st.wDay, st.wHour, st.wMinute, st.wSecond);
                 const std::wstring fullW = shotDir + L"\\" + fn;
-                if (SaveSnapshotPngWic(fullW, engine.Output(), engine.OutputWidth(),
-                                       engine.OutputHeight())) {
+                if (SaveSnapshotPngWic(fullW, splitW ? beautySplitBuf.data() : engine.Output(),
+                                       splitW ? splitW : engine.OutputWidth(),
+                                       splitW ? splitH : engine.OutputHeight())) {
                     char msg[160];
                     sprintf_s(msg, sizeof(msg),
                               "已保存截图到 screenshots\\清颜截图_%04d%02d%02d_%02d%02d%02d.png",
@@ -4901,20 +5061,35 @@ int main(int argc, char** argv) {
                 stp.mirror = bp0.mirror;
                 stp.flipV = bp0.flipV;
                 stp.rotation = bp0.rotation & 3;
+                // Must mirror displayParams exactly: in crop mode the preview
+                // shows the full frame, so the segmenter has to see the same
+                // thing or the matte drifts while the crop box is open.
+                const bool neutralFrame = ui.cropMode;
+                stp.cropL = neutralFrame ? 0.0f : bp0.cropL;
+                stp.cropR = neutralFrame ? 0.0f : bp0.cropR;
+                stp.cropT = neutralFrame ? 0.0f : bp0.cropT;
+                stp.cropB = neutralFrame ? 0.0f : bp0.cropB;
+                stp.canvasScale = neutralFrame ? 1.0f : bp0.canvasScale;
+                stp.canvasOffX = neutralFrame ? 0.0f : bp0.canvasOffX;
+                stp.canvasOffY = neutralFrame ? 0.0f : bp0.canvasOffY;
                 stp.crop43 = bp0.crop43 && stp.FrameIdentity();
-                stp.cropL = bp0.cropL;
-                stp.cropR = bp0.cropR;
-                stp.cropT = bp0.cropT;
-                stp.cropB = bp0.cropB;
-                stp.canvasScale = bp0.canvasScale;
-                stp.canvasOffX = bp0.canvasOffX;
-                stp.canvasOffY = bp0.canvasOffY;
                 personSegmenter.Submit(work.data.data(), work.width, work.height, work.stride,
                                        ++segSeq, stp);
                 // Fast MediaPipe finishes in ~2.5 ms; RVM HD runs asynchronously with
                 // a 14 ms bounded wait so the 30 fps render loop never stalls.
                 const int waitMs = (bp0.chromaAiModel == 1) ? 14 : 10;
-                const PortraitMask pm = personSegmenter.WaitLatest(segSeq, waitMs);
+                const PortraitMask rawPm = personSegmenter.WaitLatest(segSeq, waitMs);
+                // The model only ever sees the full raw frame, so its matte is in
+                // raw space: warp it onto the canvas with THIS frame's transform.
+                // Doing it per frame keeps the matte locked to the picture while
+                // the user drags / crops, instead of trailing it by one frame.
+                int segMaskW = 512;
+                int segMaskH = (int)std::lround(512.0 * (double)work.height /
+                                                (double)std::max(1, work.width));
+                segMaskH = std::max(8, std::min(1024, segMaskH));
+                PortraitMask pm;
+                WarpPortraitMaskToCanvas(rawPm, stp, segMaskW, segMaskH, pm);
+                pm.seq = segSeq;  // forces the mask upload even if the raw matte repeats
                 engine.SetPortraitMask(pm);
                 ui.segState = 2;
                 ui.segAvgMs = personSegmenter.RecentMs();
@@ -4929,7 +5104,17 @@ int main(int argc, char** argv) {
                     ui.segState = 3;
             }
             const auto tProc0 = std::chrono::steady_clock::now();
-            const bool procOk = engine.Process(work, ui.params);
+            // While the crop UI is open we render the FULL frame, so the user can
+            // see exactly what is being cut away; the UI draws the crop rectangle
+            // over it. Outside crop mode the applied crop/scale/offset is used.
+            BeautyParams displayParams = ui.params;
+            if (ui.cropMode) {
+                displayParams.cropL = displayParams.cropR = 0.0f;
+                displayParams.cropT = displayParams.cropB = 0.0f;
+                displayParams.canvasScale = 1.0f;
+                displayParams.canvasOffX = displayParams.canvasOffY = 0.0f;
+            }
+            const bool procOk = engine.Process(work, displayParams);
             if (loopTrace)
                 accProcess += std::chrono::duration<double, std::milli>(
                                   std::chrono::steady_clock::now() - tProc0).count();
@@ -4949,24 +5134,8 @@ int main(int argc, char** argv) {
                     nextPopupMs = NowMs() + 50.0;  // smooth 20 Hz mini-preview
                 }
                 if (pushEnabled) {
-                    // Dynamic Softcam resolution sync (e.g. toggling native 9:16 1080x1920 <-> 1920x1080)
-                    if (!sink.Running() || sinkW != ow || sinkH != oh) {
-                        sink.Stop();
-                        std::string serr;
-                        const int targetFps = EffectiveFps(capture, cfg.fps);
-                        if (sink.Start(ow, oh, targetFps, serr)) {
-                            sinkW = ow;
-                            sinkH = oh;
-                            sinkFps = targetFps;
-                            char m[96];
-                            sprintf_s(m, sizeof(m), "虚拟摄像头输出已切换为 %dx%d", ow, oh);
-                            ui.toastText = m;
-                            ui.toastUntilMs = NowMs() + 2600.0;
-                            Logf("[PUSH] DirectShow Softcam resized -> %dx%d", ow, oh);
-                        } else {
-                            Logf("[ERR] softcam resize %dx%d failed: %s", ow, oh, serr.c_str());
-                        }
-                    }
+                    // Keep the DirectShow format fixed for this streaming session.
+                    // The sender fits the oriented image into its negotiated frame.
                     const auto tPush0 = std::chrono::steady_clock::now();
                     sink.Push(engine.Output(), ow, oh);
                     if (loopTrace)
@@ -4976,21 +5145,22 @@ int main(int argc, char** argv) {
                 // Preview-only split-screen compare: cache beauty frame and run
                 // a fast ~1.5 ms bypass pass (TransformFilter only) so left/right
                 // halves align pixel-for-pixel without ever touching Softcam output.
+                splitW = splitH = 0;  // cached beauty buffer belongs only to this frame
                 if (ui.splitCompare && window.IsVisibleAndRestored()) {
                     const size_t nb = (size_t)ow * oh * 4;
                     beautySplitBuf.assign(engine.Output(), engine.Output() + nb);
                     splitW = ow;
                     splitH = oh;
-                    BeautyParams rawP = ui.params;
+                    BeautyParams rawP = displayParams;
                     rawP.bypass = true;
                     if (engine.Process(work, rawP) && engine.OutputWidth() == ow &&
                         engine.OutputHeight() == oh) {
                         rawSplitBuf.assign(engine.Output(), engine.Output() + nb);
-                    }
+                    } else rawSplitBuf.clear();
                 }
                 if (!snapshotPath.empty() && processedFrames == 20) {
-                    if (SaveSnapshotBmp(snapshotPath.c_str(), engine.Output(), engine.OutputWidth(),
-                                        engine.OutputHeight())) {
+                    if (SaveSnapshotBmp(snapshotPath.c_str(), splitW ? beautySplitBuf.data() : engine.Output(),
+                                        ow, oh)) {
                         printf("[SNAP] saved %s\n", snapshotPath.c_str());
                     }
                     fflush(stdout);
@@ -5098,11 +5268,24 @@ int main(int argc, char** argv) {
             const bool haveSplit = showVideo && ui.splitCompare && !beautySplitBuf.empty() &&
                                    !rawSplitBuf.empty() && splitW > 0 && splitH > 0;
             const uint8_t* pBeauty =
-                !showVideo ? nullptr : (haveSplit ? beautySplitBuf.data() : engine.Output());
+                !showVideo ? nullptr : (splitW ? beautySplitBuf.data() : engine.Output());
             const uint8_t* pRaw = haveSplit ? rawSplitBuf.data() : nullptr;
             const int pw = !showVideo ? 0 : (haveSplit ? splitW : engine.OutputWidth());
             const int ph = !showVideo ? 0 : (haveSplit ? splitH : engine.OutputHeight());
+            const bool wasPortrait = ui.portraitOutput;
             window.Pump(ui, pBeauty, pw, ph, pRaw);
+            if (ui.portraitOutput != wasPortrait) {
+                engine.SetPortraitOutput(ui.portraitOutput);
+                AppConfig updated = cfg;
+                updated.portraitOutput = ui.portraitOutput;
+                std::string err;
+                if (SaveConfig(configPath, updated, err)) cfg.portraitOutput = ui.portraitOutput;
+                else {
+                    ui.saveFailed = true;
+                    Logf("[CFG] output orientation not saved: %s", err.c_str());
+                }
+                if (!ui.cameraAdded) pushStandbyToOutputs();
+            }
             if (startupPumpCount < 2) ++startupPumpCount;
             if (loopTrace) {
                 accPump += std::chrono::duration<double, std::milli>(
@@ -5117,19 +5300,17 @@ int main(int argc, char** argv) {
         //                repeating the last frame forever
         if (ui.pushEnabled != pushEnabled) {
             if (ui.pushEnabled) {
-                const int targetW = (ui.cameraAdded && capture.Width() > 0)
+                int targetW = (ui.cameraAdded && capture.Width() > 0)
                                         ? capture.Width()
                                         : (cfg.width > 0 ? cfg.width : 1920);
-                const int targetH = (ui.cameraAdded && capture.Height() > 0)
+                int targetH = (ui.cameraAdded && capture.Height() > 0)
                                         ? capture.Height()
                                         : (cfg.height > 0 ? cfg.height : 1080);
+                if (ui.portraitOutput) std::swap(targetW, targetH);
                 const int targetFps = ui.cameraAdded ? EffectiveFps(capture, cfg.fps)
                                                      : (cfg.fps > 0 ? cfg.fps : 30);
                 std::string perr;
                 if (sink.Start(targetW, targetH, targetFps, perr)) {
-                    sinkW = targetW;
-                    sinkH = targetH;
-                    sinkFps = targetFps;
                     pushEnabled = true;
                     if (!ui.cameraAdded) pushStandbyToOutputs();
                     Logf("[PUSH] started from UI at %dx%d", targetW, targetH);
