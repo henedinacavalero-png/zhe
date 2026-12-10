@@ -167,11 +167,14 @@ bool IsVirtualCameraName(const std::string& name) {
         "virtual", "obs", "splitcam", "manycam", "snap camera", "epoccam",
         "iriun", "droidcam", "xsplit", "vcam", "youcam", "softcam",
         "ndi", "prism", "e2esoft", "ivcam", "camo", "mmhmm",
+        "yy", "webcast", "vtube", "nvidia broadcast",
     };
     for (const char* tok : kTokens) {
         if (lo.find(tok) != std::string::npos) return true;
     }
-    if (name.find("虚拟") != std::string::npos) return true;
+    if (name.find("虚拟") != std::string::npos || name.find("开播") != std::string::npos ||
+        name.find("直播伴侣") != std::string::npos)
+        return true;
     if (name.find("清颜相机") != std::string::npos) return true;
     return false;
 }

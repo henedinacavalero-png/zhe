@@ -14,6 +14,7 @@
 
 #include <windows.h>
 #include <dshow.h>
+#include <dvdmedia.h>
 
 #include <algorithm>
 #include <atomic>
@@ -41,6 +42,9 @@ static const CLSID CLSID_NullRenderer = {
 // {6B652FFF-11FE-4FCE-92AD-0266B5D7C78F}
 static const IID IID_ISampleGrabber = {
     0x6b652fff, 0x11fe, 0x4fce, {0x92, 0xad, 0x02, 0x66, 0xb5, 0xd7, 0xc7, 0x8f}};
+// {0579154A-2B53-4994-B0D0-E773148EFF85}
+static const IID IID_ISampleGrabberCB = {
+    0x0579154a, 0x2b53, 0x4994, {0xb0, 0xd0, 0xe7, 0x73, 0x14, 0x8e, 0xff, 0x85}};
 
 struct ISampleGrabberX : public IUnknown {
     virtual HRESULT STDMETHODCALLTYPE SetOneShot(BOOL oneShot) = 0;
@@ -61,7 +65,7 @@ namespace {
 
 CaptureFormat FormatFromSubtype(const GUID& g) {
     if (g == MEDIASUBTYPE_MJPG) return CaptureFormat::Mjpeg;
-    if (g == MEDIASUBTYPE_NV12) return CaptureFormat::Nv12;
+    if (g == MEDIASUBTYPE_NV12 || g == MEDIASUBTYPE_IYUV) return CaptureFormat::Nv12;
     if (g == MEDIASUBTYPE_YUY2) return CaptureFormat::Yuy2;
     if (g == MEDIASUBTYPE_RGB32) return CaptureFormat::Rgb32;
     if (g == MEDIASUBTYPE_RGB24) return CaptureFormat::Rgb32;
@@ -85,6 +89,35 @@ std::string HrText(HRESULT hr) {
 
 int ReadFps(const VIDEOINFOHEADER* vih) {
     return (vih && vih->AvgTimePerFrame) ? (int)(10000000.0 / (double)vih->AvgTimePerFrame) : 0;
+}
+
+inline uint8_t ClampU8(int v) {
+    return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+// Fast BT.709 limited-range YUV -> BGRA (matches OBS Virtual Camera & HD webcams).
+inline void YuvToBgra(int y, int u, int v, uint8_t* dst) {
+    const int c = (y - 16) * 298;
+    const int d = u - 128;
+    const int e = v - 128;
+    const int r = (c + 459 * e + 128) >> 8;
+    const int g = (c - 55 * d - 136 * e + 128) >> 8;
+    const int b = (c + 541 * d + 128) >> 8;
+    dst[0] = ClampU8(b);
+    dst[1] = ClampU8(g);
+    dst[2] = ClampU8(r);
+    dst[3] = 255;
+}
+
+enum class DShowPixelKind { Rgb32, Rgb24, Nv12, Iyuv, Yuy2 };
+
+bool PixelKindFromSubtype(const GUID& g, DShowPixelKind& out) {
+    if (g == MEDIASUBTYPE_RGB32) { out = DShowPixelKind::Rgb32; return true; }
+    if (g == MEDIASUBTYPE_RGB24) { out = DShowPixelKind::Rgb24; return true; }
+    if (g == MEDIASUBTYPE_NV12)  { out = DShowPixelKind::Nv12;  return true; }
+    if (g == MEDIASUBTYPE_IYUV)  { out = DShowPixelKind::Iyuv;  return true; }
+    if (g == MEDIASUBTYPE_YUY2)  { out = DShowPixelKind::Yuy2;  return true; }
+    return false;
 }
 
 }  // namespace
@@ -117,6 +150,8 @@ struct DShowCapture::Impl : public ISampleGrabberCBX {
 
     std::atomic<int> width{0};
     std::atomic<int> height{0};
+    std::atomic<bool> bottomUp{true};
+    std::atomic<int> pixelKind{(int)DShowPixelKind::Rgb32};
     std::string deviceName;
     std::string lastError;
     AppliedCapture applied;
@@ -129,7 +164,7 @@ struct DShowCapture::Impl : public ISampleGrabberCBX {
     // ---- ISampleGrabberCBX ----
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown) {
+        if (riid == IID_IUnknown || riid == IID_ISampleGrabberCB) {
             *ppv = static_cast<ISampleGrabberCBX*>(this);
             AddRef();
             return S_OK;
@@ -147,14 +182,82 @@ struct DShowCapture::Impl : public ISampleGrabberCBX {
         const int h = height.load();
         if (w <= 0 || h <= 0) return S_OK;
 
-        const size_t rowBytes = (size_t)w * 4;
-        if ((size_t)len < rowBytes * (size_t)h) return S_OK;
-
+        const DShowPixelKind kind = (DShowPixelKind)pixelKind.load();
         Frame f;
         f.Allocate(w, h, PixelFormat::BGRA);
-        for (int y = 0; y < h; ++y) {
-            const uint8_t* src = buffer + (size_t)(h - 1 - y) * rowBytes;  // bottom-up
-            std::memcpy(f.data.data() + (size_t)y * rowBytes, src, rowBytes);
+        const size_t dstRowBytes = (size_t)w * 4;
+
+        if (kind == DShowPixelKind::Rgb32) {
+            if ((size_t)len < dstRowBytes * (size_t)h) return S_OK;
+            const bool flipY = bottomUp.load();
+            for (int y = 0; y < h; ++y) {
+                const int srcRow = flipY ? (h - 1 - y) : y;
+                const uint8_t* src = buffer + (size_t)srcRow * dstRowBytes;
+                uint8_t* dst = f.data.data() + (size_t)y * dstRowBytes;
+                std::memcpy(dst, src, dstRowBytes);
+                for (int x = 0; x < w; ++x) dst[(size_t)x * 4 + 3] = 0xFF;
+            }
+        } else if (kind == DShowPixelKind::Rgb24) {
+            const size_t srcRowBytes = (((size_t)w * 3) + 3) & ~size_t(3);
+            if ((size_t)len < srcRowBytes * (size_t)h) return S_OK;
+            const bool flipY = bottomUp.load();
+            for (int y = 0; y < h; ++y) {
+                const int srcRow = flipY ? (h - 1 - y) : y;
+                const uint8_t* src = buffer + (size_t)srcRow * srcRowBytes;
+                uint8_t* dst = f.data.data() + (size_t)y * dstRowBytes;
+                for (int x = 0; x < w; ++x) {
+                    dst[(size_t)x * 4 + 0] = src[(size_t)x * 3 + 0];
+                    dst[(size_t)x * 4 + 1] = src[(size_t)x * 3 + 1];
+                    dst[(size_t)x * 4 + 2] = src[(size_t)x * 3 + 2];
+                    dst[(size_t)x * 4 + 3] = 0xFF;
+                }
+            }
+        } else if (kind == DShowPixelKind::Nv12) {
+            const size_t ySize = (size_t)w * (size_t)h;
+            if ((size_t)len < ySize + ySize / 2) return S_OK;
+            const uint8_t* yPlane = buffer;
+            const uint8_t* uvPlane = buffer + ySize;
+            for (int y = 0; y < h; ++y) {
+                const uint8_t* yRow = yPlane + (size_t)y * (size_t)w;
+                const uint8_t* uvRow = uvPlane + (size_t)(y >> 1) * (size_t)w;
+                uint8_t* dst = f.data.data() + (size_t)y * dstRowBytes;
+                for (int x = 0; x < w; ++x) {
+                    const int uvIdx = (x & ~1);
+                    YuvToBgra(yRow[x], uvRow[uvIdx], uvRow[uvIdx + 1], dst + (size_t)x * 4);
+                }
+            }
+        } else if (kind == DShowPixelKind::Iyuv) {
+            const size_t ySize = (size_t)w * (size_t)h;
+            const size_t uvSize = ySize / 4;
+            if ((size_t)len < ySize + uvSize * 2) return S_OK;
+            const uint8_t* yPlane = buffer;
+            const uint8_t* uPlane = buffer + ySize;
+            const uint8_t* vPlane = buffer + ySize + uvSize;
+            const int halfW = w >> 1;
+            for (int y = 0; y < h; ++y) {
+                const uint8_t* yRow = yPlane + (size_t)y * (size_t)w;
+                const uint8_t* uRow = uPlane + (size_t)(y >> 1) * (size_t)halfW;
+                const uint8_t* vRow = vPlane + (size_t)(y >> 1) * (size_t)halfW;
+                uint8_t* dst = f.data.data() + (size_t)y * dstRowBytes;
+                for (int x = 0; x < w; ++x) {
+                    YuvToBgra(yRow[x], uRow[x >> 1], vRow[x >> 1], dst + (size_t)x * 4);
+                }
+            }
+        } else if (kind == DShowPixelKind::Yuy2) {
+            const size_t srcRowBytes = (size_t)w * 2;
+            if ((size_t)len < srcRowBytes * (size_t)h) return S_OK;
+            for (int y = 0; y < h; ++y) {
+                const uint8_t* src = buffer + (size_t)y * srcRowBytes;
+                uint8_t* dst = f.data.data() + (size_t)y * dstRowBytes;
+                for (int x = 0; x + 1 < w; x += 2) {
+                    const int y0 = src[(size_t)x * 2 + 0];
+                    const int u  = src[(size_t)x * 2 + 1];
+                    const int y1 = src[(size_t)x * 2 + 2];
+                    const int v  = src[(size_t)x * 2 + 3];
+                    YuvToBgra(y0, u, v, dst + (size_t)x * 4);
+                    YuvToBgra(y1, u, v, dst + (size_t)(x + 1) * 4);
+                }
+            }
         }
         f.captureTickMs = (int64_t)GetTickCount64();
 
@@ -296,8 +399,12 @@ int DShowCapture::EnumerateFormatsForDevice(int deviceIndex, std::vector<NativeF
 
         if (FAILED(builder->FindPin(cam, PINDIR_OUTPUT, &PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, TRUE,
                                     0, &pin)) ||
-            !pin)
-            break;
+            !pin) {
+            if (FAILED(builder->FindPin(cam, PINDIR_OUTPUT, nullptr, &MEDIATYPE_Video, TRUE, 0,
+                                        &pin)) ||
+                !pin)
+                break;
+        }
         if (FAILED(pin->QueryInterface(IID_PPV_ARGS(&config))) || !config) break;
 
         int count = 0, size = 0;
@@ -311,7 +418,7 @@ int DShowCapture::EnumerateFormatsForDevice(int deviceIndex, std::vector<NativeF
                 if (pmt->pbFormat && pmt->formattype == FORMAT_VideoInfo) {
                     const VIDEOINFOHEADER* vih = (const VIDEOINFOHEADER*)pmt->pbFormat;
                     const int w = (int)vih->bmiHeader.biWidth;
-                    const int h = (int)vih->bmiHeader.biHeight;
+                    const int h = std::abs((int)vih->bmiHeader.biHeight);
                     const int fps = ReadFps(vih);
                     const CaptureFormat fmt = FormatFromSubtype(pmt->subtype);
                     auto it = std::find_if(out.begin(), out.end(), [&](const NativeFormat& n) {
@@ -472,9 +579,13 @@ bool DShowCapture::Start(int deviceIndex, const CaptureConfig& cfg, FrameCallbac
         CaptureFormat chosenFormat = CaptureFormat::Auto;
         if (getenv("BEAUTY_DSHOW_NO_SETFORMAT") == nullptr) {
             IPin* pin = nullptr;
-            if (SUCCEEDED(d.builder->FindPin(d.cam, PINDIR_OUTPUT, &PIN_CATEGORY_CAPTURE,
-                                             &MEDIATYPE_Video, TRUE, 0, &pin)) &&
-                pin) {
+            HRESULT hrPin = d.builder->FindPin(d.cam, PINDIR_OUTPUT, &PIN_CATEGORY_CAPTURE,
+                                               &MEDIATYPE_Video, TRUE, 0, &pin);
+            if (FAILED(hrPin) || !pin) {
+                hrPin = d.builder->FindPin(d.cam, PINDIR_OUTPUT, nullptr, &MEDIATYPE_Video, TRUE,
+                                           0, &pin);
+            }
+            if (SUCCEEDED(hrPin) && pin) {
                 IAMStreamConfig* sc = nullptr;
                 if (SUCCEEDED(pin->QueryInterface(IID_PPV_ARGS(&sc))) && sc) {
                     int count = 0, size = 0;
@@ -560,8 +671,17 @@ bool DShowCapture::Start(int deviceIndex, const CaptureConfig& cfg, FrameCallbac
 
         AM_MEDIA_TYPE mt = {};
         mt.majortype = MEDIATYPE_Video;
-        mt.subtype = MEDIASUBTYPE_RGB32;
-        mt.formattype = FORMAT_VideoInfo;
+        // Connect in the camera's native uncompressed format (NV12/IYUV/YUY2/RGB24/RGB32)
+        // when possible so DirectShow does not insert broken Color Space Converter chains
+        // (OBS Virtual Camera NV12 -> RGB32 via CSC delivers 0 frames on Windows 10/11).
+        // If the camera outputs MJPG/unknown, force RGB32 so MJPEG Decompressor decodes it.
+        const bool preferNative = (chosenFormat == CaptureFormat::Nv12 ||
+                                   chosenFormat == CaptureFormat::Yuy2 ||
+                                   chosenFormat == CaptureFormat::Rgb32);
+        if (!preferNative) {
+            mt.subtype = MEDIASUBTYPE_RGB32;
+            mt.formattype = FORMAT_VideoInfo;
+        }
         d.sg->SetMediaType(&mt);
         d.sg->SetBufferSamples(FALSE);
 
@@ -573,23 +693,50 @@ bool DShowCapture::Start(int deviceIndex, const CaptureConfig& cfg, FrameCallbac
         }
         d.graph->AddFilter(d.nullRenderer, L"Null");
 
-        HRESULT hr = d.builder->RenderStream(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, d.cam,
+        HRESULT hr = d.builder->RenderStream(nullptr, &MEDIATYPE_Video, d.cam,
                                              d.grabber, d.nullRenderer);
+        if (FAILED(hr)) {
+            hr = d.builder->RenderStream(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, d.cam,
+                                         d.grabber, d.nullRenderer);
+        }
         if (FAILED(hr)) {
             d.SetError("RenderStream failed " + HrText(hr));
             break;
         }
 
         AM_MEDIA_TYPE conn = {};
-        if (SUCCEEDED(d.sg->GetConnectedMediaType(&conn)) && conn.pbFormat &&
-            conn.formattype == FORMAT_VideoInfo) {
-            const VIDEOINFOHEADER* vih = (const VIDEOINFOHEADER*)conn.pbFormat;
-            d.width.store((int)vih->bmiHeader.biWidth);
-            d.height.store((int)vih->bmiHeader.biHeight);
-            d.applied.width = (int)vih->bmiHeader.biWidth;
-            d.applied.height = (int)vih->bmiHeader.biHeight;
-            d.applied.fpsNum = ReadFps(vih) > 0 ? ReadFps(vih) : cfg.fps;
-            d.applied.fpsDen = 1;
+        if (SUCCEEDED(d.sg->GetConnectedMediaType(&conn))) {
+            DShowPixelKind pk = DShowPixelKind::Rgb32;
+            if (!PixelKindFromSubtype(conn.subtype, pk)) {
+                // Unexpected compressed subtype negotiated under unconstrained connect;
+                // fall back to RGB32 via a clean graph rebuild? Keep safe guard.
+                pk = DShowPixelKind::Rgb32;
+            }
+            d.pixelKind.store((int)pk);
+            if (conn.pbFormat && conn.formattype == FORMAT_VideoInfo) {
+                const VIDEOINFOHEADER* vih = (const VIDEOINFOHEADER*)conn.pbFormat;
+                const int rawH = (int)vih->bmiHeader.biHeight;
+                d.bottomUp.store(rawH >= 0);
+                d.width.store((int)vih->bmiHeader.biWidth);
+                d.height.store(std::abs(rawH));
+                d.applied.width = (int)vih->bmiHeader.biWidth;
+                d.applied.height = std::abs(rawH);
+                d.applied.fpsNum = ReadFps(vih) > 0 ? ReadFps(vih) : cfg.fps;
+                d.applied.fpsDen = 1;
+            } else if (conn.pbFormat && conn.formattype == FORMAT_VideoInfo2) {
+                const VIDEOINFOHEADER2* vih2 = (const VIDEOINFOHEADER2*)conn.pbFormat;
+                const int rawH = (int)vih2->bmiHeader.biHeight;
+                d.bottomUp.store(rawH >= 0);
+                d.width.store((int)vih2->bmiHeader.biWidth);
+                d.height.store(std::abs(rawH));
+                d.applied.width = (int)vih2->bmiHeader.biWidth;
+                d.applied.height = std::abs(rawH);
+                const int fps2 = vih2->AvgTimePerFrame
+                                     ? (int)(10000000.0 / (double)vih2->AvgTimePerFrame)
+                                     : 0;
+                d.applied.fpsNum = fps2 > 0 ? fps2 : cfg.fps;
+                d.applied.fpsDen = 1;
+            }
             if (conn.pbFormat) CoTaskMemFree(conn.pbFormat);
         }
         if (d.width.load() <= 0 || d.height.load() <= 0) {
@@ -629,6 +776,17 @@ bool DShowCapture::Start(int deviceIndex, const CaptureConfig& cfg, FrameCallbac
         if (FAILED(hr)) {
             d.SetError("SetCallback failed " + HrText(hr));
             break;
+        }
+
+        // Disable reference-clock pacing on NullRenderer so live virtual cameras
+        // (OBS Virtual Camera, YY, WebcastMate, etc.) deliver every frame at full
+        // native FPS instead of stalling on timestamp epoch mismatches.
+        {
+            IMediaFilter* mf = nullptr;
+            if (SUCCEEDED(d.graph->QueryInterface(IID_PPV_ARGS(&mf))) && mf) {
+                mf->SetSyncSource(nullptr);
+                mf->Release();
+            }
         }
 
         hr = d.control->Run();

@@ -315,10 +315,51 @@ bool UseDShow() {
     return g_backend != CaptureBackend::Mf;
 }
 
-// ResilientCapture: tries Media Foundation first (with its internal 6-profile
-// HW/SW/720p/uncompressed fallback ladder + first-frame verification), and if
-// MF still cannot deliver a single frame on a picky PC/driver, automatically
-// falls back to DirectShow matched by the device's friendly name.
+bool IsSelfVirtualCamera(const std::string& name) {
+    return name.find("DirectShow Softcam") != std::string::npos ||
+           name.find("\xe6\xb8\x85\xe9\xa2\x9c\xe7\x9b\xb8\xe6\x9c\xba") != std::string::npos;
+}
+
+std::string LowerAsciiTrim(const std::string& s) {
+    size_t a = 0;
+    while (a < s.size() && (unsigned char)s[a] <= ' ') ++a;
+    size_t b = s.size();
+    while (b > a && (unsigned char)s[b - 1] <= ' ') --b;
+    std::string out;
+    out.reserve(b - a);
+    for (size_t i = a; i < b; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        out.push_back((c >= 'A' && c <= 'Z') ? (char)(c + 32) : (char)c);
+    }
+    return out;
+}
+
+int FindDShowIndexByName(const std::string& targetName) {
+    if (targetName.empty()) return -1;
+    std::vector<std::string> dsNames;
+    DShowCapture::EnumerateDevices(dsNames);
+    const std::string targetLo = LowerAsciiTrim(targetName);
+    for (int i = 0; i < (int)dsNames.size(); ++i) {
+        if (dsNames[(size_t)i] == targetName || LowerAsciiTrim(dsNames[(size_t)i]) == targetLo) {
+            return i;
+        }
+    }
+    for (int i = 0; i < (int)dsNames.size(); ++i) {
+        const std::string curLo = LowerAsciiTrim(dsNames[(size_t)i]);
+        if (!curLo.empty() &&
+            (curLo.find(targetLo) != std::string::npos || targetLo.find(curLo) != std::string::npos)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+int EnumerateCaptureDevices(std::vector<std::string>& names);
+
+// ResilientCapture: tries Media Foundation first for MF-enumerated cameras
+// (with its internal 6-profile fallback ladder + automatic DirectShow fallback
+// if MF fails), and directly routes DirectShow-only cameras (such as OBS Virtual
+// Camera, YY, WebcastMate, ManyCam, DroidCam, etc.) to DShowCapture.
 class ResilientCapture : public ICaptureSource {
 public:
     ~ResilientCapture() override { Stop(); }
@@ -339,9 +380,31 @@ public:
         lastCb_ = std::move(callback);
         lastError_.clear();
         targetName_.clear();
+        startedDShowDirect_ = false;
+
         std::vector<std::string> mfNames;
-        if (MfCapture::EnumerateDevices(mfNames) > 0 && deviceIndex >= 0 &&
-            deviceIndex < (int)mfNames.size()) {
+        MfCapture::EnumerateDevices(mfNames);
+        std::vector<std::string> allNames;
+        EnumerateCaptureDevices(allNames);
+
+        if (deviceIndex >= 0 && deviceIndex < (int)allNames.size()) {
+            targetName_ = allNames[(size_t)deviceIndex];
+        }
+
+        // DirectShow-only virtual camera (appended after MF devices): open via DirectShow directly.
+        if (deviceIndex >= (int)mfNames.size() && !targetName_.empty()) {
+            const int dsIdx = FindDShowIndexByName(targetName_);
+            if (dsIdx < 0) {
+                lastError_ = "DirectShow device not found: " + targetName_;
+                return false;
+            }
+            Logf("[CAM] opening DirectShow virtual camera '%s' (dsIdx=%d)", targetName_.c_str(), dsIdx);
+            startedDShowDirect_ = true;
+            active_.reset(new DShowCapture());
+            return active_->Start(dsIdx, cfg, lastCb_);
+        }
+
+        if (deviceIndex >= 0 && deviceIndex < (int)mfNames.size()) {
             targetName_ = mfNames[(size_t)deviceIndex];
         }
         active_.reset(new MfCapture());
@@ -352,6 +415,14 @@ public:
         if (!active_) return false;
         if (active_->WaitReady(timeoutMs)) return true;
 
+        if (startedDShowDirect_) {
+            lastError_ = active_->LastError();
+            active_->Stop();
+            active_.reset();
+            Logf("[CAM] DirectShow camera '%s' failed: %s", targetName_.c_str(), lastError_.c_str());
+            return false;
+        }
+
         const std::string mfErr = active_->LastError();
         if (targetName_.empty()) targetName_ = active_->DeviceName();
         active_->Stop();
@@ -360,28 +431,13 @@ public:
         Logf("[CAM] MF failed for '%s' (%s); trying DirectShow fallback...",
              targetName_.c_str(), mfErr.c_str());
 
-        std::vector<std::string> dsNames;
-        DShowCapture::EnumerateDevices(dsNames);
-        int dsIdx = -1;
-        if (!targetName_.empty()) {
-            for (int i = 0; i < (int)dsNames.size(); ++i) {
-                if (dsNames[(size_t)i] == targetName_) {
-                    dsIdx = i;
-                    break;
-                }
+        int dsIdx = FindDShowIndexByName(targetName_);
+        if (dsIdx < 0) {
+            std::vector<std::string> dsNames;
+            DShowCapture::EnumerateDevices(dsNames);
+            if (lastIndex_ >= 0 && lastIndex_ < (int)dsNames.size()) {
+                dsIdx = lastIndex_;
             }
-            if (dsIdx < 0) {
-                for (int i = 0; i < (int)dsNames.size(); ++i) {
-                    if (dsNames[(size_t)i].find(targetName_) != std::string::npos ||
-                        targetName_.find(dsNames[(size_t)i]) != std::string::npos) {
-                        dsIdx = i;
-                        break;
-                    }
-                }
-            }
-        }
-        if (dsIdx < 0 && lastIndex_ >= 0 && lastIndex_ < (int)dsNames.size()) {
-            dsIdx = lastIndex_;
         }
 
         if (dsIdx >= 0) {
@@ -407,6 +463,7 @@ public:
             active_->Stop();
             active_.reset();
         }
+        startedDShowDirect_ = false;
     }
 
     int Width() const override { return active_ ? active_->Width() : 0; }
@@ -436,6 +493,7 @@ private:
     FrameCallback lastCb_;
     std::string targetName_;
     std::string lastError_;
+    bool startedDShowDirect_ = false;
 };
 
 std::string FriendlyCameraErrorZh(const std::string& rawErr) {
@@ -459,12 +517,64 @@ std::unique_ptr<ICaptureSource> CreateCaptureSource() {
 }
 
 int EnumerateCaptureDevices(std::vector<std::string>& names) {
-    return UseDShow() ? DShowCapture::EnumerateDevices(names) : MfCapture::EnumerateDevices(names);
+    names.clear();
+    if (UseDShow()) {
+        return DShowCapture::EnumerateDevices(names);
+    }
+
+    // Universal Windows camera discovery:
+    // 1) Media Foundation devices keep indices 0..mfCount-1 (fast hardware path).
+    // 2) Append any DirectShow-only third-party virtual cameras (OBS Virtual Camera,
+    //    YY, WebcastMate, ManyCam, DroidCam, etc.), deduplicated by name and excluding
+    //    our own "清颜相机" / "DirectShow Softcam" filter to prevent self-loopback.
+    std::vector<std::string> mfNames;
+    MfCapture::EnumerateDevices(mfNames);
+    std::vector<std::string> seenLower;
+    seenLower.reserve(mfNames.size() + 8);
+    for (const auto& m : mfNames) {
+        names.push_back(m);
+        seenLower.push_back(LowerAsciiTrim(m));
+    }
+
+    std::vector<std::string> dsNames;
+    DShowCapture::EnumerateDevices(dsNames);
+    for (const auto& d : dsNames) {
+        if (d.empty() || IsSelfVirtualCamera(d)) continue;
+        const std::string lo = LowerAsciiTrim(d);
+        bool dup = false;
+        for (const auto& s : seenLower) {
+            if (s == lo) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            names.push_back(d);
+            seenLower.push_back(lo);
+        }
+    }
+    return (int)names.size();
 }
 
 int EnumerateFormatsSelected(int deviceIndex, std::vector<NativeFormat>& out) {
-    return UseDShow() ? DShowCapture::EnumerateFormatsForDevice(deviceIndex, out)
-                      : MfCapture::EnumerateFormatsForDevice(deviceIndex, out);
+    out.clear();
+    if (UseDShow()) {
+        return DShowCapture::EnumerateFormatsForDevice(deviceIndex, out);
+    }
+
+    std::vector<std::string> mfNames;
+    MfCapture::EnumerateDevices(mfNames);
+    if (deviceIndex >= 0 && deviceIndex < (int)mfNames.size()) {
+        return MfCapture::EnumerateFormatsForDevice(deviceIndex, out);
+    }
+
+    std::vector<std::string> allNames;
+    EnumerateCaptureDevices(allNames);
+    if (deviceIndex >= 0 && deviceIndex < (int)allNames.size()) {
+        const int dsIdx = FindDShowIndexByName(allNames[(size_t)deviceIndex]);
+        if (dsIdx >= 0) return DShowCapture::EnumerateFormatsForDevice(dsIdx, out);
+    }
+    return 0;
 }
 // DirectShow and Media Foundation enumerate devices in different orders
 // (DirectShow lists SplitCam's virtual camera first here), so an empty config
