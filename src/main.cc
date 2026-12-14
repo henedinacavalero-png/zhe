@@ -212,6 +212,15 @@ uint64_t ParamsDigest(const BeautyParams& p) {
     mixB(p.flipV);
     mixI(p.rotation);
     mixB(p.crop43);
+    mixB(p.crop43AutoCenter);
+    mixF(p.crop43Pan);
+    mixF(p.cropL);
+    mixF(p.cropR);
+    mixF(p.cropT);
+    mixF(p.cropB);
+    mixF(p.canvasScale);
+    mixF(p.canvasOffX);
+    mixF(p.canvasOffY);
     mixB(p.portrait916);
     mixB(p.portraitNative);
     mixS(p.stickerPath);
@@ -2130,7 +2139,7 @@ int RunRecordClip(int deviceIndex, const std::string& dir, int seconds, int ever
 int RunRenderClip(const std::string& root, const std::string& rootUtf8, const std::string& dir,
                   const std::string& scene, const std::string& tag, float smoothOverride,
                   float whiteOverride, float slimOverride, float eyeOverride,
-                  float noseOverride, float vFaceOverride, float narrowOverride) {
+                  float noseOverride, float vFaceOverride, float narrowOverride, bool realtime) {
     std::vector<std::string> files;
     {
         WIN32_FIND_DATAA fd;
@@ -2147,7 +2156,9 @@ int RunRenderClip(const std::string& root, const std::string& rootUtf8, const st
     }
     BeautyParams params;
     const std::string presetPath = rootUtf8 + "\\presets\\" + scene + ".json";
-    if (LoadUserPresetFile(presetPath, params)) {
+    if (scene == "@natural-portrait") {
+        ApplyNaturalPortrait(params);
+    } else if (LoadUserPresetFile(presetPath, params)) {
         printf("[render] params from scene '%s'\n", scene.c_str());
     } else {
         printf("[render] scene '%s' not found, using built-in defaults\n", scene.c_str());
@@ -2184,18 +2195,20 @@ int RunRenderClip(const std::string& root, const std::string& rootUtf8, const st
         tracker.Shutdown();
         return 2;
     }
+    eng.SetOfflinePortrait(!realtime);
     const std::string outDir = dir + "\\render_" + tag;
     CreateDirectoryA(outDir.c_str(), nullptr);
 
     int done = 0, faces = 0;
     uint64_t seq = 0;
     for (const auto& fn : files) {
+        const double start = NowMs();
         std::vector<uint8_t> img;
         int w = 0, h = 0, stride = 0;
         if (!LoadBmpBgra(dir + "\\" + fn, img, w, h, stride)) continue;
         tracker.Submit(img.data(), w, h, stride, ++seq);
-        tracker.WaitIdle();
-        const FaceLandmarks lm = tracker.Latest();
+        if (!realtime) tracker.WaitIdle();
+        const FaceLandmarks lm = realtime ? tracker.WaitLatest(seq, 14) : tracker.Latest();
         if (lm.valid) ++faces;
         eng.SetLandmarks(lm);
         Frame f;
@@ -2217,7 +2230,7 @@ int RunRenderClip(const std::string& root, const std::string& rootUtf8, const st
             beauty[i * 4 + 3] = 255;
         }
         const std::string idx = fn.substr(6, 4);  // "frame_0012.bmp" -> "0012"
-        SaveBmpBgra(outDir + "\\beauty_" + idx + ".bmp", beauty, ow, oh, ow * 4);
+        if (!SaveBmpBgra(outDir + "\\beauty_" + idx + ".bmp", beauty, ow, oh, ow * 4)) continue;
         // Half-size side-by-side: left raw, right beauty (2x2 box downsample).
         if (ow == w && oh == h) {
             const int hw = w / 2, hh = h / 2;
@@ -2236,17 +2249,86 @@ int RunRenderClip(const std::string& root, const std::string& rootUtf8, const st
             };
             down(img.data(), stride, 0);
             down(beauty.data(), ow * 4, hw);
-            SaveBmpBgra(outDir + "\\cmp_" + idx + ".bmp", cmp, hw * 2, hh, hw * 2 * 4);
+            if (!SaveBmpBgra(outDir + "\\cmp_" + idx + ".bmp", cmp, hw * 2, hh, hw * 2 * 4)) continue;
         }
         ++done;
+        if (realtime) {
+            const double wait = 1000.0 / 30.0 - (NowMs() - start);
+            if (wait > 0) precise::SleepMs(wait);
+        }
     }
     eng.Shutdown();
     tracker.Shutdown();
     printf("[render] %d/%d frames rendered, face found in %d -> %s\n", done, (int)files.size(),
            faces, outDir.c_str());
-    printf("RESULT: %s\n", done > 0 ? "PASS" : "FAIL");
+    const bool complete = done == (int)files.size();
+    printf("RESULT: %s\n", complete ? "PASS" : "FAIL");
     fflush(stdout);
-    return done > 0 ? 0 : 3;
+    return complete ? 0 : 3;
+}
+
+// Exercise real tracker, asynchronous retouch worker and full GPU chain on a
+// local BGRA fixture. No camera, sender, disk capture or GUI in timed section.
+int RunPortraitBench(const std::string& root, const std::string& imagePath, int seconds) {
+    Frame sample;
+    if (!LoadBmpBgra(imagePath, sample.data, sample.width, sample.height, sample.stride)) return 2;
+    FaceTracker tracker;
+    BeautyEngine engine;
+    std::string error;
+    if (!tracker.Init(root + "/models", error) || !engine.Init(root)) {
+        printf("[portrait] init failed: %s %s\n", error.c_str(), engine.LastError().c_str());
+        return 3;
+    }
+    BeautyParams look;
+    ApplyNaturalPortrait(look);
+    tracker.Submit(sample.data.data(),sample.width,sample.height,sample.stride,1);
+    tracker.WaitIdle();
+    const auto lm = tracker.Latest();
+    if (!lm.valid) { printf("[portrait] no face in input\n"); return 4; }
+    engine.SetLandmarks(lm);
+    BeautyParams clean;
+    if (!engine.Process(sample,clean) || !engine.Output()) return 5;
+    const size_t n = size_t(sample.width)*sample.height*4;
+    std::vector<uint8_t> baseline(engine.Output(),engine.Output()+n);
+    BeautyParams skin;
+    skin.white = 5.0f;
+    skin.smooth = 6.0f;
+    if (!engine.Process(sample,skin)) return 5;
+    size_t changed = 0;
+    for (size_t i=0; i<n; i+=4)
+        if (std::abs(int(engine.Output()[i+1])-baseline[i+1]) > 3) ++changed;
+    if (changed < 100) { printf("[portrait] skin pass not visible\n"); return 6; }
+    engine.SetLandmarks({});
+    if (!engine.Process(sample,skin) || std::memcmp(baseline.data(),engine.Output(),n) != 0) {
+        printf("[portrait] stale face correction after loss\n"); return 7;
+    }
+    const double warm = NowMs()+1200;
+    double begin = 0, memory = 0;
+    std::vector<double> times;
+    int faces = 0;
+    for (uint64_t seq=2; ; ++seq) {
+        const double t = NowMs();
+        if (!begin && t >= warm) { begin=t; memory=PrivateBytesMB(); }
+        if (begin && t-begin >= std::clamp(seconds,1,120)*1000.0) break;
+        tracker.Submit(sample.data.data(),sample.width,sample.height,sample.stride,seq);
+        const auto face = tracker.WaitLatest(seq,14);
+        engine.SetLandmarks(face);
+        if (!engine.Process(sample,look) || !engine.Output()) return 8;
+        if (begin) {
+            times.push_back(NowMs()-t);
+            if (face.valid) ++faces;
+        }
+        const double wait = 1000.0/30.0 - (NowMs()-t);
+        if (wait > 0) precise::SleepMs(wait);
+    }
+    const double span = NowMs()-begin;
+    if (times.empty()) return 9;
+    std::sort(times.begin(),times.end());
+    printf("[portrait] %dx%d frames=%d tracked=%d fps=%.2f p50=%.2fms p95=%.2fms max=%.2fms "
+           "private=%.1f->%.1fMB corrected_pixels=%zu\n",sample.width,sample.height,int(times.size()),faces,
+           1000.0*times.size()/span,times[times.size()/2],times[size_t(0.95*(times.size()-1))],
+           times.back(),memory,PrivateBytesMB(),changed);
+    return faces >= int(0.90*times.size()) ? 0 : 10;
 }
 
 int RunBeautyProbe(const std::string& root) {
@@ -2733,6 +2815,35 @@ int RunBeautyProbe(const std::string& root) {
                    cornerPx[0], cornerPx[1], cornerPx[2], midPx[0], midPx[1], midPx[2],
                    cOk ? "OK" : "FAIL");
         }
+        // True lossless 4:3 crop probe (16:9 -> 4:3, zero black bars, exact 4:3 width).
+        bool c43Ok = false;
+        {
+            Frame f169;
+            f169.Allocate(640, 360, PixelFormat::BGRA);
+            for (int y = 0; y < 360; ++y) {
+                for (int x = 0; x < 640; ++x) {
+                    uint8_t* q = f169.data.data() + ((size_t)y * 640 + x) * 4;
+                    q[0] = (uint8_t)(40 + (x * 180) / 640);
+                    q[1] = 120;
+                    q[2] = 160;
+                    q[3] = 255;
+                }
+            }
+            BeautyParams p43;
+            p43.autoColorAlign = false;
+            p43.crop43 = true;
+            p43.crop43AutoCenter = false;
+            p43.crop43Pan = 0.0f;
+            if (engine.Process(f169, p43) && engine.Output() &&
+                engine.OutputWidth() == 480 && engine.OutputHeight() == 360) {
+                const uint8_t* o = engine.Output();
+                const uint8_t* leftPx = o + ((size_t)180 * 480 + 2) * 4;
+                const uint8_t* rightPx = o + ((size_t)180 * 480 + 477) * 4;
+                c43Ok = (leftPx[0] > 30 && rightPx[0] > 30);
+            }
+            printf("true 4:3 crop    : 640x360 -> %dx%d -> %s\n",
+                   engine.OutputWidth(), engine.OutputHeight(), c43Ok ? "OK" : "FAIL");
+        }
         // v5.2 Douyin real-time GPU creative camera effects (Comic + Quad split-screen)
         bool vfxOk = false;
         {
@@ -2762,7 +2873,7 @@ int RunBeautyProbe(const std::string& root) {
             printf("douyin video fx  : comic=%.3f quad=%.3f vs orig=%.3f -> %s\n", dComic, dQuad,
                    detailOrig, vfxOk ? "OK" : "FAIL");
         }
-        animFxOk = aOk && cOk && vfxOk;
+        animFxOk = aOk && cOk && c43Ok && vfxOk;
     }
 
     // Verify new v5.0 GPU 16-bit dense displacement field face sculpt engine:
@@ -2805,7 +2916,7 @@ int RunBeautyProbe(const std::string& root) {
         setPt(336, 0.54f, 0.37f); setPt(334, 0.58f, 0.35f); setPt(300, 0.62f, 0.37f);
 
         engine.SetLandmarks(flm);
-        // Also smoke-test v5.2 Makeup Engine v2 (9-layer GPU shader) with the same frontal face.
+        // Verify the material composite on a synthetic face.
         bool makeupV2Ok = false;
         {
             BeautyParams mp;
@@ -2815,7 +2926,7 @@ int RunBeautyProbe(const std::string& root) {
                 const double dMk = DetailEnergy(engine.Output(), engine.OutputWidth(),
                                                 engine.OutputHeight(), engine.OutputWidth() * 4);
                 makeupV2Ok = (dMk > 0.0 && fabs(dMk - detailOrig) > 0.01);
-                printf("makeup v2 gpu    : detail %.3f vs orig %.3f -> %s\n", dMk, detailOrig,
+                printf("UV makeup        : detail %.3f vs orig %.3f -> %s\n", dMk, detailOrig,
                        makeupV2Ok ? "OK" : "FAIL");
             }
         }
@@ -2847,8 +2958,163 @@ int RunBeautyProbe(const std::string& root) {
         engine.SetLandmarks(FaceLandmarks{});
     }
 
+    // Face-gated skin and sculpt controls on a canonical 468-point face. The
+    // chart above has no face, so it cannot exercise them.
+    bool faceSkinOk = true, faceWarpOk = true;
+    {
+        static constexpr float kProbeFace[] = {
+#include "beauty/probe_face.inc"
+        };
+        FaceLandmarks face;
+        face.valid = true;
+        face.weight = 1.0f;
+        float x0 = 1, x1 = 0, y0 = 1, y1 = 0;
+        for (int i = 0; i < FaceLandmarks::kCount; ++i) {
+            face.pts[2 * i] = kProbeFace[2 * i];
+            face.pts[2 * i + 1] = kProbeFace[2 * i + 1];
+            x0 = std::min(x0, kProbeFace[2 * i]); x1 = std::max(x1, kProbeFace[2 * i]);
+            y0 = std::min(y0, kProbeFace[2 * i + 1]); y1 = std::max(y1, kProbeFace[2 * i + 1]);
+        }
+        face.boxX = x0; face.boxY = y0; face.boxW = x1 - x0; face.boxH = y1 - y0;
+        // Noisy skin over a grey surround, plus a darker blemish on each cheek.
+        Frame skin;
+        skin.Allocate(W, H, PixelFormat::BGRA);
+        uint32_t seed = 12345;
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                uint8_t* p = skin.data.data() + (size_t)y * skin.stride + (size_t)x * 4;
+                seed = seed * 1664525u + 1013904223u;
+                const int n = int((seed >> 24) % 23) - 11;
+                const float u = (x + 0.5f) / W, v = (y + 0.5f) / H;
+                const float e = ((u - 0.5f) / 0.15f) * ((u - 0.5f) / 0.15f) +
+                                ((v - 0.52f) / 0.25f) * ((v - 0.52f) / 0.25f);
+                int r = 128, g = 128, b = 128;
+                if (e < 1.0f) {
+                    r = 196; g = 150; b = 128;
+                    for (float bx : {0.40f, 0.60f}) {
+                        const float d = std::hypot((u - bx) * W, (v - 0.56f) * H);
+                        if (d < 7.0f) { r -= 36; g -= 34; b -= 26; }
+                    }
+                }
+                p[2] = (uint8_t)std::clamp(r + n, 0, 255);
+                p[1] = (uint8_t)std::clamp(g + n, 0, 255);
+                p[0] = (uint8_t)std::clamp(b + n, 0, 255);
+                p[3] = 255;
+            }
+        }
+        // ROI over both cheeks, below the eyes and above the mouth.
+        const int rx0 = int(W * 0.38f), rx1 = int(W * 0.62f), ry0 = int(H * 0.52f), ry1 = int(H * 0.60f);
+        struct Stat { double luma = 0, red = 0, noise = 0, moved = 0; };
+        std::vector<uint8_t> neutral;
+        auto run = [&](const BeautyParams& bp, Stat& s) {
+            engine.SetLandmarks(face);
+            if (!engine.Process(skin, bp) || !engine.Output()) return false;
+            const uint8_t* o = engine.Output();
+            const int ow = engine.OutputWidth();
+            double n = 0;
+            for (int y = ry0; y < ry1; ++y) {
+                for (int x = rx0; x < rx1; ++x) {
+                    const uint8_t* q = o + ((size_t)y * ow + x) * 4;
+                    const uint8_t* r = o + ((size_t)y * ow + x + 1) * 4;
+                    s.luma += 0.299 * q[0] + 0.587 * q[1] + 0.114 * q[2];
+                    s.red += q[0] - q[1];
+                    s.noise += std::abs(int(q[1]) - int(r[1]));
+                    ++n;
+                }
+            }
+            s.luma /= n; s.red /= n; s.noise /= n;
+            if (!neutral.empty()) {
+                size_t changed = 0;
+                for (size_t i = 0; i < neutral.size(); i += 4)
+                    if (std::abs(int(o[i + 1]) - int(neutral[i + 1])) > 8) ++changed;
+                s.moved = 100.0 * changed / (neutral.size() / 4);
+            } else {
+                neutral.assign(o, o + size_t(ow) * engine.OutputHeight() * 4);
+            }
+            return true;
+        };
+        BeautyParams off;
+        off.autoColorAlign = false;
+        Stat base;
+        faceSkinOk = run(off, base);
+        printf("\n=========== face controls (canonical 468 mesh, cheek ROI) ===========\n");
+        printf("%-18s %8s %8s %8s %9s\n", "case", "luma", "R-G", "grain", "moved%");
+        printf("%-18s %8.1f %8.1f %8.2f %9s\n", "off", base.luma, base.red, base.noise, "-");
+        struct SkinCase { const char* name; float smooth, texture, white, ruddy, light; };
+        const SkinCase skinCases[] = {
+            {"smooth5", 5, 6, 0, 0, 0},    {"smooth10", 10, 6, 0, 0, 0},
+            {"smooth10+keep0", 10, 0, 0, 0, 0}, {"smooth10+keep10", 10, 10, 0, 0, 0},
+            {"white5", 0, 6, 5, 0, 0},     {"white10", 0, 6, 10, 0, 0},
+            {"ruddy5", 0, 6, 0, 5, 0},     {"ruddy10", 0, 6, 0, 10, 0},
+            {"facelight10", 0, 6, 0, 0, 10},
+        };
+        std::map<std::string, Stat> got;
+        for (const auto& c : skinCases) {
+            BeautyParams bp = off;
+            bp.smooth = c.smooth; bp.skinTexture = c.texture; bp.white = c.white;
+            bp.ruddy = c.ruddy; bp.faceLight = c.light;
+            Stat s;
+            faceSkinOk = run(bp, s) && faceSkinOk;
+            got[c.name] = s;
+            printf("%-18s %8.1f %8.1f %8.2f %9.1f\n", c.name, s.luma, s.red, s.noise, s.moved);
+        }
+        // Visible, monotonic and separable: these are the acceptance thresholds.
+        auto need = [&](const char* what, bool ok) {
+            printf("  %-44s %s\n", what, ok ? "OK" : "FAIL");
+            faceSkinOk = faceSkinOk && ok;
+        };
+        need("smooth5 removes >=35% grain", got["smooth5"].noise < 0.65 * base.noise);
+        need("smooth10 stronger than smooth5", got["smooth10"].noise < got["smooth5"].noise);
+        need("texture keep 10 restores >=2x grain of keep 0",
+             got["smooth10+keep10"].noise > 2.0 * got["smooth10+keep0"].noise);
+        need("white5 lifts cheek >=6 levels", got["white5"].luma > base.luma + 6.0);
+        need("white10 lifts cheek >=12 levels", got["white10"].luma > base.luma + 12.0);
+        need("ruddy5 adds >=4 R-G", got["ruddy5"].red > base.red + 4.0);
+        need("ruddy10 adds >=8 R-G", got["ruddy10"].red > base.red + 8.0);
+        need("facelight10 lifts cheek >=8 levels", got["facelight10"].luma > base.luma + 8.0);
+
+        struct WarpCase { const char* name; float FaceWarpParams::*field; float value; float slim = 0, eye = 0, chin = 0; };
+        const WarpCase warpCases[] = {
+            {"slimFace50", nullptr, 0, 5.0f},           {"slimFace100", nullptr, 0, 10.0f},
+            {"bigEye50", nullptr, 0, 0, 5.0f},          {"headShrink70", &FaceWarpParams::headShrink, 0.7f},
+            {"crownHeight59", &FaceWarpParams::crownHeight, 0.59f},
+            {"midFace60", &FaceWarpParams::midFace, 0.6f}, {"philtrum50", &FaceWarpParams::philtrum, 0.5f},
+            {"vFace50", &FaceWarpParams::vFace, 0.5f},   {"cheekbone40", &FaceWarpParams::cheekbone, 0.4f},
+            {"jawbone50", &FaceWarpParams::jawbone, 0.5f}, {"chin40", nullptr, 0, 0, 0, 2.0f},
+        };
+        printf("%-18s %10s %10s\n", "sculpt", "maxPx", "moved%");
+        for (const auto& c : warpCases) {
+            BeautyParams bp = off;
+            bp.slimFace = c.slim;
+            bp.bigEye = c.eye;
+            bp.chin = c.chin;
+            if (c.field) bp.sculpt.*c.field = c.value;
+            engine.SetLandmarks(face);
+            if (!engine.Process(skin, bp) || !engine.Output()) { faceWarpOk = false; continue; }
+            // Largest shift in the uploaded displacement field, in output pixels.
+            const double maxPx = engine.SculptShiftPx();
+            size_t changed = 0;
+            const uint8_t* o = engine.Output();
+            for (size_t i = 0; i < neutral.size(); i += 4)
+                if (std::abs(int(o[i + 1]) - int(neutral[i + 1])) > 8) ++changed;
+            const double pct = 100.0 * changed / (neutral.size() / 4);
+            // The probe face is ~170px wide: 1.5 px here is ~4 px on a 400px 1080p face.
+            // Eyes are small, so big eye is judged as a share of eye width: a 6%
+            // shift at each corner makes the eye ~12% larger.
+            const double eyePx = std::hypot((face.pts[2 * 133] - face.pts[2 * 33]) * W,
+                                            (face.pts[2 * 133 + 1] - face.pts[2 * 33 + 1]) * H);
+            const bool ok = c.eye > 0 ? maxPx >= 0.06 * eyePx : maxPx >= 1.5;
+            if (c.eye > 0) printf("  (eye width %.1f px, shift %.0f%%)\n", eyePx, 100.0 * maxPx / eyePx);
+            faceWarpOk = faceWarpOk && ok;
+            printf("%-18s %10.2f %10.2f  %s\n", c.name, maxPx, pct, ok ? "OK" : "FAIL");
+        }
+        engine.SetLandmarks(FaceLandmarks{});
+        printf("face skin controls: %s   face sculpt controls: %s\n", faceSkinOk ? "OK" : "FAIL",
+               faceWarpOk ? "OK" : "FAIL");
+    }
+
     // Smart auto-color alignment removed from UI/engine; skip legacy autoAlign check.
-    animFxOk = animFxOk && denseWarpOk;
+    animFxOk = animFxOk && denseWarpOk && faceSkinOk && faceWarpOk;
     const bool bypassOk = (detailBypass > 0 && detailOrig > 0 && fabs(detailBypass - detailOrig) < 0.001);
     if (detailBypass > 0 && detailOrig > 0) {
         printf("bypass           : detail %.3f vs original %.3f (delta %.4f)\n", detailBypass,
@@ -3024,6 +3290,8 @@ int RunConfigProbe(const std::string& root) {
     a.beauty.flipV = true;
     a.beauty.rotation = 2;
     a.beauty.crop43 = true;
+    a.beauty.crop43AutoCenter = false;
+    a.beauty.crop43Pan = 0.35f;
     a.beauty.portrait916 = true;
     a.beauty.portraitNative = false;
     a.beauty.animStyle = 3;
@@ -3148,6 +3416,8 @@ int RunConfigProbe(const std::string& root) {
               fabs(b.beauty.panX - a.beauty.panX) < 0.01f &&
               fabs(b.beauty.panY - a.beauty.panY) < 0.01f && b.beauty.flipV == a.beauty.flipV &&
               b.beauty.rotation == a.beauty.rotation && b.beauty.crop43 == a.beauty.crop43 &&
+              b.beauty.crop43AutoCenter == a.beauty.crop43AutoCenter &&
+              fabs(b.beauty.crop43Pan - a.beauty.crop43Pan) < 0.01f &&
               b.beauty.portrait916 == a.beauty.portrait916 &&
               b.beauty.portraitNative == a.beauty.portraitNative);
     check("anim/fx/expr/sticker",
@@ -3226,6 +3496,25 @@ int RunConfigProbe(const std::string& root) {
                         fabs(loadedP.forehead - a.beauty.forehead) < 0.01f;
         if (sv) DeleteUserPresetFile(savedPath);
         check("utf8 user preset '场景1'", sv && foundName && ld);
+
+        BeautyParams portrait;
+        portrait.chromaEnabled = true;
+        portrait.canvasScale = 0.75f;
+        portrait.sculpt.headShrink = 0.4f;
+        ApplyNaturalPortrait(portrait);
+        std::string camera;
+        const bool saved = SaveUserPreset(pDir, "自然上镜", portrait, savedPath, perr, "Camera A");
+        check("natural portrait + unchanged framing", saved &&
+              LoadUserPresetFile(savedPath, loadedP, &camera) && camera == "Camera A" &&
+              loadedP.chromaEnabled && fabs(loadedP.canvasScale - 0.75f) < 0.001f &&
+              loadedP.toneStyle == portrait.toneStyle && fabs(loadedP.smooth - portrait.smooth) < 0.01f &&
+              loadedP.sculpt.glassesProtect == portrait.sculpt.glassesProtect &&
+              fabs(loadedP.sculpt.headShrink - portrait.sculpt.headShrink) < 0.001f &&
+              fabs(loadedP.sculpt.vFace - portrait.sculpt.vFace) < 0.001f &&
+              fabs(loadedP.sculpt.noseTip - portrait.sculpt.noseTip) < 0.001f &&
+              fabs(loadedP.bigEye - portrait.bigEye) < 0.01f && loadedP.eyeshadowColor == portrait.eyeshadowColor &&
+              fabs(loadedP.lipstick - portrait.lipstick) < 0.01f);
+        if (saved) DeleteUserPresetFile(savedPath);
     }
     printf("[cfgprobe] preset lookup of saved values     : %s\n", PresetKey(matched));
     printf("[cfgprobe] file                              : %s\n", path.c_str());
@@ -3713,7 +4002,7 @@ int main(int argc, char** argv) {
     CaptureFormat argCapFormat = CaptureFormat::Auto;
     ColorSpace argColorSpace = ColorSpace::Auto;
     ColorRange argColorRange = ColorRange::Default;
-    bool beautyProbe = false;
+    bool beautyProbe = false, portraitBench = false;
     bool configProbe = false;
     bool pushOverrideSet = false;
     bool minimizedOverride = false;
@@ -3723,6 +4012,7 @@ int main(int argc, char** argv) {
     float clipSlim = -1.0f, clipEye = -1.0f, clipNose = -1.0f, clipVFace = -1.0f,
           clipNarrow = -1.0f;
     int clipEvery = 3;
+    bool clipRealtime = false;
     int seconds = 10;
     int argDevice = -1;
     int argWidth = 0, argHeight = 0;
@@ -3745,6 +4035,8 @@ int main(int argc, char** argv) {
             verifyEffects = true;
         } else if (strcmp(a, "--hw-panel") == 0) {
             hwPanel = true;
+        } else if (strcmp(a, "--portrait-bench") == 0) {
+            portraitBench = true;
         } else if (strcmp(a, "--beauty-probe") == 0) {
             beautyProbe = true;
         } else if (strcmp(a, "--matte-probe") == 0) {
@@ -3804,8 +4096,21 @@ int main(int argc, char** argv) {
             recordClipDir = a + 14;
         } else if (strncmp(a, "--render-clip=", 14) == 0) {
             renderClipDir = a + 14;
+        } else if (strcmp(a, "--clip-realtime") == 0) {
+            clipRealtime = true;
         } else if (strncmp(a, "--scene=", 8) == 0) {
-            clipScene = a + 8;
+            // Scene files use UTF-8 names, whereas CRT argv uses the system code page.
+            int count = 0;
+            auto args = CommandLineToArgvW(GetCommandLineW(), &count);
+            if (args && i < count && wcsncmp(args[i], L"--scene=", 8) == 0) {
+                const wchar_t* name = args[i] + 8;
+                const int len = (int)wcslen(name);
+                clipScene.resize(WideCharToMultiByte(CP_UTF8, 0, name, len, nullptr, 0, nullptr, nullptr));
+                WideCharToMultiByte(CP_UTF8, 0, name, len, clipScene.data(), (int)clipScene.size(), nullptr, nullptr);
+            } else {
+                clipScene = a + 8;
+            }
+            if (args) LocalFree(args);
         } else if (strncmp(a, "--slim=", 7) == 0) {
             clipSlim = (float)atof(a + 7);
         } else if (strncmp(a, "--eye=", 6) == 0) {
@@ -3906,6 +4211,7 @@ int main(int argc, char** argv) {
     if (captureCheck) return RunCaptureCheck(deviceIndex, seconds > 0 ? seconds : 5);
     if (dshowRaw) return DShowRawProbe(deviceIndex, seconds > 0 ? seconds : 4);
 
+    if (portraitBench) return RunPortraitBench(root, faceImage, seconds);
     if (beautyProbe) return RunBeautyProbe(root);
     if (!recordClipDir.empty()) {
         SetConsoleOutputCP(CP_UTF8);
@@ -3918,7 +4224,7 @@ int main(int argc, char** argv) {
         return RunRenderClip(root, rootUtf8, renderClipDir, clipScene, clipTag,
                              argSmooth ? argParams.smooth : -1.0f,
                              argWhite ? argParams.white : -1.0f,
-                             clipSlim, clipEye, clipNose, clipVFace, clipNarrow);
+                             clipSlim, clipEye, clipNose, clipVFace, clipNarrow, clipRealtime);
     }
     if (matteProbe && !faceImage.empty()) return RunMatteImageProbe(root, faceImage);
     if (engineColorProbe) return RunEngineColorProbe(root);
@@ -4049,12 +4355,22 @@ int main(int argc, char** argv) {
         }
     }
 
+    auto computeSinkDims = [](int baseW, int baseH, bool crop43, bool portrait, int& outW, int& outH) {
+        int w = (baseW > 0) ? baseW : 1920;
+        int h = (baseH > 0) ? baseH : 1080;
+        if (crop43 && w * 3 > h * 4) {
+            w = std::max(4, ((h * 4) / 3) & ~3);
+        }
+        if (portrait) std::swap(w, h);
+        outW = w;
+        outH = h;
+    };
+
     SoftcamSink sink;
-    int sinkW = (autoOpenForSnapshot && capture.Width() > 0) ? capture.Width()
-                                                             : (cfg.width > 0 ? cfg.width : 1920);
-    int sinkH = (autoOpenForSnapshot && capture.Height() > 0) ? capture.Height()
-                                                              : (cfg.height > 0 ? cfg.height : 1080);
-    if (cfg.portraitOutput) std::swap(sinkW, sinkH);
+    int sinkW = 0, sinkH = 0;
+    computeSinkDims((autoOpenForSnapshot && capture.Width() > 0) ? capture.Width() : cfg.width,
+                    (autoOpenForSnapshot && capture.Height() > 0) ? capture.Height() : cfg.height,
+                    cfg.beauty.crop43, cfg.portraitOutput, sinkW, sinkH);
     int sinkFps = autoOpenForSnapshot ? EffectiveFps(capture, cfg.fps)
                                       : (cfg.fps > 0 ? cfg.fps : 30);
     // Always enable virtual camera streaming by default on launch
@@ -4179,6 +4495,24 @@ int main(int argc, char** argv) {
     bool startupAutoAttachPending = (startupAutoAttachIdx >= 0);
     int startupPumpCount = 0;
 
+    // If loaded scene preset ("场景1") has a different 4:3 framing than config.json,
+    // align Softcam immediately at startup while no receiver is connected yet.
+    if (pushEnabled && sink.Running() && !sink.IsConnected()) {
+        int wantW = 0, wantH = 0;
+        computeSinkDims(cfg.width, cfg.height, ui.params.crop43, ui.portraitOutput, wantW, wantH);
+        if (sink.Width() != wantW || sink.Height() != wantH) {
+            sink.Stop();
+            std::string rerr;
+            if (sink.Start(wantW, wantH, sinkFps, rerr)) {
+                Logf("[PUSH] aligned startup virtual camera to %dx%d (scene 4:3=%d)", wantW, wantH,
+                     ui.params.crop43 ? 1 : 0);
+            } else {
+                pushEnabled = false;
+                ui.pushEnabled = false;
+            }
+        }
+    }
+
     PopupPreviewWindow popupWin;
     double nextPopupMs = 0.0;
 
@@ -4193,9 +4527,8 @@ int main(int argc, char** argv) {
     int standbyW = 0, standbyH = 0;
     double nextStandbyPushMs = 0.0;
     auto pushStandbyToOutputs = [&]() {
-        int w = cfg.width > 0 ? cfg.width : 1920;
-        int h = cfg.height > 0 ? cfg.height : 1080;
-        if (ui.portraitOutput) std::swap(w, h);
+        int w = 0, h = 0;
+        computeSinkDims(cfg.width, cfg.height, ui.params.crop43, ui.portraitOutput, w, h);
         if (standbyW != w || standbyH != h || standbyRgba.size() != (size_t)w * h * 4) {
             standbyW = w;
             standbyH = h;
@@ -5101,7 +5434,9 @@ int main(int argc, char** argv) {
             const bool needExpr = !bp0.muteExpr && !bp0.stickerPath.empty();
             // Skin smoothing / whitening are face-gated (FreqSkinFilter), so the
             // tracker must run whenever either is on.
-            const bool needSkinGate = !bp0.muteSkin && (bp0.smooth > 0.01f || bp0.white > 0.01f);
+            const bool needSkinGate =
+                (!bp0.muteSkin && (bp0.smooth > 0.01f || bp0.white > 0.01f || bp0.ruddy > 0.01f)) ||
+                (!bp0.muteFilter && bp0.faceLight > 0.01f);
             const bool needFace =
                 needWarp || needSkinFace || needMakeup || needExpr || needSkinGate;
             if (needFace) {
@@ -5383,7 +5718,49 @@ int main(int argc, char** argv) {
             const int pw = !showVideo ? 0 : (haveSplit ? splitW : engine.OutputWidth());
             const int ph = !showVideo ? 0 : (haveSplit ? splitH : engine.OutputHeight());
             const bool wasPortrait = ui.portraitOutput;
+            const bool wasCrop43 = ui.params.crop43;
             window.Pump(ui, pBeauty, pw, ph, pRaw);
+            if (ui.params.crop43 != wasCrop43) {
+                if (ui.params.crop43) {
+                    // Turning on true 4:3 clears free-crop so 1440x1080 takes effect immediately.
+                    ui.cropMode = false;
+                    ui.params.cropL = ui.params.cropR = ui.params.cropT = ui.params.cropB = 0.0f;
+                    ui.params.canvasScale = 1.0f;
+                    ui.params.canvasOffX = ui.params.canvasOffY = 0.0f;
+                }
+                int wantW = 0, wantH = 0;
+                computeSinkDims((ui.cameraAdded && capture.Width() > 0) ? capture.Width() : cfg.width,
+                                (ui.cameraAdded && capture.Height() > 0) ? capture.Height() : cfg.height,
+                                ui.params.crop43, ui.portraitOutput, wantW, wantH);
+                if (pushEnabled && sink.Running() &&
+                    (sink.Width() != wantW || sink.Height() != wantH)) {
+                    if (!sink.IsConnected()) {
+                        // Safe to renegotiate virtual camera format immediately when no receiver is connected.
+                        const int targetFps = ui.cameraAdded ? EffectiveFps(capture, cfg.fps)
+                                                             : (cfg.fps > 0 ? cfg.fps : 30);
+                        sink.Stop();
+                        std::string rerr;
+                        if (sink.Start(wantW, wantH, targetFps, rerr)) {
+                            Logf("[PUSH] renegotiated virtual camera to %dx%d (%s)", wantW, wantH,
+                                 ui.params.crop43 ? "4:3" : "16:9");
+                            ui.toastText = ui.params.crop43
+                                               ? "已切换真 4:3 无黑边输出（1440×1080）"
+                                               : "已恢复 16:9 原比例输出（1920×1080）";
+                            ui.toastUntilMs = NowMs() + 2600.0;
+                        } else {
+                            pushEnabled = false;
+                            ui.pushEnabled = false;
+                            Logf("[PUSH] renegotiate %dx%d failed: %s", wantW, wantH, rerr.c_str());
+                        }
+                    } else {
+                        ui.toastText = ui.params.crop43
+                                           ? "已切换真 4:3：如接收端仍有黑边，在直播软件重开一次摄像头即可满屏"
+                                           : "已切换 16:9：如接收端比例未更新，在直播软件重开一次摄像头即可";
+                        ui.toastUntilMs = NowMs() + 3600.0;
+                    }
+                }
+                if (!ui.cameraAdded) pushStandbyToOutputs();
+            }
             if (ui.portraitOutput != wasPortrait) {
                 engine.SetPortraitOutput(ui.portraitOutput);
                 AppConfig updated = cfg;
@@ -5410,13 +5787,10 @@ int main(int argc, char** argv) {
         //                repeating the last frame forever
         if (ui.pushEnabled != pushEnabled) {
             if (ui.pushEnabled) {
-                int targetW = (ui.cameraAdded && capture.Width() > 0)
-                                        ? capture.Width()
-                                        : (cfg.width > 0 ? cfg.width : 1920);
-                int targetH = (ui.cameraAdded && capture.Height() > 0)
-                                        ? capture.Height()
-                                        : (cfg.height > 0 ? cfg.height : 1080);
-                if (ui.portraitOutput) std::swap(targetW, targetH);
+                int targetW = 0, targetH = 0;
+                computeSinkDims((ui.cameraAdded && capture.Width() > 0) ? capture.Width() : cfg.width,
+                                (ui.cameraAdded && capture.Height() > 0) ? capture.Height() : cfg.height,
+                                ui.params.crop43, ui.portraitOutput, targetW, targetH);
                 const int targetFps = ui.cameraAdded ? EffectiveFps(capture, cfg.fps)
                                                      : (cfg.fps > 0 ? cfg.fps : 30);
                 std::string perr;

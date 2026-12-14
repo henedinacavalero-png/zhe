@@ -52,6 +52,9 @@ copy /y "%APP%\models\face_detection_yunet_2023mar.onnx"     "%DIST%\models\" >n
 copy /y "%APP%\models\face_landmark_468.onnx"               "%DIST%\models\" >nul || goto :failcopy
 copy /y "%APP%\models\selfie_segmentation_landscape.onnx"   "%DIST%\models\" >nul || goto :failcopy
 copy /y "%APP%\models\rvm_mobilenetv3_fp32.onnx"            "%DIST%\models\" >nul || goto :failcopy
+for %%F in (skin_retouch_160.onnx ModelScope-NOTICE.txt Apache-2.0.txt) do (
+    copy /y "%APP%\models\%%F" "%DIST%\models\" >nul || goto :failcopy
+)
 xcopy /y /q "%APP%\res\*" "%DIST%\res\" >nul || goto :failcopy
 if exist "%ROOT%\luts" (
     if not exist "%DIST%\luts" md "%DIST%\luts"

@@ -68,13 +68,13 @@ const char* kTransformFragmentShader = R"(
                  (outUv - dstMin) / dstSize * vec2(srcW, srcH);
         }
 
-        // 4:3 broadcast framing inside a 16:9 canvas (legacy, only when no
-        // free crop is active — the two framings are mutually exclusive).
-        if (frameIdentity && crop43 > 0.5) {
-            if (outUv.x < 0.125 || outUv.x > 0.875) {
-                gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
-                return;
-            }
+        // Note: 4:3 classroom framing is now performed as a true lossless
+        // resolution crop (e.g. 1920x1080 -> 1440x1080) in BeautyEngine::Process
+        // so downstream apps receive clean 4:3 frames with zero black bars.
+        // Keep the `crop43` uniform reference intact for GLSL compatibility.
+        if (crop43 < -999.0) {
+            gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+            return;
         }
 
         // Fast exact identity passthrough when no transform is active.

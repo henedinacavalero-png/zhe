@@ -17,7 +17,7 @@
 const char* ToneStyleNameZh(int index) {
     static const char* const kNames[kToneStyleCount] = {
         "原色",     "清透冷白", "暖光粉嫩", "高级质感", "奶油柔肌",
-        "日系通透", "元气蜜桃", "法式冷调", "复古胶片", "清晰课堂",
+        "日系通透", "元气蜜桃", "法式冷调", "复古胶片", "清晰课堂", "自然上镜",
     };
     if (index < 0 || index >= kToneStyleCount) return kNames[0];
     return kNames[index];
@@ -47,6 +47,7 @@ const char* kColorEffectFragmentShader = R"(
     uniform float tint;
     uniform int toneStyle;
     uniform float toneStrength;
+    uniform float sceneLight;
     uniform float lutStrength;
     uniform float lutSize;
     uniform float exposure;
@@ -163,6 +164,17 @@ const char* kColorEffectFragmentShader = R"(
             float gl = dot(g, vec3(0.299, 0.587, 0.114));
             g = mix(vec3(gl), g, 0.88);
             g *= (1.0 - edge * 0.28);
+        } else if (toneStyle == 10) {
+            // A soft toe for backlit rooms, anchored black, and a shoulder that
+            // doesn't bleach a whiteboard or push already-lit skin into clipping.
+            float dark = 1.0 - smoothstep(0.23,0.58,sceneLight);
+            float toe = smoothstep(0.02,0.18,l);
+            float lift = (0.018+0.067*dark)*toe*(1.0-l)*(1.0-l);
+            float curve = l + lift + (l-0.46)*0.18*mid - 0.11*hi*mid;
+            float sat = max(c.r,max(c.g,c.b))-min(c.r,min(c.g,c.b));
+            float vibranceGain = 1.0+0.095*(1.0-smoothstep(0.12,0.54,sat));
+            g = vec3(curve)+(c-vec3(l))*vibranceGain;
+            g += vec3(0.005,0.002,-0.004)*mid + vec3(-0.004,0.001,0.010)*toe*sh;
         } else {
             // 9 清晰课堂: crisp high-clarity studio dehaze + bright neutral skin + anti-glare highlights
             g = (c - vec3(0.46)) * 1.24 + vec3(0.50);
@@ -214,8 +226,13 @@ const char* kColorEffectFragmentShader = R"(
             vec3 hp = base - avg;
             float hpMag = abs(dot(hp, vec3(0.299, 0.587, 0.114)));
             float coring = smoothstep(0.008, 0.032, hpMag);
-            vec3 boost = clamp(hp, vec3(-0.20), vec3(0.20)) * (sharpen * 1.85 * coring);
-            base = clamp(base + boost, 0.0, 1.0);
+            // Sharpen luminance, not coloured sensor noise. Fade out deep shadows
+            // and avoid harsh overshoot along high-contrast outlines.
+            float y = dot(base, vec3(0.299, 0.587, 0.114));
+            float detail = dot(hp, vec3(0.299, 0.587, 0.114));
+            float gain = sharpen * 1.64 * coring * smoothstep(0.035, 0.26, y);
+            gain *= 1.0 - 0.64*smoothstep(0.115, 0.33, hpMag);
+            base = clamp(base + vec3(clamp(detail, -0.12, 0.12)*gain), 0.0, 1.0);
         }
 
         // ---- 0. skin-weighted ruddy (matches legacy CPU ApplyRuddy math) ----
@@ -277,7 +294,7 @@ const char* kColorEffectFragmentShader = R"(
         // ---- 3b. virtual ring-light face fill ----
         if (faceLight > 0.001) {
             vec2 d = (textureCoordinate - vec2(0.50, 0.45)) * vec2(1.15, 1.45);
-            float radial = smoothstep(0.85, 0.0, length(d));
+            float radial = 1.0 - smoothstep(0.0, 0.85, length(d));
             float l = dot(c, vec3(0.299, 0.587, 0.114));
             // Protect pure highlights and deep black hair from washing out.
             float toneMask = smoothstep(0.03, 0.25, l) * (1.0 - l * 0.65);
@@ -484,7 +501,7 @@ void ColorEffectFilter::SetGrade(const ColorGradeParams& g) {
                          Diff(g.softGlow, grade_.softGlow) || Diff(g.contrast, grade_.contrast) ||
                          Diff(g.vibrance, grade_.vibrance) || Diff(g.warmth, grade_.warmth) ||
                          Diff(g.tint, grade_.tint) || g.toneStyle != grade_.toneStyle ||
-                         Diff(g.toneStrength, grade_.toneStrength) ||
+                         Diff(g.toneStrength, grade_.toneStrength) || Diff(g.sceneLight, grade_.sceneLight) ||
                          Diff(g.lutStrength, grade_.lutStrength) ||
                          g.autoAlign != grade_.autoAlign || Diff(g.autoWbR, grade_.autoWbR) ||
                          Diff(g.autoWbG, grade_.autoWbG) || Diff(g.autoWbB, grade_.autoWbB) ||
@@ -508,6 +525,7 @@ void ColorEffectFilter::SetGrade(const ColorGradeParams& g) {
         p->SetUniformValue("tint", grade_.tint);
         p->SetUniformValue("toneStyle", grade_.toneStyle);
         p->SetUniformValue("toneStrength", grade_.toneStrength);
+        p->SetUniformValue("sceneLight", grade_.sceneLight);
         p->SetUniformValue("lutStrength", grade_.lutStrength);
         p->SetUniformValue("lutSize", lutSize_);
         p->SetUniformValue("autoAlignOn", grade_.autoAlign ? 1.0f : 0.0f);

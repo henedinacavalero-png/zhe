@@ -39,6 +39,8 @@ public:
     bool IsConnected() const;
     const SoftcamStats& Stats() const { return stats_; }
     bool Running() const { return running_.load(); }
+    int Width() const { return width_; }
+    int Height() const { return height_; }
 
 private:
     void ThreadMain();

@@ -46,6 +46,7 @@ Preset PresetFromKey(const std::string& key);  // unknown -> Custom
 void ApplyPreset(Preset p, BeautyParams& params);
 // Restrained, unisex everyday light-beauty baseline (used on initial 场景1 & "恢复推荐" button).
 void ApplyRecommendedBeauty(BeautyParams& params);
+void ApplyNaturalPortrait(BeautyParams& params);
 // Reverse lookup: which preset do these values correspond to (Custom if none)?
 Preset MatchPreset(const BeautyParams& params);
 

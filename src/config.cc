@@ -474,42 +474,64 @@ Preset PresetFromKey(const std::string& key) {
 // Clean smooth skin with high micro-texture retention, subtle brightening/ruddy,
 // gentle under-eye lift, very restrained slimFace/bigEye + glasses protection ON,
 // zero makeup / zero filter tint / zero stickers.
+// The user's tuned everyday look (场景1, 2026-12-14). Sets every look field,
+// so applying it never leaves stale makeup, sculpt or filter values behind.
+// Camera, framing, matting and mirror are left alone.
 void ApplyRecommendedBeauty(BeautyParams& params) {
-    params.smooth = 5.50f;
-    params.skinTexture = 6.94f;
-    params.white = 6.89f;
-    params.sharpen = 3.18f;
-    params.ruddy = 1.09f;
-    params.darkCircle = 2.50f;
-    params.nasolabial = 1.50f;
-    params.slimFace = 5.43f;
-    params.bigEye = 10.00f;
-    params.chin = 0.03f;
-    params.noseSlim = 5.08f;
+    params.smooth = 2.95f;
+    params.skinTexture = 4.42f;
+    params.white = 4.57f;
+    params.brightness = 0.0f;
+    params.sharpen = 2.50f;
+    params.ruddy = 1.36f;
+    params.darkCircle = 0.0f;
+    params.nasolabial = 0.0f;
+    params.slimFace = 3.13f;
+    params.bigEye = 6.31f;
+    params.chin = -1.16f;
+    params.noseSlim = 7.35f;
     params.smile = 0.0f;
     params.forehead = -0.20f;
     params.sculpt = FaceWarpParams{};
-    params.sculpt.slimFace = 0.543f;
-    params.sculpt.bigEye = 1.000f;
-    params.sculpt.chin = 0.006f;
-    params.sculpt.noseSlim = 0.508f;
-    params.sculpt.forehead = -0.040f;
-    params.sculpt.headShrink = 0.323f;
-    params.sculpt.crownHeight = 0.030f;
-    params.sculpt.midFace = -0.116f;
-    params.sculpt.philtrum = -0.091f;
-    params.sculpt.vFace = 0.364f;
-    params.sculpt.cheekbone = -0.121f;
-    params.sculpt.jawbone = 0.672f;
-    params.sculpt.eyeHeight = 0.874f;
-    params.sculpt.eyeWidth = -0.005f;
-    params.sculpt.noseWing = 0.510f;
-    params.sculpt.noseBridge = 0.505f;
-    params.sculpt.noseTip = 0.359f;
-    params.sculpt.mouthSize = 0.045f;
-    params.sculpt.glassesProtect = true;
-    params.muteSkin = false;
-    params.muteWarp = false;
+    params.sculpt.headShrink = 0.306f;
+    params.sculpt.vFace = 0.455f;
+    params.sculpt.cheekbone = 0.182f;
+    params.sculpt.jawbone = -0.116f;
+    params.sculpt.eyeWidth = -0.040f;
+    params.sculpt.noseWing = 0.434f;
+    params.sculpt.noseBridge = 0.419f;
+    params.sculpt.noseTip = 0.551f;
+    params.sculpt.browThick = 0.035f;
+    params.eyebrow = 1.57f;
+    params.browColor = 0;
+    params.lipstick = 3.31f;
+    params.lipstickColor = 0;
+    params.lipFinish = 0;
+    params.blusher = 0.0f;
+    params.blusherStyle = 0;
+    params.contour = 0.93f;
+    params.eyeshadow = 0.73f;
+    params.eyeshadowColor = 5;
+    params.eyeliner = 0.0f;
+    params.eyelinerColor = 0;
+    params.aegyoSal = 1.31f;
+    params.contactLens = 0.0f;
+    params.contactShade = 0;
+    params.brightEye = 10.0f;
+    params.whitenTeeth = 10.0f;
+    params.autoColorAlign = false;
+    params.shadowLift = params.highlightRoll = params.faceLight = params.softGlow = 0.0f;
+    params.contrast = params.vibrance = params.warmth = params.tint = 0.0f;
+    params.toneStyle = 0;
+    params.toneStrength = 0.0f;
+    params.lutPath.clear();
+    params.lutStrength = 0.0f;
+    params.muteSkin = params.muteWarp = params.muteMakeup = params.muteFilter = false;
+}
+
+// 一键应用 · 自然上镜 and the 自然上镜 scene share the same look.
+void ApplyNaturalPortrait(BeautyParams& p) {
+    ApplyRecommendedBeauty(p);
 }
 
 Preset MatchPreset(const BeautyParams& params) {
@@ -623,6 +645,8 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     GetBool(json, "flip_v", cfg.beauty.flipV);
     GetInt(json, "rotation", cfg.beauty.rotation);
     GetBool(json, "crop_43", cfg.beauty.crop43);
+    GetBool(json, "crop_43_auto", cfg.beauty.crop43AutoCenter);
+    GetFloat(json, "crop_43_pan", cfg.beauty.crop43Pan);
 
     // Free crop + canvas placement (v5.5)
     GetFloat(json, "crop_l", cfg.beauty.cropL);
@@ -992,6 +1016,11 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     sprintf_s(buf, sizeof(buf), "  \"rotation\": %d,\n", cfg.beauty.rotation & 3);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"crop_43\": %s,\n", cfg.beauty.crop43 ? "true" : "false");
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"crop_43_auto\": %s,\n",
+              cfg.beauty.crop43AutoCenter ? "true" : "false");
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"crop_43_pan\": %.2f,\n", cfg.beauty.crop43Pan);
     out += buf;
     // Free crop + canvas placement (v5.5)
     sprintf_s(buf, sizeof(buf), "  \"crop_l\": %.4f,\n", cfg.beauty.cropL);

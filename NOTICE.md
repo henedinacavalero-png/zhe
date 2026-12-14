@@ -40,3 +40,10 @@ Their licences are reproduced/attributed here as required.
 
 If you redistribute a build of this project you must keep this NOTICE file
 together with the binaries.
+
+## Local portrait retouch and skin mask
+- Alibaba Tongyi Lab / ModelScope `iic/cv_unet_skin_retouching_torch`, Apache-2.0.
+  FP32 U-Net ONNX export from Beauti v0.11.2, adapted here to 160px inference.
+- Google MediaPipe canonical face model, Apache-2.0 (triangle indices only).
+- See `models/ModelScope-NOTICE.txt` and `models/Apache-2.0.txt` for provenance,
+  modifications and licence. Distribute both files alongside the model.

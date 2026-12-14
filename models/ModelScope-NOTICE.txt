@@ -1,0 +1,27 @@
+ModelScope skin retouching model
+
+Beauti uses the retouching U-Net published by Alibaba Tongyi Lab (iic) on ModelScope
+under the Apache License 2.0; see ModelScope-Apache-2.0.txt.
+https://www.modelscope.cn/models/iic/cv_unet_skin_retouching_torch/
+
+Changes made by Beauti: the PyTorch checkpoint is exported to ONNX (opset 17) with
+fixed input shapes, selected outputs, basic ONNX optimizations, and zero-padding
+no-ops removed. Beauti also creates FP16 and 384 px variants, and on macOS Core AI
+assets whose decoder upsampling is rewritten as an equivalent matrix product. The two
+architecture files in third_party/modelscope_unet/ are unchanged.
+
+Acquisition and runtime SHA-256 identities are in models/sources.json and
+models/manifest.json in the included source.
+
+Qingyan Camera derivative:
+This distribution includes only the Apache-2.0 model (no plugin source or binaries).
+Source: https://github.com/wdominik/beauti/releases/tag/v0.11.2
+Original ONNX native/optimized-fast/skin_retouching.onnx (384 px), SHA256:
+0efba47f47c31c932f823cbe8fe0f7c3c945cb042367a473e0f51e8cd272b1e2
+Qingyan modified spatial dimensions and inferred shape metadata for 160 px input;
+the model operators and trained weights are unchanged. skin_retouch_160.onnx SHA256:
+6bebaf47e639228afab4477ea2f3bb263cba7dc9f010af3213ad81919256e172
+
+The skin renderer uses the triangle topology of Google MediaPipe's canonical
+face mesh under Apache-2.0, converted to zero-based indices. See Apache-2.0.txt.
+https://github.com/google-ai-edge/mediapipe/blob/d9471982/mediapipe/modules/face_geometry/data/canonical_face_model.obj

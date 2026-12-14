@@ -1,17 +1,7 @@
 // ------------------------------------------------------------------
-// natural_makeup_filter.h - Single-pass GPU Makeup Engine v2
-//
-// Full-face real-time 9-layer GLSL 1.20 makeup locked onto MediaPipe 468
-// landmarks (post-sculpt warped landmarks so makeup never drifts):
-//   1. Lipstick (8 shades x 3 finishes: matte / gloss / gradient bite)
-//   2. Teeth whitening (open-mouth gated)
-//   3. Blusher (4 styles: apple / drunk-igari+nose / peach / sculpted)
-//   4. 3D Contour & Nose-Bridge Highlight (shadow sides + luminous ridge)
-//   5. Two-zone Gradient Eyeshadow (6 palettes: base + outer-V + pearl)
-//   6. Precision Upper Eyeliner (exact lash-curve polyline + soft wing)
-//   7. Aegyo-Sal / Lying Silkworm (soft lower-lid pearl puff + crease)
-//   8. Colored Contact Lenses (4 natural iris shades + limbal ring)
-//   9. Natural Feathered Eyebrow (4 brow colors) + Bright Eye + Concealer
+// natural_makeup_filter.h - Local FaceMesh UV patches + GLSL makeup composite.
+// Material masks follow post-sculpt landmarks; the colour pass samples the
+// original image, not a pre-coloured overlay, to retain light and fine detail.
 // ------------------------------------------------------------------
 #pragma once
 
@@ -74,14 +64,17 @@ public:
 
     void SetImageSize(int width, int height);
 
-    // Computes transformed landmark uniforms and uploads them only when active.
     void Update(const FaceLandmarks& lm, const TransformParams& xf, const NaturalMakeupParams& p);
+    // Feed slot 1 before each video frame, including bypass / no face.
+    void RenderMaterialInput();
 
     gpupixel::Filter* Raw() const { return filter_.get(); }
     std::shared_ptr<gpupixel::Filter> Shared() const { return filter_; }
     bool Ready() const { return filter_ != nullptr; }
 
 private:
+    struct Materials;
+    std::shared_ptr<Materials> materials_;
     std::shared_ptr<gpupixel::Filter> filter_;
     int width_ = 1920;
     int height_ = 1080;

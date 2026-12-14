@@ -2192,7 +2192,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                             1.0f);
                 drawCentered(dl, fontSmall_, 11.5f * S, recMin, recMax, colInk, recLbl);
                 if (rechit.first) {
-                    ImGui::SetTooltip("一键恢复大众自然轻美颜推荐参数（男女通用）");
+                    ImGui::SetTooltip("一键恢复推荐参数（美肤、塑形、美妆和滤镜）");
                 }
                 if (rechit.second) {
                     ApplyRecommendedBeauty(ui.params);
@@ -2293,6 +2293,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     ui.params.flipV = false;
                     ui.params.rotation = 0;
                     ui.params.crop43 = false;
+                    ui.params.crop43AutoCenter = true;
+                    ui.params.crop43Pan = 0.0f;
                     ui.params.cropL = ui.params.cropR = ui.params.cropT = ui.params.cropB = 0.0f;
                     ui.params.canvasScale = 1.0f;
                     ui.params.canvasOffX = ui.params.canvasOffY = 0.0f;
@@ -2482,13 +2484,13 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             const char* fStatus = idleText;
             ImU32 fDot = JellyU32(theme_.inkDim);
             if (ui.faceTrackState == 1) {
-                fStatus = "正在后台加载人脸模型（不卡画面）…";
+                fStatus = "正在后台加载人脸模型…";
                 fDot = JellyU32(theme_.amber);
             } else if (ui.faceTrackState == 2) {
                 fStatus = lockedText;
                 fDot = JellyU32(theme_.mintB);
             } else if (ui.faceTrackState == 3) {
-                fStatus = "已启用追踪 · 请正对镜头（遮挡自动淡出）";
+                fStatus = "已启用追踪 · 请正对镜头";
                 fDot = JellyU32(theme_.amber);
             } else if (ui.faceTrackState == 4) {
                 fStatus = "人脸模型加载失败，请检查 models\\ 目录";
@@ -2517,13 +2519,30 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         static bool accChromaFine = false;
 
         if (ui.drawer == 1 && ui.beautySubTab == 0) {
-            // ---- 美颜 -> 美肤: ① 基础美肤 -> ② 局部淡纹 ----
+            const ImVec2 lookMin(cdx, cy), lookMax(cdx + cdw, cy + 32.0f * S);
+            const auto look = cprobe("##natural_portrait", lookMin, lookMax);
+            cdl->AddRectFilled(lookMin, lookMax, look.first ? JellyU32(theme_.tagBg) : colSelBg,
+                               7.0f * S);
+            drawCentered(cdl, fontBody_, 12.5f * S, lookMin, lookMax, colInk, "一键应用 · 自然上镜");
+            if (look.first)
+                ImGui::SetTooltip("替换当前场景的美肤、塑形、美妆和调色，并随场景自动保存。\n保留摄像头、构图和抠图设置。");
+            if (look.second) {
+                if (ui.allEffectsHidden) {
+                    ui.params.muteChroma = ui.savedMute.chroma;
+                    ui.params.muteExpr = ui.savedMute.expr;
+                    ui.allEffectsHidden = false;
+                }
+                ApplyNaturalPortrait(ui.params);
+                ui.toastText = "当前场景已应用「自然上镜」";
+                ui.toastUntilMs = (double)GetTickCount64() + 2000.0;
+            }
+            cy += 40.0f * S;
             const bool baseOn = ui.params.smooth > 0.01f || ui.params.white > 0.01f ||
                                 ui.params.sharpen > 0.01f || ui.params.ruddy > 0.01f;
-            if (accordion("##acc_skin_b", "① 基础美肤（高低频分离）", &accSkinBase, baseOn)) {
-                slider("##s_smooth", "磨皮（高低频匀肤）", &ui.params.smooth, 0.0f, 10.0f, "%.1f",
+            if (accordion("##acc_skin_b", "① 自然美肤", &accSkinBase, baseOn)) {
+                slider("##s_smooth", "磨皮与匀肤", &ui.params.smooth, 0.0f, 10.0f, "%.1f",
                        false, 0.0f);
-                slider("##s_skintex", "质感保留（防塑料假面）", &ui.params.skinTexture, 0.0f, 10.0f,
+                slider("##s_skintex", "纹理保留", &ui.params.skinTexture, 0.0f, 10.0f,
                        "%.1f", ui.params.smooth <= 0.01f, 6.0f);
                 slider("##s_white", "美白", &ui.params.white, 0.0f, 10.0f, "%.1f", false, 0.0f);
                 slider("##s_sharp", "清晰锐化", &ui.params.sharpen, 0.0f, 10.0f, "%.1f", false,
@@ -2532,7 +2551,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             }
 
             const bool detOn = ui.params.darkCircle > 0.01f || ui.params.nasolabial > 0.01f;
-            if (accordion("##acc_skin_d", "② 局部淡纹（去疲态阴影）", &accSkinDetail, detOn)) {
+            if (accordion("##acc_skin_d", "② 局部淡纹", &accSkinDetail, detOn)) {
                 slider("##s_darkc", "祛黑眼圈", &ui.params.darkCircle, 0.0f, 10.0f, "%.1f", false);
                 slider("##s_naso", "淡化法令纹", &ui.params.nasolabial, 0.0f, 10.0f, "%.1f", false);
             }
@@ -2746,15 +2765,15 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
 
             if (ui.sculptTab == 0) {
                 // 0: 比例
-                yySliderRow("##sc_hs", "头包脸（发量蓬松显脸小）", &sc.headShrink, 0.0f, 1.0f,
+                yySliderRow("##sc_hs", "头包脸", &sc.headShrink, 0.0f, 1.0f,
                             100.0f, false);
                 yySliderRow("##sc_ch", "高颅顶", &sc.crownHeight, -1.0f, 1.0f, 50.0f, false);
                 yyUnilateral("##sc_cw", "宽颅顶", &sc.crownWidth, -1.0f, 1.0f, 50.0f, &expCrownW,
                              "宽颅顶 - 左边", &sc.crownWidthL, "宽颅顶 - 右边", &sc.crownWidthR);
-                yySliderRow("##sc_mf", "中庭比例（短 / 长）", &sc.midFace, -1.0f, 1.0f, 50.0f,
+                yySliderRow("##sc_mf", "中庭比例", &sc.midFace, -1.0f, 1.0f, 50.0f,
                             false);
-                yySliderRow("##sc_ph", "人中（短 / 长）", &sc.philtrum, -1.0f, 1.0f, 50.0f, false);
-                yySliderRow("##sc_lf", "下庭比例（短 / 长）", &sc.lowerFace, -1.0f, 1.0f, 50.0f,
+                yySliderRow("##sc_ph", "人中", &sc.philtrum, -1.0f, 1.0f, 50.0f, false);
+                yySliderRow("##sc_lf", "下庭比例", &sc.lowerFace, -1.0f, 1.0f, 50.0f,
                             false);
             } else if (ui.sculptTab == 1) {
                 // 1: 脸型
@@ -2764,9 +2783,9 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                              "瘦颧骨 - 左边", &sc.cheekboneL, "瘦颧骨 - 右边", &sc.cheekboneR);
                 yyUnilateral("##sc_jw", "瘦下颌骨", &sc.jawbone, -1.0f, 1.0f, 50.0f, &expJaw,
                              "瘦下颌骨 - 左边", &sc.jawboneL, "瘦下颌骨 - 右边", &sc.jawboneR);
-                yySliderRow("##sc_cn", "下巴（短 / 长）", &ui.params.chin, -5.0f, 5.0f, 10.0f,
+                yySliderRow("##sc_cn", "下巴", &ui.params.chin, -5.0f, 5.0f, 10.0f,
                             false);
-                yySliderRow("##sc_fh", "发际线 / 额头（低 / 高）", &ui.params.forehead, -5.0f,
+                yySliderRow("##sc_fh", "发际线 / 额头", &ui.params.forehead, -5.0f,
                             5.0f, 10.0f, false);
             } else if (ui.sculptTab == 2) {
                 // 2: 眼睛
@@ -2774,13 +2793,13 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                              "大眼 - 左边微调", &sc.bigEyeL, "大眼 - 右边微调", &sc.bigEyeR);
                 yySliderRow("##sc_eh", "眼高", &sc.eyeHeight, -1.0f, 1.0f, 50.0f, false);
                 yySliderRow("##sc_ew", "眼宽", &sc.eyeWidth, -1.0f, 1.0f, 50.0f, false);
-                yySliderRow("##sc_ed", "眼距（窄 / 宽）", &sc.eyeDist, -1.0f, 1.0f, 50.0f, false);
-                yySliderRow("##sc_ep", "眼位（低 / 高）", &sc.eyePosY, -1.0f, 1.0f, 50.0f, false);
+                yySliderRow("##sc_ed", "眼距", &sc.eyeDist, -1.0f, 1.0f, 50.0f, false);
+                yySliderRow("##sc_ep", "眼位", &sc.eyePosY, -1.0f, 1.0f, 50.0f, false);
                 yyUnilateral("##sc_ic", "内眼角", &sc.innerCorner, -1.0f, 1.0f, 50.0f, &expInC,
                              "内眼角 - 左边", &sc.innerCornerL, "内眼角 - 右边", &sc.innerCornerR);
                 yyUnilateral("##sc_oc", "外眼角", &sc.outerCorner, -1.0f, 1.0f, 50.0f, &expOutC,
                              "外眼角 - 左边", &sc.outerCornerL, "外眼角 - 右边", &sc.outerCornerR);
-                yySliderRow("##sc_et", "眼倾斜（下垂 / 上扬）", &sc.eyeTilt, -1.0f, 1.0f, 50.0f,
+                yySliderRow("##sc_et", "眼倾斜", &sc.eyeTilt, -1.0f, 1.0f, 50.0f,
                             false);
                 yyUnilateral("##sc_ll", "眼睑下至", &sc.lowerLid, -1.0f, 1.0f, 50.0f, &expLowL,
                              "眼睑下至 - 左边", &sc.lowerLidL, "眼睑下至 - 右边", &sc.lowerLidR);
@@ -2791,9 +2810,9 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                              "瘦鼻翼 - 左边", &sc.noseWingL, "瘦鼻翼 - 右边", &sc.noseWingR);
                 yySliderRow("##sc_nb", "窄鼻梁", &sc.noseBridge, -1.0f, 1.0f, 50.0f, false);
                 yySliderRow("##sc_nt", "鼻尖精致", &sc.noseTip, -1.0f, 1.0f, 50.0f, false);
-                yySliderRow("##sc_nx", "正鼻（左 / 右纠偏）", &sc.noseShiftX, -1.0f, 1.0f, 50.0f,
+                yySliderRow("##sc_nx", "正鼻", &sc.noseShiftX, -1.0f, 1.0f, 50.0f,
                             false);
-                yySliderRow("##sc_ny", "鼻位（长 / 短）", &sc.nosePosY, -1.0f, 1.0f, 50.0f, false);
+                yySliderRow("##sc_ny", "鼻位", &sc.nosePosY, -1.0f, 1.0f, 50.0f, false);
             } else if (ui.sculptTab == 4) {
                 // 4: 嘴巴
                 yySliderRow("##sc_ms", "嘴巴大小", &sc.mouthSize, -1.0f, 1.0f, 50.0f, false);
@@ -2801,17 +2820,17 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                              "丰唇 - 上唇", &sc.lipPlumpUpper, "丰唇 - 下唇", &sc.lipPlumpLower);
                 yySliderRow("##sc_sm", "微笑唇", &ui.params.smile, 0.0f, 10.0f, 10.0f, false);
                 yySliderRow("##sc_mt", "嘴倾斜", &sc.mouthTilt, -1.0f, 1.0f, 50.0f, false);
-                yySliderRow("##sc_mx", "嘴平移（左 / 右）", &sc.mouthShiftX, -1.0f, 1.0f, 50.0f,
+                yySliderRow("##sc_mx", "嘴平移", &sc.mouthShiftX, -1.0f, 1.0f, 50.0f,
                             false);
-                yySliderRow("##sc_my", "嘴位（下 / 上）", &sc.mouthPosY, -1.0f, 1.0f, 50.0f, false);
+                yySliderRow("##sc_my", "嘴位", &sc.mouthPosY, -1.0f, 1.0f, 50.0f, false);
             } else if (ui.sculptTab == 5) {
                 // 5: 眉毛
                 yySliderRow("##sc_bt", "眉粗", &sc.browThick, -1.0f, 1.0f, 50.0f, false);
                 yyUnilateral("##sc_bl", "眉长", &sc.browLength, -1.0f, 1.0f, 50.0f, &expBLen,
                              "眉长 - 左边", &sc.browLengthL, "眉长 - 右边", &sc.browLengthR);
-                yySliderRow("##sc_bd", "眉距（近 / 远）", &sc.browDist, -1.0f, 1.0f, 50.0f, false);
+                yySliderRow("##sc_bd", "眉距", &sc.browDist, -1.0f, 1.0f, 50.0f, false);
                 yySliderRow("##sc_bi", "眉倾斜", &sc.browTilt, -1.0f, 1.0f, 50.0f, false);
-                yySliderRow("##sc_bp", "眉位（低 / 高）", &sc.browPosY, -1.0f, 1.0f, 50.0f, false);
+                yySliderRow("##sc_bp", "眉位", &sc.browPosY, -1.0f, 1.0f, 50.0f, false);
                 yyUnilateral("##sc_ba", "眉峰", &sc.browArch, -1.0f, 1.0f, 50.0f, &expBArch,
                              "眉峰 - 左边", &sc.browArchL, "眉峰 - 右边", &sc.browArchR);
             } else {
@@ -2832,7 +2851,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cdl->AddCircleFilled(ImVec2(gMin.x + 14.0f * S, gMin.y + 16.0f * S), 4.5f * S,
                                      gOn ? JellyU32(theme_.mintB) : colLine);
                 cdl->AddText(fontBody_, 12.5f * S, ImVec2(gMin.x + 26.0f * S, gMin.y + 8.0f * S),
-                             colInk, gOn ? "戴眼镜防畸变保护（已开启）" : "戴眼镜防畸变保护");
+                             colInk, "戴眼镜防畸变保护");
                 cdl->AddText(fontSmall_, 10.8f * S, ImVec2(gMin.x + 26.0f * S, gMin.y + 26.0f * S),
                              colInkDim, "开启后收敛眼周与颧骨外缘半径，防止镜框弯曲");
                 if (ghit.second) sc.glassesProtect = !sc.glassesProtect;
@@ -2869,7 +2888,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                            "468 点贴合已锁定 · 质感彩妆渲染中");
 
             const bool lipOn = ui.params.lipstick > 0.01f;
-            if (accordion("##acc_mklip", "① 唇妆（8 色号 × 3 质感）", &accMkLipCheek, lipOn)) {
+            if (accordion("##acc_mklip", "① 唇妆", &accMkLipCheek, lipOn)) {
                 slider("##s_lip", "口红浓度", &ui.params.lipstick, 0.0f, 10.0f, "%.1f", false);
                 // 3 Lip finishes: 丝绒哑光 | 水光唇釉 | 渐变咬唇
                 const float fGap = 6.0f * S;
@@ -2925,7 +2944,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
 
             const bool eyeOn = ui.params.eyeshadow > 0.01f || ui.params.aegyoSal > 0.01f ||
                                ui.params.brightEye > 0.01f;
-            if (accordion("##acc_mkeye", "② 立体眼妆（眼影 / 卧蚕 / 亮眼）", &accMkEyeTeeth,
+            if (accordion("##acc_mkeye", "② 立体眼妆", &accMkEyeTeeth,
                           eyeOn)) {
                 slider("##s_eshadow", "双层渐变眼影", &ui.params.eyeshadow, 0.0f, 10.0f, "%.1f",
                        false);
@@ -2956,7 +2975,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 }
                 cy += ((kEyeshadowShadeCount + 1) / 2) * (eH + eGap) + 8.0f * S;
 
-                slider("##s_aegyo", "自然卧蚕（下睑轻柔高光）", &ui.params.aegyoSal, 0.0f, 10.0f,
+                slider("##s_aegyo", "自然卧蚕", &ui.params.aegyoSal, 0.0f, 10.0f,
                        "%.1f", false);
 
                 slider("##s_beye", "亮眼提神", &ui.params.brightEye, 0.0f, 10.0f, "%.1f", false);
@@ -3024,13 +3043,14 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             slider("##s_tonestr", "风格强度", &ui.params.toneStrength, 0.0f, 10.0f, "%.1f",
                    ui.params.toneStyle == 0);
 
-            sectionHdr("内置人像滤镜（10 套）");
+            sectionHdr("内置人像滤镜");
             static const ImU32 kSwatches[kToneStyleCount] = {
                 IM_COL32(209, 213, 219, 255), IM_COL32(191, 219, 254, 255),
                 IM_COL32(251, 207, 232, 255), IM_COL32(156, 163, 175, 255),
                 IM_COL32(254, 243, 199, 255), IM_COL32(186, 230, 253, 255),
                 IM_COL32(254, 215, 170, 255), IM_COL32(199, 210, 254, 255),
                 IM_COL32(217, 179, 130, 255), IM_COL32(167, 243, 208, 255),
+                IM_COL32(238, 190, 160, 255),
             };
             const float gGap = 7.0f * S;
             const float cW = (cdw - gGap) * 0.5f;
@@ -3066,7 +3086,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                               std::fabs(ui.params.brightness) > 0.01f;
             if (accordion("##acc_clt", "① 光影补光", &accColLight, ltOn)) {
                 slider("##s_shadow", "阴影补光", &ui.params.shadowLift, 0.0f, 10.0f, "%.1f", false);
-                slider("##s_hiroll", "高光抑制（压白板）", &ui.params.highlightRoll, 0.0f, 10.0f,
+                slider("##s_hiroll", "高光抑制", &ui.params.highlightRoll, 0.0f, 10.0f,
                        "%.1f", false);
                 slider("##s_facelt", "虚拟补光灯", &ui.params.faceLight, 0.0f, 10.0f, "%.1f", false);
                 slider("##s_glow", "柔光美肤", &ui.params.softGlow, 0.0f, 10.0f, "%.1f", false);
@@ -3079,8 +3099,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             if (accordion("##acc_ctn", "② 色彩校准", &accColTone, tnOn)) {
                 slider("##s_contrast", "对比度", &ui.params.contrast, -5.0f, 5.0f, "%.1f", false);
                 slider("##s_vibrance", "自然饱和度", &ui.params.vibrance, -5.0f, 5.0f, "%.1f", false);
-                slider("##s_warm", "色温（冷↔暖）", &ui.params.warmth, -5.0f, 5.0f, "%.1f", false);
-                slider("##s_tint", "色调（绿↔粉）", &ui.params.tint, -5.0f, 5.0f, "%.1f", false);
+                slider("##s_warm", "色温", &ui.params.warmth, -5.0f, 5.0f, "%.1f", false);
+                slider("##s_tint", "色调", &ui.params.tint, -5.0f, 5.0f, "%.1f", false);
             }
         } else if (ui.drawer == 7) {
             // ---- 画面 -> 构图: zoom / pan / flip / rotate / 4:3 / 9:16 / preview grid ----
@@ -3132,10 +3152,22 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             };
             toggleTile("##tg_mir", "水平镜像", &ui.params.mirror, 0, 0);
             toggleTile("##tg_flv", "垂直翻转", &ui.params.flipV, 1, 0);
-            toggleTile("##tg_43", "4:3 课堂画幅", &ui.params.crop43, 0, 1);
+            toggleTile("##tg_43", "真 4:3 无黑边", &ui.params.crop43, 0, 1);
             toggleTile("##tg_grd", "九宫格参考线", &ui.showGrid, 1, 1);
             toggleTile("##tg_crop", "自由裁剪 / 摆位", &ui.cropMode, 0, 2);
+            if (ui.cropMode && ui.params.crop43) ui.params.crop43 = false;
             cy += 3 * (34.0f * S + 8.0f * S) + 4.0f * S;
+
+            // True 4:3 framing controls: AI face auto-center + manual horizontal pan bias
+            if (ui.params.crop43) {
+                sectionHdr("4:3 构图居中");
+                toggleTile("##tg_43_auto", "AI 人脸自动居中", &ui.params.crop43AutoCenter, 0, 0);
+                cy += 34.0f * S + 10.0f * S;
+                slider("##s_43_pan",
+                       ui.params.crop43AutoCenter ? "自动居中微调" : "水平取景位置",
+                       &ui.params.crop43Pan, -1.0f, 1.0f, "%.2f", false, 0.0f);
+                cy += 4.0f * S;
+            }
 
             // Crop-mode controls
             if (ui.cropMode) {
@@ -3219,7 +3251,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                                      on ? JellyU32(theme_.mintB) : colLine);
                 const char* tLbl = on ? (ui.params.chromaKeyMode == 0 ? "AI 前景抠图已开启"
                                                                       : "绿/蓝幕抠图已开启")
-                                      : "开启智能抠图（支持无绿幕）";
+                                      : "开启智能抠图";
                 cdl->AddText(fontBody_, 13.5f * S, ImVec2(mn.x + 28.0f * S, mn.y + 9.0f * S),
                              colInk, tLbl);
                 if (hit.second) {
@@ -3231,7 +3263,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
 
             // Mode switch: AI 前景抠图 (no green screen) vs 绿/蓝幕抠图
             {
-                const char* kmLbls[2] = {"AI 前景抠图（无绿幕）", "绿/蓝幕抠图"};
+                const char* kmLbls[2] = {"AI 前景抠图", "绿/蓝幕抠图"};
                 const float kmGap = 6.0f * S;
                 const float kmW = (cdw - kmGap) * 0.5f;
                 const float kmH = 30.0f * S;
@@ -3259,7 +3291,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 // --- AI Engine selector: Fast MediaPipe (256p) vs RVM HD Hair (512p temporal) ---
                 sectionHdr("AI 分割引擎");
                 {
-                    const char* engLbls[2] = {"流畅模式 (256p)", "发丝高清 RVM (时序)"};
+                    const char* engLbls[2] = {"流畅模式", "发丝高清 RVM"};
                     const float egGap = 6.0f * S;
                     const float egW = (cdw - egGap) * 0.5f;
                     const float egH = 30.0f * S;
@@ -3304,7 +3336,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                         if (ui.params.chromaAiModel == 1) {
                             if (slowRvm)
                                 std::snprintf(sBuf, sizeof(sBuf),
-                                              "RVM 耗时 %.0fms（CPU 偏忙可切流畅模式）", ui.segAvgMs);
+                                              "RVM 耗时 %.0fms", ui.segAvgMs);
                             else if (ui.segAvgMs > 0.5f)
                                 std::snprintf(sBuf, sizeof(sBuf), "RVM 发丝高清运行中 · %.1fms",
                                               ui.segAvgMs);
@@ -3328,13 +3360,13 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     cy += 32.0f * S;
                 }
 
-                if (accordion("##acc_ck_fine", "精细调节（阈值 / 柔化 / 去白边）", &accChromaFine,
+                if (accordion("##acc_ck_fine", "精细调节", &accChromaFine,
                               ui.params.chromaEnabled)) {
-                    slider("##s_cksim", "前景范围（紧致度）", &ui.params.chromaSimilarity, 0.0f,
+                    slider("##s_cksim", "前景范围", &ui.params.chromaSimilarity, 0.0f,
                            10.0f, "%.1f", !ui.params.chromaEnabled, 4.0f);
-                    slider("##s_cksmo", "边缘柔化（发丝羽化）", &ui.params.chromaSmoothness, 0.0f,
+                    slider("##s_cksmo", "边缘柔化", &ui.params.chromaSmoothness, 0.0f,
                            10.0f, "%.1f", !ui.params.chromaEnabled, 2.5f);
-                    slider("##s_ckspl", "边缘去白边（防泛白）", &ui.params.chromaSpill, 0.0f, 10.0f,
+                    slider("##s_ckspl", "边缘去白边", &ui.params.chromaSpill, 0.0f, 10.0f,
                            "%.1f", !ui.params.chromaEnabled, 5.0f);
                 }
             } else {
@@ -3435,11 +3467,11 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 }
 
                 sectionHdr("抠图精细调节");
-                slider("##s_cksim", "相似度（抠除范围）", &ui.params.chromaSimilarity, 0.0f, 10.0f,
+                slider("##s_cksim", "相似度", &ui.params.chromaSimilarity, 0.0f, 10.0f,
                        "%.1f", !ui.params.chromaEnabled);
-                slider("##s_cksmo", "边缘平滑（发丝柔边）", &ui.params.chromaSmoothness, 0.0f, 10.0f,
+                slider("##s_cksmo", "边缘平滑", &ui.params.chromaSmoothness, 0.0f, 10.0f,
                        "%.1f", !ui.params.chromaEnabled);
-                slider("##s_ckspl", "去绿边（溢色抑制）", &ui.params.chromaSpill, 0.0f, 10.0f,
+                slider("##s_ckspl", "去绿边", &ui.params.chromaSpill, 0.0f, 10.0f,
                        "%.1f", !ui.params.chromaEnabled);
             }
 
@@ -3496,14 +3528,14 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 }
                 cy += ((kSolidBgCount + 1) / 2) * (cH + gGap) + 6.0f * S;
             } else if (ui.params.chromaBgMode == 2) {
-                slider("##s_bgblur", "背景虚化强度（景深）", &ui.params.chromaBgBlur, 0.0f, 10.0f,
+                slider("##s_bgblur", "背景虚化强度", &ui.params.chromaBgBlur, 0.0f, 10.0f,
                        "%.1f", !ui.params.chromaEnabled);
                 cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx, cy), colInkDim,
                              "提示：自然虚化教室白板与杂物，突出人像主体。");
                 cy += 22.0f * S;
             } else {
                 cdl->AddText(fontSmall_, 11.5f * S, ImVec2(cdx, cy + 3.0f * S), colInkDim,
-                             "背景图库（自动铺满裁切）");
+                             "背景图库");
                 {
                     const float impW = 54.0f * S;
                     const float refW = 42.0f * S;
@@ -3814,8 +3846,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                                                           : JellyU32(theme_.amber));
                 cdl->AddText(fontSmall_, 11.5f * S, ImVec2(pMin.x + 22.0f * S, pMin.y + 9.0f * S),
                              colInk,
-                             ui.softcamRegistered ? "虚拟摄像头已注册 (清颜相机 · x64+x86)"
-                                                  : "驱动未注册（还原卡重启常见）");
+                             ui.softcamRegistered ? "虚拟摄像头已注册"
+                                                  : "驱动未注册");
                 cy += 38.0f * S;
 
                 const ImVec2 rMin(cdx, cy);
@@ -3847,7 +3879,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cdl->AddCircleFilled(ImVec2(aMin.x + 14.0f * S, (aMin.y + aMax.y) * 0.5f),
                                      4.0f * S, on ? JellyU32(theme_.mintB) : colLine);
                 cdl->AddText(fontBody_, 12.8f * S, ImVec2(aMin.x + 26.0f * S, aMin.y + 9.0f * S),
-                             colInk, "开机自动启动（托盘静默）");
+                             colInk, "开机自动启动");
                 const char* badge = on ? "已开启" : "未开启";
                 const float bw2 = measureSize(fontSmall_, 11.0f * S, badge).x;
                 cdl->AddText(fontSmall_, 11.0f * S,
@@ -4121,6 +4153,13 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     std::string("自由裁剪与画面摆位 (" + FormatHotkey(ui.hotkeys.crop) + ")").c_str())
                 .second) {
             ui.cropMode = !ui.cropMode;
+            if (ui.cropMode) ui.params.crop43 = false;
+        }
+
+        if (botPill("##bot_crop43", 5, ui.params.crop43 ? "4:3" : "16:9", bx, ui.params.crop43,
+                    "一键切换真 4:3 无黑边课堂画幅 (1440×1080) / 16:9 原比例")
+                .second) {
+            ui.params.crop43 = !ui.params.crop43;
         }
 
         const float orientationX = bx;

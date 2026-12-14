@@ -95,7 +95,7 @@ struct BeautyParams {
     float vibrance = 0.0f;       // 自然饱和度 -5..5
     float warmth = 0.0f;         // 色温 -5..5 (负数去黄)
     float tint = 0.0f;           // 色调 -5..5 (正数去绿偏粉)
-    int toneStyle = 0;           // 0..9 内置人像风格 (见 ToneStyleNameZh)
+    int toneStyle = 0;           // 0..10 内置人像风格 (见 ToneStyleNameZh)
     float toneStrength = 0.0f;   // 内置风格强度 0..10
     std::string lutPath;         // 可选自定义 .cube 3D LUT 路径
     float lutStrength = 0.0f;    // .cube LUT 强度 0..10
@@ -106,7 +106,9 @@ struct BeautyParams {
     float panY = 0.0f;           // 垂直移位 -1..1
     bool flipV = false;          // 垂直翻转
     int rotation = 0;            // 0=0° / 1=90° / 2=180° / 3=270°
-    bool crop43 = false;         // 4:3 直播画幅
+    bool crop43 = false;           // 真 4:3 无黑边课堂画幅 (e.g. 1440x1080)
+    bool crop43AutoCenter = true;  // 4:3 时 AI 人脸自动居中跟随
+    float crop43Pan = 0.0f;        // 4:3 水平取景微调 -1..+1 (0=居中)
 
     // Free crop + canvas placement (v5.5, replaces the removed 9:16 portrait).
     // crop*: normalised source margins, each 0..0.45, cropL+cropR <= 0.85 and
@@ -191,6 +193,9 @@ public:
     // Processes one frame; result is available via Output() until the next call.
     bool Process(Frame& in, const BeautyParams& params);
 
+    // Wait for the current frame's retouch map only in the offline renderer.
+    void SetOfflinePortrait(bool enabled) { portraitDetail_.SetOffline(enabled); }
+
     // Final output orientation, independent of presets, framing and bypass.
     // Set on the processing thread; takes effect on the next Process().
     void SetPortraitOutput(bool enabled) { portraitOutput_ = enabled; }
@@ -201,6 +206,12 @@ public:
 
     // Landmarks from FaceTracker; an invalid snapshot switches the face effects off.
     void SetLandmarks(const FaceLandmarks& lm) { landmarks_ = lm; }
+    // Landmarks after the last sculpt, in output coordinates; input landmarks
+    // when no sculpt control is active.
+    const FaceLandmarks& SculptedLandmarks() const {
+        return warp_.IsActive() ? warp_.WarpedScreenLandmarks() : landmarks_;
+    }
+    float SculptShiftPx() const { return warp_.MaxShiftPx(); }
 
     // Portrait alpha matte from PersonSegmenter (used when chromaKeyMode == 0).
     void SetPortraitMask(const PortraitMask& mask) { portraitMask_ = mask; }
@@ -215,12 +226,14 @@ public:
     // Resets the temporal EMA state of auto WB + backlight WDR alignment
     // (call when attaching or switching cameras so it converges immediately).
     void ResetAutoColorAlign() {
+        portraitDetail_.Reset();
         autoWbR_ = 1.0f;
         autoWbG_ = 1.0f;
         autoWbB_ = 1.0f;
         autoExp_ = 1.0f;
         autoWdr_ = 0.0f;
         autoAlignFrames_ = 0;
+        sceneLight_ = -1.0f;
         lightDiag_ = FrameLightDiag{};
         lightDiagTick_ = 0;
     }
@@ -250,7 +263,7 @@ private:
     ChromaKeyFilter chroma_;          // YCbCr green/blue screen key + background replacement
     FaceWarpFilter warp_;             // restrained local reshape (slim/eye/nose/chin)
     FreqSkinFilter freqSkin_;         // single-pass GPU Frequency Separation skin retouching
-    NaturalMakeupFilter makeup_;      // exact-polygon lips / blush / eyeshadow / brightEye / teeth
+    NaturalMakeupFilter makeup_;      // face-local UV makeup and detail pass
     ColorEffectFilter color_;         // portrait light / colour / 3D LUT pass
     AnimatedFxFilter animFx_;         // GPU ambient animations / expression bursts / face stickers
     OverlayFilter overlay_;           // tail PNG frame / glow mask / logo pass
@@ -258,14 +271,16 @@ private:
     double animLastTickMs_ = 0.0;
     bool brightnessActive_ = true;  // false when the colour pass owns the trim
     bool freqSkinActive_ = false;   // true when FreqSkinFilter replaces GPUPixel BeautyFaceFilter
-    FaceGate skinGate_;             // last face-region gate (held while fading out)
-    float skinGateOn_ = 0.0f;       // 0..1, ~200 ms fade on face found / lost
-    double skinGateLastMs_ = 0.0;
+    PortraitDetail portraitDetail_;
     std::shared_ptr<gpupixel::FaceReshapeFilter> reshape_;
     std::shared_ptr<gpupixel::LipstickFilter> lipstick_;
     std::shared_ptr<gpupixel::BlusherFilter> blusher_;
 
     std::vector<uint8_t> rgbaScratch_;
+    std::vector<uint8_t> crop43Scratch_;
+    float crop43SmoothX_ = 0.5f;
+    bool crop43TrackInit_ = false;
+    int lastCrop43X0_ = 0;
     bool portraitOutput_ = false;
     std::vector<uint8_t> portraitScratch_;
 
@@ -281,6 +296,7 @@ private:
     float autoExp_ = 1.0f;
     float autoWdr_ = 0.0f;
     int autoAlignFrames_ = 0;
+    float sceneLight_ = -1.0f;
     FrameLightDiag lightDiag_{};
     int lightDiagTick_ = 0;
     bool inited_ = false;

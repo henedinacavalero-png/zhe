@@ -2,10 +2,9 @@
 // face_warp_filter.h - GPU 16-bit Dense Displacement Field Face Sculpting Engine
 //
 // Architecture:
-//   - CPU synthesizes a 160x90 backward displacement field from all 468
-//     MediaPipe landmarks and 40+ YY-grade facial sculpt controls (with
-//     unilateral L/R & Upper/Lower micro-controls) in < 0.15 ms via tight
-//     bounding-box C2/anisotropic kernels.
+//   - CPU synthesizes a 256x144 backward displacement field from the current
+//     smoothed 468-point mesh. Face-oval and eyelid constraints, plus local
+//     kernels for detail controls, run in bounded regions of the grid.
 //   - Encodes (dx, dy) into a standard GL_RGBA8 texture at 16-bit precision
 //     (1/65535 UV, linear-interpolation exact across byte carries, zero float
 //     texture extensions required -> 100% compatible with legacy iGPUs & GLSL 1.20).
@@ -153,6 +152,8 @@ public:
     // Post-transform + post-warp 468 landmarks (ready for downstream Makeup & Stickers
     // with identity TransformParams{}).
     const FaceLandmarks& WarpedScreenLandmarks() const { return warpedScreenLm_; }
+    // Largest pixel shift in the last uploaded field (0 when inactive).
+    float MaxShiftPx() const { return activeNow_ ? maxShiftPx_ : 0.0f; }
 
 private:
     // 256x144 16-bit dense displacement grid (2.56x denser than 160x90 for silky
@@ -168,15 +169,12 @@ private:
     std::vector<float> dispX_;
     std::vector<float> dispY_;
     std::vector<uint8_t> dispRgba_;
-    // Previous frame field (aspect space) for the temporal EMA that removes the
-    // jelly wobble on head turns / talking.
-    std::vector<float> prevDispX_;
-    std::vector<float> prevDispY_;
-    bool hasPrevDisp_ = false;
+    std::vector<float> scratch_;  // reusable spatial smoothing buffer, never frame history
 
     FaceLandmarks warpedScreenLm_;
     int width_ = 1920;
     int height_ = 1080;
     bool activeNow_ = false;
     bool wasActive_ = false;
+    float maxShiftPx_ = 0.0f;
 };

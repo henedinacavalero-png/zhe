@@ -30,7 +30,7 @@ class SourceImage;
 }  // namespace gpupixel
 
 // 10 built-in portrait tone styles (index 0..9).
-constexpr int kToneStyleCount = 10;
+constexpr int kToneStyleCount = 11;
 const char* ToneStyleNameZh(int index);
 
 struct ColorGradeParams {
@@ -43,7 +43,8 @@ struct ColorGradeParams {
     float vibrance = 0.0f;       // -1..1
     float warmth = 0.0f;         // -1..1
     float tint = 0.0f;           // -1..1
-    int toneStyle = 0;           // 0..9
+    int toneStyle = 0;           // 0..10
+    float sceneLight = 0.5f;    // smoothed camera median for the natural grade
     float toneStrength = 0.0f;   // 0..1
     float lutStrength = 0.0f;    // 0..1
 

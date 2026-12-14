@@ -47,7 +47,7 @@ inline void ApplyRuddy(uint8_t* d, int strength) {
 
 float BeautyEngine::MapSmooth(float sliderValue) {
     const float t = Clamp01(sliderValue / 10.0f);
-    return std::pow(t, 1.5f);
+    return t;
 }
 
 float BeautyEngine::MapSharpen(float sliderValue) {
@@ -152,11 +152,11 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
         }
     }
     if (warpOk && warp_.Shared()) {
-        warp_.Shared()->AddSink(head);
+        warp_.Shared()->AddSink(head, 0);
         head = warp_.Shared();
     }
     if (chromaOk && chroma_.Shared()) {
-        chroma_.Shared()->AddSink(head);
+        chroma_.Shared()->AddSink(head, 0);
         head = chroma_.Shared();
     }
     if (transformOk && transform_.Shared()) {
@@ -167,7 +167,7 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
     // Natural makeup pass sits after skin smoothing and before colour grading so
     // lip/cheek shades blend harmoniously with the chosen portrait filter.
     if (makeupOk && makeup_.Shared()) {
-        tail->AddSink(makeup_.Shared());
+        tail->AddSink(makeup_.Shared(), 0);
         tail = makeup_.Shared();
     }
 
@@ -213,6 +213,7 @@ void BeautyEngine::Shutdown() {
     transform_.Shutdown();
     chroma_.Shutdown();
     warp_.Shutdown();
+    portraitDetail_.Shutdown();
     freqSkin_.Shutdown();
     makeup_.Shutdown();
     color_.Shutdown();
@@ -310,7 +311,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     // to OpenGL and let TransformFilter do `.bgra` swizzle at zero CPU cost (saves
     // an 8.3 MB/frame read + write loop on every 1080p frame).
     const float ruddyMapped = MapRuddy(ruddy);
-    const int ruddyFixed = color_.Ready() ? 0 : (int)(ruddyMapped * 256.0f);
+    const int ruddyFixed = (freqSkinActive_ || color_.Ready()) ? 0 : (int)(ruddyMapped * 256.0f);
     const bool useGpuSwizzle =
         transform_.Ready() && (ruddyFixed == 0) && (in.stride == in.width * 4);
 
@@ -509,61 +510,25 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         (warp_.Ready() && warp_.IsActive()) ? TransformParams{} : tp;
 
     if (freqSkinActive_) {
-        freqSkin_.SetImageSize(in.width, in.height);
         FreqSkinParams fsp;
         fsp.smooth = MapSmooth(smooth);
         fsp.textureKeep = Clamp01(params.skinTexture / 10.0f);
         fsp.white = Clamp01(white / 10.0f);
-        freqSkin_.SetParams(fsp);
-
-        // Face spatial gate: skin smoothing / whitening only inside a soft
-        // face+neck ellipse. Built from the same screen-space landmarks as the
-        // makeup pass (cheek edges 234/454, chin 152). When the face is lost the
-        // last geometry is held while `on` fades to 0 (~200 ms), which degrades
-        // gracefully to colour-probability-only instead of popping.
-        {
-            const FaceLandmarks& gl = downstreamLm;
-            const bool hasFace = gl.valid && gl.weight > 0.02f;
-            if (hasFace) {
-                const float aspect = (float)in.width / (float)std::max(1, in.height);
-                auto mp = [&](int id, float& x, float& y) {
-                    x = gl.pts[id * 2 + 0];
-                    y = gl.pts[id * 2 + 1];
-                    TransformFilter::MapPointForward(downstreamTp, aspect, x, y);
-                };
-                float ax, ay, bx, by, chx, chy;
-                mp(234, ax, ay);
-                mp(454, bx, by);
-                mp(152, chx, chy);
-                const float cx = 0.5f * (ax + bx), cy = 0.5f * (ay + by);
-                const float sx = bx - cx, sy = by - cy, dx = chx - cx, dy = chy - cy;
-                if (std::hypot(sx, sy) > 0.01f && std::hypot(dx, dy) > 0.01f) {
-                    skinGate_.cx = cx;
-                    skinGate_.cy = cy;
-                    skinGate_.sx = sx;
-                    skinGate_.sy = sy;
-                    skinGate_.dx = dx;
-                    skinGate_.dy = dy;
-                }
+        fsp.ruddy = ruddyMapped;
+        fsp.fill = Clamp01(faceLightV / 10.0f);
+        const PortraitMap* skin = nullptr;
+        if (fsp.smooth + fsp.white + fsp.ruddy + fsp.fill > 0.001f) {
+            FaceLandmarks screen = downstreamLm;
+            if (!warp_.IsActive() && screen.valid) {
+                const float aspect = float(in.width) / in.height;
+                for (int i = 0; i < FaceLandmarks::kCount; ++i)
+                    TransformFilter::MapPointForward(tp, aspect, screen.pts[2*i], screen.pts[2*i+1]);
             }
-            const double nowMs = std::chrono::duration<double, std::milli>(
-                                     std::chrono::steady_clock::now().time_since_epoch())
-                                     .count();
-            double dt = (skinGateLastMs_ > 0.0) ? (nowMs - skinGateLastMs_) : 0.0;
-            dt = dt < 0.0 ? 0.0 : (dt > 200.0 ? 200.0 : dt);
-            skinGateLastMs_ = nowMs;
-            const bool haveGeom = std::hypot(skinGate_.dx, skinGate_.dy) > 0.01f;
-            const float target = (hasFace && haveGeom) ? 1.0f : 0.0f;
-            // First sighting snaps on so offline renders / the first live frame
-            // are gated immediately; afterwards both directions ease at 200 ms.
-            if (target > 0.5f && skinGateOn_ <= 0.0f && dt == 0.0)
-                skinGateOn_ = 1.0f;
-            else
-                skinGateOn_ += (target - skinGateOn_) * (float)(1.0 - std::exp(-dt / 200.0));
-            FaceGate g = skinGate_;
-            g.on = haveGeom ? skinGateOn_ : 0.0f;
-            freqSkin_.SetFaceGate(g);
+            skin = &portraitDetail_.Update(in, landmarks_, screen, fsp.smooth > 0.01f);
+        } else if (!params.bypass) {
+            portraitDetail_.Reset();
         }
+        freqSkin_.Update(in.width, in.height, fsp, skin);
     } else {
         beauty_->SetBlurAlpha(MapSmooth(smooth));
         beauty_->SetWhite(MapWhite(white));
@@ -571,7 +536,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     }
     if (brightnessActive_) brightness_->setBrightness(brightness);
 
-    // Single-pass exact-polygon natural makeup v2 & skin-detail retouch.
+    // Face-local material rendering uses the same post-sculpt geometry as skin.
     // Uses transformed landmarks so zoom / pan / mirror / rotation stay aligned.
     if (makeup_.Ready()) {
         makeup_.SetImageSize(in.width, in.height);
@@ -608,12 +573,12 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     if (color_.Ready()) {
         color_.SetImageSize(in.width, in.height);
         if (!brightnessActive_) color_.SetExposure(brightness);
-        color_.SetRuddy(ruddyMapped);
+        color_.SetRuddy(freqSkinActive_ ? 0.f : ruddyMapped);
         ColorGradeParams gp;
         gp.sharpen = Clamp01(sharpen / 10.0f);
         gp.shadowLift = Clamp01(shadowLiftV / 10.0f);
         gp.highlightRoll = Clamp01(highlightRollV / 10.0f);
-        gp.faceLight = Clamp01(faceLightV / 10.0f);
+        gp.faceLight = freqSkinActive_ ? 0.f : Clamp01(faceLightV / 10.0f);
         gp.softGlow = Clamp01(softGlowV / 10.0f);
         gp.contrast = clampSigned(contrastV);
         gp.vibrance = clampSigned(vibranceV);
@@ -621,6 +586,22 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         gp.tint = clampSigned(tintV);
         gp.toneStyle = (toneStyleV >= 0 && toneStyleV < kToneStyleCount) ? toneStyleV : 0;
         gp.toneStrength = Clamp01(toneStrengthV / 10.0f);
+        if (gp.toneStyle == 10 && gp.toneStrength > 0.001f) {
+            // Trim out specular lights and black bars with the median of a sparse grid.
+            int levels[64] = {};
+            for (int y = 0; y < 18; ++y) {
+                const auto* row = in.data.data() + size_t((2*y+1)*in.height/36)*in.stride;
+                for (int x = 0; x < 32; ++x) {
+                    const auto* pixel = row + ((2*x+1)*in.width/64)*4;
+                    ++levels[(77*pixel[2] + 150*pixel[1] + 29*pixel[0]) >> 10];
+                }
+            }
+            int count = 0, median = 0;
+            while (median < 63 && (count += levels[median]) < 288) ++median;
+            float measured = (median+0.5f)/64.0f;
+            sceneLight_ = sceneLight_ < 0 ? measured : sceneLight_ + 0.07f*(measured - sceneLight_);
+            gp.sceneLight = sceneLight_;
+        }
         // Custom .cube 3D LUT and smart auto-color alignment removed from UI;
         // keep disabled cleanly while preserving config/preset schema compatibility.
         gp.lutStrength = 0.0f;
@@ -801,7 +782,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     else if (reshape_)
         src->AddSink(reshape_);
     else if (freqSkinActive_)
-        src->AddSink(freqSkin_.Shared());
+        src->AddSink(freqSkin_.Shared(), 0);
     else
         src->AddSink(beauty_);
     // Feed secondary texture slots (Background + LUT + Overlay) before firing
@@ -809,6 +790,8 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     if (chroma_.Ready()) chroma_.RenderBackgroundInput();
     if (color_.Ready()) color_.RenderLutInput();
     if (warp_.Ready()) warp_.RenderDispInput();
+    if (freqSkinActive_) freqSkin_.RenderMapInput();
+    if (makeup_.Ready()) makeup_.RenderMaterialInput();
     if (animFx_.Ready()) animFx_.RenderStickerInput();
     if (overlay_.Ready()) overlay_.RenderOverlayInput();
     src->Render();
@@ -822,16 +805,85 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     const int rawH = sink_->GetHeight();
     if (rawW <= 0 || rawH <= 0) return false;
 
+    const uint8_t* stagePtr = out;
+    int stageW = rawW;
+    int stageH = rawH;
+
+    // True lossless 4:3 classroom framing (e.g. 1920x1080 -> 1440x1080, 1280x720 -> 960x720):
+    // 1:1 pixel crop with zero black bars and zero distortion, optionally tracking the
+    // detected 468-pt face center smoothly with a deadzone + manual horizontal pan bias.
+    const bool freeCropActive =
+        (params.cropL + params.cropR + params.cropT + params.cropB) >= 0.0005f ||
+        std::fabs(params.canvasScale - 1.0f) >= 0.001f ||
+        std::fabs(params.canvasOffX) >= 0.0005f ||
+        std::fabs(params.canvasOffY) >= 0.0005f;
+    const bool doCrop43 = params.crop43 && !freeCropActive && (rawW * 3 > rawH * 4);
+    if (doCrop43) {
+        const int cropW = std::max(4, ((rawH * 4) / 3) & ~3);
+        const int maxX0 = std::max(0, rawW - cropW);
+        int x0 = maxX0 / 2;
+        if (!params.bypass) {
+            const float pan = std::max(-1.0f, std::min(1.0f, params.crop43Pan));
+            if (params.crop43AutoCenter && downstreamLm.valid) {
+                const float aspect = (float)in.width / (float)std::max(1, in.height);
+                auto mapX = [&](int id) {
+                    float fx = downstreamLm.pts[(size_t)id * 2 + 0];
+                    float fy = downstreamLm.pts[(size_t)id * 2 + 1];
+                    if (!warp_.IsActive()) TransformFilter::MapPointForward(tp, aspect, fx, fy);
+                    return fx;
+                };
+                const float faceCx =
+                    std::max(0.0f, std::min(1.0f, (mapX(1) + mapX(234) + mapX(454)) / 3.0f));
+                if (!crop43TrackInit_) {
+                    crop43SmoothX_ = faceCx;
+                    crop43TrackInit_ = true;
+                } else {
+                    const float diff = faceCx - crop43SmoothX_;
+                    if (std::fabs(diff) > 0.022f) {
+                        const float target =
+                            faceCx - (diff > 0.0f ? 0.022f : -0.022f);
+                        crop43SmoothX_ += (target - crop43SmoothX_) * 0.085f;
+                    }
+                }
+                const float biasShift = pan * (0.5f * (float)maxX0 / (float)rawW);
+                const float finalCx = crop43SmoothX_ + biasShift;
+                x0 = (int)std::lround(finalCx * (float)rawW - (float)cropW * 0.5f);
+            } else {
+                crop43TrackInit_ = false;
+                x0 = (int)std::lround((0.5f + 0.5f * pan) * (float)maxX0);
+            }
+            x0 = std::max(0, std::min(maxX0, x0));
+            lastCrop43X0_ = x0;
+        } else {
+            // Bypass split-compare pass: reuse exact x0 so raw & beauty halves align pixel-for-pixel.
+            x0 = std::max(0, std::min(maxX0, lastCrop43X0_));
+        }
+
+        crop43Scratch_.resize(static_cast<size_t>(cropW) * rawH * 4);
+        const size_t srcStride = static_cast<size_t>(rawW) * 4;
+        const size_t dstStride = static_cast<size_t>(cropW) * 4;
+        const size_t byteOff = static_cast<size_t>(x0) * 4;
+        for (int y = 0; y < rawH; ++y) {
+            std::memcpy(crop43Scratch_.data() + static_cast<size_t>(y) * dstStride,
+                        out + static_cast<size_t>(y) * srcStride + byteOff, dstStride);
+        }
+        stagePtr = crop43Scratch_.data();
+        stageW = cropW;
+        stageH = rawH;
+    } else if (!params.bypass) {
+        crop43TrackInit_ = false;
+    }
+
     if (portraitOutput_) {
-        portraitScratch_.resize(static_cast<size_t>(rawW) * rawH * 4);
-        RotateRgba90Ccw(out, rawW, rawH, portraitScratch_.data());
+        portraitScratch_.resize(static_cast<size_t>(stageW) * stageH * 4);
+        RotateRgba90Ccw(stagePtr, stageW, stageH, portraitScratch_.data());
         outputBuffer_ = portraitScratch_.data();
-        outputWidth_ = rawH;
-        outputHeight_ = rawW;
+        outputWidth_ = stageH;
+        outputHeight_ = stageW;
     } else {
-        outputBuffer_ = out;
-        outputWidth_ = rawW;
-        outputHeight_ = rawH;
+        outputBuffer_ = stagePtr;
+        outputWidth_ = stageW;
+        outputHeight_ = stageH;
     }
     return true;
 }

@@ -44,6 +44,7 @@ add_executable(beauty_vcam
   src/capture/camera_props.cc
   src/beauty/beauty_engine.cc
   src/beauty/freq_skin_filter.cc
+  src/beauty/portrait_detail.cc
   src/beauty/color_effect_filter.cc
   src/beauty/cube_lut.cc
   src/beauty/transform_filter.cc

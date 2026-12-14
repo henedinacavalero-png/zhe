@@ -38,15 +38,15 @@ public:
     bool Init(const std::string& modelDir, std::string& err);
     void Shutdown();
 
-    // Hands one BGRA frame to the worker. Cheap: one memcpy into the slot.
+    // Copies a native-resolution BGRA crop when locked, otherwise the full frame.
+    // The newest submission replaces any pending one; use increasing seq values.
     void Submit(const uint8_t* bgra, int width, int height, int stride, uint64_t seq);
 
-    // Latest smoothed snapshot (lock-free-ish: small mutex).
+    // Returns an invalid snapshot on expiry or a change in frame dimensions.
     FaceLandmarks Latest() const;
 
-    // Waits up to maxWaitMs for landmarks from at least targetSeq, then returns
-    // the latest snapshot. Eliminates async 1-frame makeup lag on fast ROI runs
-    // while keeping a strict latency bound so 30 fps is never jeopardised.
+    // Waits up to maxWaitMs for processing through targetSeq. A timeout or a
+    // brief miss can return an older, still-fresh snapshot with its original seq.
     FaceLandmarks WaitLatest(uint64_t targetSeq, int maxWaitMs) const;
 
     // Blocks until the worker finished everything submitted so far (tests).

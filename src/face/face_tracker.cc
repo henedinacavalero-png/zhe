@@ -20,11 +20,11 @@
 #include <windows.h>
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -52,50 +52,69 @@ std::wstring NarrowPathToWide(const std::string& s) {
     return w;
 }
 
-constexpr int kDetectShortSide = 320;  // YuNet input short side
-constexpr int kMeshSize = 192;         // FaceMesh input
 constexpr float kScoreThreshold = 0.60f;
+constexpr double kMaxAgeMs = 150.0;  // age of the input, not of the inference completion
+constexpr uint64_t kMaxLagFrames = 3;
 
 double NowMs() {
-    return (double)GetTickCount64();
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
 }
 
-// Bilinear resize of an 8-bit BGRA image into a planar float RGB buffer,
-// optionally carrying a scale/offset so callers can map coordinates back.
-void ResizeToPlanarRgb(const uint8_t* bgra, int w, int h, int stride, int dstW, int dstH,
-                       std::vector<float>& out) {
-    out.resize((size_t)dstW * dstH * 3);
-    const float sx = (float)w / (float)dstW;
-    const float sy = (float)h / (float)dstH;
-    for (int y = 0; y < dstH; ++y) {
-        const float fy = std::min((float)h - 1.0f, (y + 0.5f) * sy - 0.5f);
-        const int y0 = (int)fy;
-        const int y1 = std::min(h - 1, y0 + 1);
-        const float wy = fy - (float)y0;
-        float* r0 = out.data() + (size_t)y * dstW;
-        float* g0 = out.data() + (size_t)dstW * dstH + (size_t)y * dstW;
-        float* b0 = out.data() + (size_t)dstW * dstH * 2 + (size_t)y * dstW;
-        for (int x = 0; x < dstW; ++x) {
-            const float fx = std::min((float)w - 1.0f, (x + 0.5f) * sx - 0.5f);
-            const int x0 = (int)fx;
-            const int x1 = std::min(w - 1, x0 + 1);
-            const float wx = fx - (float)x0;
-            const uint8_t* p00 = bgra + (size_t)y0 * stride + (size_t)x0 * 4;
-            const uint8_t* p01 = bgra + (size_t)y0 * stride + (size_t)x1 * 4;
-            const uint8_t* p10 = bgra + (size_t)y1 * stride + (size_t)x0 * 4;
-            const uint8_t* p11 = bgra + (size_t)y1 * stride + (size_t)x1 * 4;
-            const float w00 = (1 - wx) * (1 - wy), w01 = wx * (1 - wy);
-            const float w10 = (1 - wx) * wy, w11 = wx * wy;
-            // BGR in memory -> RGB planes
-            const float b = p00[0] * w00 + p01[0] * w01 + p10[0] * w10 + p11[0] * w11;
-            const float g = p00[1] * w00 + p01[1] * w01 + p10[1] * w10 + p11[1] * w11;
-            const float r = p00[2] * w00 + p01[2] * w01 + p10[2] * w10 + p11[2] * w11;
-            r0[x] = r;
-            g0[x] = g;
-            b0[x] = b;
+struct MeshCrop {
+    float x, y;
+    int side;
+};
+
+MeshCrop MakeCrop(float x, float y, float bw, float bh, int w, int h) {
+    const float side = std::max(bw * w, bh * h) * 1.5f;
+    const int size = (int)std::lround(std::max(48.0f, std::min((float)std::max(w, h), side)));
+    return {(x + bw * 0.5f) * w - size * 0.5f, (y + bh * 0.5f) * h - size * 0.5f, size};
+}
+
+// The slot owns source pixels. Keep full-frame geometry even when only a native
+// resolution crop (including the bilinear neighbours) was copied into the slot.
+struct InputFrame {
+    std::vector<uint8_t> pixels;
+    int w = 0, h = 0, left = 0, top = 0, cols = 0, rows = 0;
+    uint64_t seq = 0;
+    double submittedMs = 0;
+
+    void Copy(const uint8_t* src, int width, int height, int stride, const MeshCrop& crop) {
+        w = width;
+        h = height;
+        left = top = 0;
+        cols = w;
+        rows = h;
+        if (crop.side > 0) {
+            left = std::clamp((int)std::floor(crop.x) - 1, 0, w - 1);
+            top = std::clamp((int)std::floor(crop.y) - 1, 0, h - 1);
+            cols = std::clamp((int)std::ceil(crop.x + crop.side) + 1, left + 1, w) - left;
+            rows = std::clamp((int)std::ceil(crop.y + crop.side) + 1, top + 1, h) - top;
+        }
+        const size_t pitch = (size_t)cols * 4;
+        const size_t bytes = pitch * rows;
+        if (pixels.size() < bytes) pixels.resize(bytes);
+        src += (size_t)top * stride + (size_t)left * 4;
+        if (pitch == (size_t)stride) {
+            std::memcpy(pixels.data(), src, bytes);
+        } else {
+            for (int y = 0; y < rows; ++y)
+                std::memcpy(pixels.data() + y * pitch, src + (size_t)y * stride, pitch);
         }
     }
-}
+};
+
+struct Snapshot {
+    FaceLandmarks face;
+    int w = 0, h = 0;
+    double sourceMs = 0;
+
+    bool Fresh(int width, int height, uint64_t seq, double now) const {
+        return face.valid && w == width && h == height && seq >= face.seq &&
+               seq - face.seq <= kMaxLagFrames && now - sourceMs <= kMaxAgeMs;
+    }
+};
 
 // One-Euro filter: ultra-stable when sitting still (low minCutoff suppresses
 // low-light / glasses micro-jitter), while high beta opens cutoff immediately
@@ -116,7 +135,7 @@ struct OneEuro {
 
     void Reset() { primed = false; }
 
-    float Filter(float x, double t) {
+    float Filter(float x, double t, float motionAlpha) {
         if (!primed) {
             primed = true;
             xPrev = x;
@@ -132,7 +151,7 @@ struct OneEuro {
         const float dxHat = aD * dx + (1.0f - aD) * dxPrev;
         dxPrev = dxHat;
         const float cutoff = minCutoff + beta * std::fabs(dxHat);
-        const float a = Alpha(cutoff, dt);
+        const float a = std::max(motionAlpha, Alpha(cutoff, dt));
         const float xHat = a * x + (1.0f - a) * xPrev;
         xPrev = xHat;
         return xHat;
@@ -168,24 +187,30 @@ struct FaceTracker::Impl {
     bool quit = false;
     bool pending = false;
     bool busy = false;
-    std::vector<uint8_t> frame;
-    int fw = 0, fh = 0, fstride = 0;
-    uint64_t fseq = 0;
+    InputFrame frame;
+    int submittedW = 0, submittedH = 0;
+    uint64_t submittedSeq = 0;
+    Snapshot published;          // protected by mu; never touched during inference
+    MeshCrop nextCrop{};         // only usable while the worker is idle
+    uint64_t completedSeq = 0;   // may be newer than the held landmarks
+    bool hasCompleted = false;
 
-    FaceLandmarks published;
+    // Worker-private tracking state, including all writable ORT buffers.
+    Snapshot track;
+    std::vector<float> detBuf, meshBuf;
+    float lmScaleX = 0.0f;
     OneEuro fx[FaceLandmarks::kCount];
     OneEuro fy[FaceLandmarks::kCount];
     std::array<float, FaceLandmarks::kCount * 2> prevRawPts{};
-    bool hasPrevTrack = false;
-    int framesSinceDetect = 99;
-    int badJumpStreak = 0;
-    float prevBoxX = 0.0f, prevBoxY = 0.0f, prevBoxW = 0.0f, prevBoxH = 0.0f;
-    uint64_t lastPublishedSeq = 0;
-    double lastFadeMs = 0.0;
+    int framesSinceDetect = 0;
+    bool holding = false;
+    float frameMaxScore = 0.0f;
+    int frameBad = 0;
     bool diagDone = false;
     bool meshDiagDone = false;
     bool dumpDone = false;
     bool clsDumpDone = false;
+    int roiLogs = 0, timingLogs = 0, scoreLogs = 0;
 
     // stats
     int statFrames = 0;
@@ -228,8 +253,29 @@ struct FaceTracker::Impl {
 
     void Loop();
 
-    // Runs both models on the frame currently in `frame` and updates `published`.
-    bool RunOnce(const uint8_t* bgra, int w, int h, int stride, uint64_t seq, double timestamp);
+    FaceLandmarks LatestLocked(uint64_t target) const {
+        if (quit || !published.Fresh(submittedW, submittedH, std::max(target, submittedSeq), NowMs()))
+            return {};
+        return published.face;
+    }
+
+    bool CanReuseRoi() const {
+        return track.face.valid && !holding && framesSinceDetect < 10 &&
+               track.face.boxW > 0.04f && track.face.boxH > 0.04f &&
+               !getenv("YUNET_PROBE") && !getenv("DUMP_DET") && !getenv("DUMP_CLS") &&
+               !getenv("YUNET_RAW");
+    }
+
+    void ResetTrack() {
+        track = {};
+        holding = false;
+        framesSinceDetect = 0;
+        for (auto& f : fx) f.Reset();
+        for (auto& f : fy) f.Reset();
+    }
+
+    // Success advances the whole track. A miss never updates the source timestamp.
+    bool RunOnce(const InputFrame& input);
 };
 
 // Letterbox a BGRA frame into a fixed NCHW float RGB tensor, centred, zero padded.
@@ -272,8 +318,12 @@ Letterbox FillLetterbox(const uint8_t* bgra, int w, int h, int stride, int dstW,
     return lb;
 }
 
-bool FaceTracker::Impl::RunOnce(const uint8_t* bgra, int w, int h, int stride, uint64_t seq,
-                                double timestamp) {
+bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
+    const int w = input.w, h = input.h, stride = input.cols * 4;
+    const uint8_t* bgra = input.pixels.data();
+    const double timestamp = input.submittedMs;
+    const bool usedRoiTrack = CanReuseRoi();
+    if (!usedRoiTrack && (input.cols != w || input.rows != h)) return false;
     // One-shot diagnostic (YUNET_PROBE=1): the export does not document its input
     // convention. OpenCV feeds BGR 0..255 after padding to a multiple of 32, so
     // measure all four conventions and report cls/obj maxima.
@@ -313,28 +363,17 @@ bool FaceTracker::Impl::RunOnce(const uint8_t* bgra, int w, int h, int stride, u
     }
 
     // ---------------- 1. YuNet detection OR fast previous-ROI tracking ----------------
-    // YuNet costs ~20 ms while FaceMesh costs ~14 ms. Once we have a clean lock,
-    // reuse the previous landmark bounding box as ROI for 4 frames and only
-    // re-run YuNet every 5th frame (or immediately upon loss/jump), cutting
-    // steady-state inference roughly in half.
-    float fx0 = 0.0f, fy0 = 0.0f, fw = 0.0f, fh = 0.0f;
-    bool usedRoiTrack = false;
+    // Reuse a clean lock for up to ten frames. A miss forces full detection.
+    FaceLandmarks& face = track.face;
+    float fx0 = face.boxX, fy0 = face.boxY, fw = face.boxW, fh = face.boxH;
     double tDetMs = 0.0;
     FaceBox best;
 
-    const bool canReuseRoi =
-        hasPrevTrack && framesSinceDetect < 10 && !getenv("YUNET_PROBE") && !getenv("DUMP_DET") &&
-        !getenv("DUMP_CLS") && !getenv("YUNET_RAW") && prevBoxW > 0.04f && prevBoxH > 0.04f;
-
-    if (canReuseRoi) {
-        fx0 = prevBoxX;
-        fy0 = prevBoxY;
-        fw = prevBoxW;
-        fh = prevBoxH;
-        usedRoiTrack = true;
+    if (usedRoiTrack) {
         ++framesSinceDetect;
     } else {
-        static std::vector<float> detBuf;
+        const bool rawProbe = getenv("YUNET_RAW") != nullptr;
+        float bestRank = 0.0f;
         const Letterbox lb = FillLetterbox(bgra, w, h, stride, 640, 640, detBuf);
         (void)lb;
         if (getenv("DUMP_DET") && !dumpDone) {
@@ -429,14 +468,14 @@ bool FaceTracker::Impl::RunOnce(const uint8_t* bgra, int w, int h, int stride, u
                     const float cVal = std::max(0.0f, std::min(1.0f, cls[i]));
                     const float oVal = std::max(0.0f, std::min(1.0f, obj[i]));
                     const float score = std::sqrt(cVal * oVal);
-                    if (getenv("YUNET_RAW") && score > top1Cls) {
+                    if (rawProbe && score > top1Cls) {
                         top1Cls = score;
                         top1Stride = st;
                         top1R = r; top1C = c;
                         for (int q = 0; q < 4; ++q) top1Box[q] = box[i * 4 + q];
                     }
-                    statMaxScore = std::max(statMaxScore, score);
-                    if (score < kScoreThreshold || score <= best.score) continue;
+                    frameMaxScore = std::max(frameMaxScore, score);
+                    if (score < kScoreThreshold) continue;
                     // Official OpenCV Zoo YuNet (2023mar) anchor-free decode:
                     //   cx = (col + dx) * stride, cy = (row + dy) * stride
                     //   bw = exp(dw) * stride,    bh = exp(dh) * stride
@@ -444,6 +483,16 @@ bool FaceTracker::Impl::RunOnce(const uint8_t* bgra, int w, int h, int stride, u
                     const float cy = ((float)r + box[i * 4 + 1]) * (float)st;
                     const float bw = std::exp(std::max(-4.0f, std::min(6.0f, box[i * 4 + 2]))) * (float)st;
                     const float bh = std::exp(std::max(-4.0f, std::min(6.0f, box[i * 4 + 3]))) * (float)st;
+                    if (!std::isfinite(cx) || !std::isfinite(cy) || bw < 8.0f || bh < 8.0f) continue;
+                    // Prefer the current face over a slightly higher scoring bystander.
+                    float rank = score;
+                    if (face.valid) {
+                        const float dx = (cx / 640.0f - fx0 - fw * 0.5f) / fw;
+                        const float dy = (cy / 640.0f - fy0 - fh * 0.5f) / fh;
+                        rank += 0.15f * std::max(0.0f, 1.0f - 4.0f * (dx * dx + dy * dy));
+                    }
+                    if (rank <= bestRank) continue;
+                    bestRank = rank;
                     best.x = cx - bw * 0.5f;
                     best.y = cy - bh * 0.5f;
                     best.w = bw;
@@ -457,16 +506,7 @@ bool FaceTracker::Impl::RunOnce(const uint8_t* bgra, int w, int h, int stride, u
             Logf("[yunet-top] cls=%.3f stride=%d cell=%d,%d bbox=%.4f,%.4f,%.4f,%.4f", top1Cls,
                  top1Stride, top1R, top1C, top1Box[0], top1Box[1], top1Box[2], top1Box[3]);
         }
-        if (best.score <= 0.0f || best.w < 8.0f || best.h < 8.0f) {
-            hasPrevTrack = false;
-            framesSinceDetect = 99;
-            published.valid = false;
-            published.seq = seq;
-            const float a = 1.0f - std::exp(-(float)16.0 / 1000.0f * 8.0f);
-            published.weight += (0.0f - published.weight) * a;
-            lastPublishedSeq = seq;
-            return true;
-        }
+        if (best.score <= 0.0f) return false;
         fx0 = best.x / 640.0f;
         fy0 = best.y / 640.0f;
         fw = best.w / 640.0f;
@@ -478,45 +518,36 @@ bool FaceTracker::Impl::RunOnce(const uint8_t* bgra, int w, int h, int stride, u
     // ---------------- 2. FaceMesh on a true SQUARE pixel ROI ----------------
     // MediaPipe FaceMesh expects an unstretched square crop (1.5x face box
     // side in pixels) centred on the face, independent of 16:9 vs 1:1 aspect.
-    const float boxWpx = fw * (float)w;
-    const float boxHpx = fh * (float)h;
-    const float sideF = std::max(48.0f, std::min((float)std::max(w, h),
-                                                 std::max(boxWpx, boxHpx) * 1.50f));
-    const int rw = (int)std::lround(sideF);
-    const int rh = rw;
-    const float centerXpx = (fx0 + fw * 0.5f) * (float)w;
-    const float centerYpx = (fy0 + fh * 0.5f) * (float)h;
-    const float rx = centerXpx - (float)rw * 0.5f;
-    const float ry = centerYpx - (float)rh * 0.5f;
-    if (getenv("FACE_DEBUG")) {
-        static int kk = 0;
-        if (kk < 6) {
-            ++kk;
-            Logf("[roi] track=%d box=%.3f,%.3f %.3fx%.3f crop=%.0f,%.0f %dx%d",
-                 usedRoiTrack ? 1 : 0, fx0, fy0, fw, fh, rx, ry, rw, rh);
-        }
+    const MeshCrop crop = MakeCrop(fx0, fy0, fw, fh, w, h);
+    const int rw = crop.side, rh = crop.side;
+    const float rx = crop.x, ry = crop.y;
+    const bool debug = getenv("FACE_DEBUG") != nullptr;
+    if (debug && roiLogs < 6) {
+        ++roiLogs;
+        Logf("[roi] track=%d box=%.3f,%.3f %.3fx%.3f crop=%.0f,%.0f %dx%d",
+             usedRoiTrack ? 1 : 0, fx0, fy0, fw, fh, rx, ry, rw, rh);
     }
 
-    static std::vector<float> meshBuf;
     const int mw = meshW, mh = meshH;
-    meshBuf.assign((size_t)mw * mh * 3, 0.0f);
+    meshBuf.resize((size_t)mw * mh * 3);
     // True bilinear ROI sampling into 192x192 FaceMesh input: eliminates
     // nearest-neighbor sub-pixel spatial aliasing and reduces landmark jitter.
     const float stepY = (float)rh / (float)mh;
     const float stepX = (float)rw / (float)mw;
     for (int y = 0; y < mh; ++y) {
-        const float fy = std::max(0.0f, std::min((float)(h - 1), ry + (y + 0.5f) * stepY - 0.5f));
+        const float fy = std::clamp(ry - input.top + (y + 0.5f) * stepY - 0.5f,
+                                    0.0f, (float)(input.rows - 1));
         const int y0 = (int)fy;
-        const int y1 = std::min(h - 1, y0 + 1);
+        const int y1 = std::min(input.rows - 1, y0 + 1);
         const float wy = fy - (float)y0;
         const float iwy = 1.0f - wy;
         const uint8_t* row0 = bgra + (size_t)y0 * stride;
         const uint8_t* row1 = bgra + (size_t)y1 * stride;
         for (int x = 0; x < mw; ++x) {
-            const float fx =
-                std::max(0.0f, std::min((float)(w - 1), rx + (x + 0.5f) * stepX - 0.5f));
+            const float fx = std::clamp(rx - input.left + (x + 0.5f) * stepX - 0.5f,
+                                        0.0f, (float)(input.cols - 1));
             const int x0 = (int)fx;
-            const int x1 = std::min(w - 1, x0 + 1);
+            const int x1 = std::min(input.cols - 1, x0 + 1);
             const float wx = fx - (float)x0;
             const float iwx = 1.0f - wx;
             const uint8_t* p00 = row0 + (size_t)x0 * 4;
@@ -537,12 +568,24 @@ bool FaceTracker::Impl::RunOnce(const uint8_t* bgra, int w, int h, int stride, u
     std::vector<const char*> mIn, mOut;
     for (auto& s : meshInNames) mIn.push_back(s.c_str());
     for (auto& s : meshOutNames) mOut.push_back(s.c_str());
+    // The default 468 export has a 1404-float tensor and a scalar logit.
+    // Identify them by size, not graph output order. Allow landmark-only exports.
+    auto readMesh = [](std::vector<Ort::Value>& outputs, const float*& lm, const float*& score) {
+        for (auto& output : outputs) {
+            if (!output.IsTensor()) continue;
+            const auto info = output.GetTensorTypeAndShapeInfo();
+            if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) continue;
+            if (info.GetElementCount() == FaceLandmarks::kCount * 3) lm = output.GetTensorMutableData<float>();
+            if (info.GetElementCount() == 1) score = output.GetTensorMutableData<float>();
+        }
+        return lm && (score || outputs.size() == 1);
+    };
     if (getenv("MESH_PROBE") && !meshDiagDone) {
         meshDiagDone = true;
         static const char* mn[5] = {"RGB 0..1", "BGR 0..1", "RGB 0..255", "BGR 0..255", "RGB -1..1"};
         for (int v = 0; v < 5; ++v) {
             std::vector<float> b2 = meshBuf;
-            const size_t n3 = (size_t)256 * 256;
+            const size_t n3 = (size_t)mw * mh;
             if (v == 1 || v == 3) {
                 for (size_t p3 = 0; p3 < n3; ++p3) std::swap(b2[p3 * 3 + 0], b2[p3 * 3 + 2]);
             }
@@ -552,14 +595,10 @@ bool FaceTracker::Impl::RunOnce(const uint8_t* bgra, int w, int h, int stride, u
             if (v == 4) {
                 for (auto& c3 : b2) c3 = c3 * 2.0f - 1.0f;
             }
-            std::vector<int64_t> md = {1, 256, 256, 3};
-            Ort::Value mi2 = Ort::Value::CreateTensor<float>(mem, b2.data(), b2.size(), md.data(), md.size());
-            std::vector<const char*> i2, o2;
-            for (auto& s3 : meshInNames) i2.push_back(s3.c_str());
-            for (auto& s3 : meshOutNames) o2.push_back(s3.c_str());
-            auto r2 = mesh->Run(Ort::RunOptions{nullptr}, i2.data(), &mi2, 1, o2.data(), o2.size());
-            const float* sc = r2[1].GetTensorMutableData<float>();
-            const float* l0 = r2[0].GetTensorMutableData<float>();
+            Ort::Value mi2 = Ort::Value::CreateTensor<float>(mem, b2.data(), b2.size(), meshDims.data(), meshDims.size());
+            auto r2 = mesh->Run(Ort::RunOptions{nullptr}, mIn.data(), &mi2, 1, mOut.data(), mOut.size());
+            const float *sc = nullptr, *l0 = nullptr;
+            if (!readMesh(r2, l0, sc) || !sc) continue;
             float lmn = 1e9f, lmx = -1e9f;
             for (int q = 0; q < 468; ++q) {
                 lmn = std::min(lmn, std::min(l0[q*3], l0[q*3+1]));
@@ -571,26 +610,26 @@ bool FaceTracker::Impl::RunOnce(const uint8_t* bgra, int w, int h, int stride, u
     const double tMesh0 = NowMs();
     auto meshOuts = mesh->Run(Ort::RunOptions{nullptr}, mIn.data(), &meshIn, 1, mOut.data(),
                               mOut.size());
-
-
-    const double tMeshMs = NowMs() - tMesh0;
-    if (getenv("FACE_DEBUG")) { static int tt = 0; if (tt < 4) { ++tt; Logf("[timing] det %.1f ms  mesh %.1f ms", tDetMs, tMeshMs); } }
-    const float* lm = meshOuts[0].GetTensorMutableData<float>();
-    const float* score = meshOuts.size() > 1 ? meshOuts[1].GetTensorMutableData<float>() : nullptr;
-    // Identity_1 is a raw logit (measured -16 on a bad crop), so squash it.
-    const float faceScore = score ? 1.0f / (1.0f + std::exp(-score[0])) : 1.0f;
-
-    if (getenv("FACE_DEBUG")) {
-        static int dbg = 0;
-        if (dbg < 5) {
-            ++dbg;
-            Logf("[face] box=%.3f,%.3f %.3fx%.3f (score %.2f) mesh=%.3f", fx0, fy0, fw, fh,
-                 best.score, faceScore);
-        }
+    if (debug && timingLogs < 4) {
+        ++timingLogs;
+        Logf("[timing] det %.1f ms  mesh %.1f ms", tDetMs, NowMs() - tMesh0);
     }
-    // MediaPipe tflite returns normalised [0,1]; exports that return crop pixels
-    // are detected once by looking at the value range.
-    static float lmScaleX = 0.0f;
+    const float *lm = nullptr, *score = nullptr;
+    if (!readMesh(meshOuts, lm, score) || (score && !std::isfinite(*score))) return false;
+    const float faceScore = score ? 1.0f / (1.0f + std::exp(-std::clamp(*score, -80.0f, 80.0f))) : 1.0f;
+
+    if (debug && scoreLogs < 5) {
+        ++scoreLogs;
+        Logf("[face] box=%.3f,%.3f %.3fx%.3f (score %.2f) mesh=%.3f", fx0, fy0, fw, fh,
+             best.score, faceScore);
+    }
+    // ROI-only tracking has no independent detector confirmation. A weak mesh
+    // must not feed back into the next crop, even if it looks geometrically valid.
+    if (faceScore < (usedRoiTrack ? 0.65f : 0.50f)) return false;
+    for (int i = 0; i < FaceLandmarks::kCount; ++i)
+        if (!std::isfinite(lm[i * 3]) || !std::isfinite(lm[i * 3 + 1])) return false;
+
+    // The official model returns crop pixels; some exports use [0,1].
     if (lmScaleX == 0.0f) {
         float mxv = -1e9f;
         for (int i = 0; i < 468; ++i) mxv = std::max(mxv, std::max(lm[i * 3], lm[i * 3 + 1]));
@@ -608,158 +647,146 @@ bool FaceTracker::Impl::RunOnce(const uint8_t* bgra, int w, int h, int stride, u
         const float qy = lm[i * 3 + 1] * invH;
         if (qx > -0.15f && qx < 1.15f && qy > -0.15f && qy < 1.15f) ++inside;
     }
-    const bool geomOk = (inside > (usedRoiTrack ? 425 : 400));
+    if (inside <= (usedRoiTrack ? 425 : 400)) return false;
 
     // Convert raw landmarks to full-frame normalised coordinates first so we can
     // check jump / occlusion / extreme yaw before touching One-Euro filters.
     std::array<float, FaceLandmarks::kCount * 2> cand{};
     float minX = 1.0f, minY = 1.0f, maxX = 0.0f, maxY = 0.0f;
     const bool swapXY = getenv("FACE_SWAP_XY") != nullptr;
-    if (geomOk) {
-        for (int i = 0; i < FaceLandmarks::kCount; ++i) {
-            const float px = (swapXY ? lm[i * 3 + 1] : lm[i * 3 + 0]) * invW;
-            const float py = (swapXY ? lm[i * 3 + 0] : lm[i * 3 + 1]) * invH;
-            const float nx = ((float)rx + px * (float)rw) / (float)w;
-            const float ny = ((float)ry + py * (float)rh) / (float)h;
-            cand[i * 2 + 0] = nx;
-            cand[i * 2 + 1] = ny;
-            if (nx < minX) minX = nx;
-            if (nx > maxX) maxX = nx;
-            if (ny < minY) minY = ny;
-            if (ny > maxY) maxY = ny;
-        }
+    for (int i = 0; i < FaceLandmarks::kCount; ++i) {
+        const float px = (swapXY ? lm[i * 3 + 1] : lm[i * 3 + 0]) * invW;
+        const float py = (swapXY ? lm[i * 3 + 0] : lm[i * 3 + 1]) * invH;
+        const float nx = (rx + px * rw) / w;
+        const float ny = (ry + py * rh) / h;
+        if (!std::isfinite(nx) || !std::isfinite(ny)) return false;
+        cand[i * 2 + 0] = nx;
+        cand[i * 2 + 1] = ny;
+        minX = std::min(minX, nx);
+        maxX = std::max(maxX, nx);
+        minY = std::min(minY, ny);
+        maxY = std::max(maxY, ny);
     }
+    const float visibleW = std::min(1.0f, maxX) - std::max(0.0f, minX);
+    const float visibleH = std::min(1.0f, maxY) - std::max(0.0f, minY);
+    if (visibleW * w < 0.15f * rw || visibleH * h < 0.15f * rh) return false;
 
-    // Jump / occlusion rejection: compare 8 stable facial anchors against last
-    // accepted frame normalised by inter-ocular distance. Rejects sudden
-    // teleports caused by hands/glasses covering the face.
-    bool accepted = geomOk;
-    if (accepted && hasPrevTrack) {
-        const float dxEye = prevRawPts[263 * 2 + 0] - prevRawPts[33 * 2 + 0];
-        const float dyEye = prevRawPts[263 * 2 + 1] - prevRawPts[33 * 2 + 1];
-        const float iod = std::sqrt(dxEye * dxEye + dyEye * dyEye);
-        static const int kAnchors[8] = {1, 168, 33, 133, 362, 263, 61, 291};
-        float dispSum = 0.0f;
+    // Pixel distances make horizontal and vertical motion comparable on 16:9.
+    // Only coherent movement opens all filters together; blinks and local noise
+    // stay under the individual One-Euro filters. Reject jumps before updating.
+    float motionAlpha = 0.0f;
+    if (face.valid) {
+        const float dxEye = (prevRawPts[263 * 2] - prevRawPts[33 * 2]) * w;
+        const float dyEye = (prevRawPts[263 * 2 + 1] - prevRawPts[33 * 2 + 1]) * h;
+        const float iod = std::max(4.0f, std::sqrt(dxEye * dxEye + dyEye * dyEye));
+        static constexpr int kAnchors[8] = {1, 168, 33, 133, 362, 263, 61, 291};
+        float dispSum = 0.0f, sumX = 0.0f, sumY = 0.0f;
         for (int id : kAnchors) {
-            const float dx = cand[id * 2 + 0] - prevRawPts[id * 2 + 0];
-            const float dy = cand[id * 2 + 1] - prevRawPts[id * 2 + 1];
+            const float dx = (cand[id * 2] - prevRawPts[id * 2]) * w;
+            const float dy = (cand[id * 2 + 1] - prevRawPts[id * 2 + 1]) * h;
             dispSum += std::sqrt(dx * dx + dy * dy);
+            sumX += dx;
+            sumY += dy;
         }
-        const float meanDisp = dispSum / 8.0f;
-        if (iod > 0.02f && meanDisp > 0.45f * iod) {
-            // Sudden jump (hand occlusion / spurious box): hold previous smooth
-            // landmarks for 1 frame and trigger YuNet re-detect next frame.
-            ++badJumpStreak;
-            framesSinceDetect = 99;
-            if (badJumpStreak >= 2) {
-                hasPrevTrack = false;
-                accepted = false;
-            } else {
-                // Softly fade while holding last known position.
-                published.seq = seq;
-                published.weight *= 0.7f;
-                lastPublishedSeq = seq;
-                return true;
-            }
-        } else {
-            badJumpStreak = 0;
-        }
-    } else if (!accepted) {
-        hasPrevTrack = false;
-        framesSinceDetect = 99;
-        badJumpStreak = 0;
+        if (dispSum > 8.0f * 0.45f * iod) return false;
+        const float motion = std::sqrt(sumX * sumX + sumY * sumY) / (8.0f * iod);
+        motionAlpha = 0.90f * std::clamp((motion - 0.012f) / 0.055f, 0.0f, 1.0f);
     }
 
     // Yaw symmetry guard: fade makeup smoothly on extreme side-profile turns so
     // lipstick/blusher never floats into the background.
-    float yawFactor = 1.0f;
-    if (accepted) {
-        const float noseX = cand[1 * 2 + 0];
-        const float dL = std::fabs(noseX - cand[234 * 2 + 0]);
-        const float dR = std::fabs(cand[454 * 2 + 0] - noseX);
-        const float dMax = std::max(dL, dR);
-        const float sym = (dMax > 0.005f) ? (std::min(dL, dR) / dMax) : 0.0f;
-        // Keep full strength up to ~35-40 deg three-quarter turns (normal
-        // classroom glance at whiteboard); fade smoothly on extreme profiles.
-        yawFactor = std::max(0.0f, std::min(1.0f, (sym - 0.04f) / 0.14f));
+    const float noseX = cand[1 * 2];
+    const float dL = std::fabs(noseX - cand[234 * 2]);
+    const float dR = std::fabs(cand[454 * 2] - noseX);
+    const float dMax = std::max(dL, dR);
+    const float sym = (dMax > 0.005f) ? (std::min(dL, dR) / dMax) : 0.0f;
+    face.yawFactor = std::clamp((sym - 0.04f) / 0.14f, 0.0f, 1.0f);
+    const float confidence = std::clamp((faceScore - 0.35f) / 0.50f, 0.0f, 1.0f);
+    const float target = face.yawFactor * confidence;
+    const float k = face.valid ? 1.0f - std::exp(-(float)(timestamp - track.sourceMs) / 120.0f) : 1.0f;
+    face.weight += (target - face.weight) * k;
+    face.valid = true;
+    face.seq = input.seq;
+    face.boxX = std::max(0.0f, minX);
+    face.boxY = std::max(0.0f, minY);
+    face.boxW = visibleW;
+    face.boxH = visibleH;
+    track.w = w;
+    track.h = h;
+    track.sourceMs = timestamp;
+    holding = false;
+    prevRawPts = cand;
+    for (int i = 0; i < FaceLandmarks::kCount; ++i) {
+        const float nx = cand[i * 2], ny = cand[i * 2 + 1];
+        if (nx < 0.0f || nx > 1.0f || ny < 0.0f || ny > 1.0f) ++frameBad;
+        face.pts[i * 2] = fx[i].Filter(nx, timestamp, motionAlpha);
+        face.pts[i * 2 + 1] = fy[i].Filter(ny, timestamp, motionAlpha);
     }
-
-    published.valid = accepted;
-    published.yawFactor = yawFactor;
-    published.seq = seq;
-
-    const float target = accepted ? yawFactor : 0.0f;
-    // 120 ms time constant: no visible pop when detection drops or head turns.
-    const float k = 1.0f - std::exp(-(float)(timestamp - lastFadeMs) / 120.0f);
-    published.weight += (target - published.weight) * std::max(0.0f, std::min(1.0f, k));
-    lastFadeMs = timestamp;
-
-    if (accepted) {
-        prevRawPts = cand;
-        hasPrevTrack = true;
-        prevBoxX = std::max(0.0f, minX);
-        prevBoxY = std::max(0.0f, minY);
-        prevBoxW = std::max(0.01f, std::min(1.0f, maxX) - prevBoxX);
-        prevBoxH = std::max(0.01f, std::min(1.0f, maxY) - prevBoxY);
-
-        for (int i = 0; i < FaceLandmarks::kCount; ++i) {
-            const float nx = cand[i * 2 + 0];
-            const float ny = cand[i * 2 + 1];
-            if (nx < 0.0f || nx > 1.0f || ny < 0.0f || ny > 1.0f) ++statBad;
-            published.pts[i * 2 + 0] = fx[i].Filter(nx, timestamp);
-            published.pts[i * 2 + 1] = fy[i].Filter(ny, timestamp);
-        }
-        // jitter probe: x of a few stable points, raw vs filtered
-        for (int s = 0; s < 5; ++s) {
-            const int pi = kSamplePts[s];
-            rawS[s] += cand[pi * 2 + 0];
-            rawQ[s] += (double)cand[pi * 2 + 0] * cand[pi * 2 + 0];
-            smS[s] += published.pts[pi * 2 + 0];
-            smQ[s] += (double)published.pts[pi * 2 + 0] * published.pts[pi * 2 + 0];
-        }
-        ++jitterN;
-        published.boxX = prevBoxX;
-        published.boxY = prevBoxY;
-        published.boxW = prevBoxW;
-        published.boxH = prevBoxH;
-        ++statHits;
-    } else {
-        for (int i = 0; i < FaceLandmarks::kCount; ++i) {
-            fx[i].Reset();
-            fy[i].Reset();
-        }
-    }
-    lastPublishedSeq = seq;
     return true;
 }
 
 void FaceTracker::Impl::Loop() {
-    std::vector<uint8_t> local;
+    InputFrame local;
     for (;;) {
-        uint64_t seq = 0;
-        int w = 0, h = 0, stride = 0;
         {
             std::unique_lock<std::mutex> lk(mu);
             cv.wait(lk, [this] { return quit || pending; });
             if (quit) return;
-            local.swap(frame);
-            w = fw;
-            h = fh;
-            stride = fstride;
-            seq = fseq;
+            std::swap(local, frame);
             pending = false;
             busy = true;
         }
         const double t0 = NowMs();
-        RunOnce(local.data(), w, h, stride, seq, t0);
+        frameMaxScore = 0.0f;
+        frameBad = 0;
+        if (track.face.valid && !track.Fresh(local.w, local.h, local.seq, local.submittedMs))
+            ResetTrack();
+        bool hit = false;
+        try {
+            hit = t0 - local.submittedMs <= kMaxAgeMs && RunOnce(local);
+        } catch (const Ort::Exception& e) {
+            Logf("[face] inference failed: %s", e.what());
+        }
+        if (!hit) {
+            // Bridge one short occlusion at reduced strength. Keep the true
+            // landmark sequence and age, and never reuse this ROI on a miss.
+            if (track.face.valid && !holding && local.submittedMs - track.sourceMs <= 75.0) {
+                holding = true;
+                track.face.weight *= 0.55f;
+            } else {
+                ResetTrack();
+            }
+        }
         const double ms = NowMs() - t0;
-
-        std::lock_guard<std::mutex> lk(mu);
-        statFrames++;
-        statSum += ms;
-        statMax = std::max(statMax, ms);
-        if (statSamples.size() < 600) statSamples.push_back(ms);
-        busy = false;
+        const auto& face = track.face;
+        const MeshCrop crop = CanReuseRoi() ? MakeCrop(face.boxX, face.boxY, face.boxW, face.boxH,
+                                                      local.w, local.h) : MeshCrop{};
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            published = track;
+            nextCrop = crop;
+            completedSeq = local.seq;
+            hasCompleted = true;
+            statFrames++;
+            statMaxScore = std::max(statMaxScore, frameMaxScore);
+            statBad += frameBad;
+            statSum += ms;
+            statMax = std::max(statMax, ms);
+            if (statSamples.size() < 600) statSamples.push_back(ms);
+            if (hit) {
+                ++statHits;
+                ++jitterN;
+                for (int s = 0; s < 5; ++s) {
+                    const int i = kSamplePts[s] * 2;
+                    const double raw = prevRawPts[i], smooth = face.pts[i];
+                    rawS[s] += raw;
+                    rawQ[s] += raw * raw;
+                    smS[s] += smooth;
+                    smQ[s] += smooth * smooth;
+                }
+            }
+            busy = false;
+        }
         cv.notify_all();
     }
 }
@@ -827,62 +854,47 @@ void FaceTracker::Shutdown() {
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         impl_->quit = true;
+        impl_->pending = false;
     }
     impl_->cv.notify_all();
     impl_->worker.join();
 }
 
 void FaceTracker::Submit(const uint8_t* bgra, int width, int height, int stride, uint64_t seq) {
-    if (!impl_ || !impl_->worker.joinable() || !bgra || width <= 0 || height <= 0) return;
-    const size_t bytes = (size_t)stride * height;
-    // ROI tracking runs FaceMesh alone in ~5-8 ms on CPU, so submit every frame
-    // (full 30 Hz) to eliminate makeup/reshape trailing lag on head motion.
+    if (!impl_ || !bgra || width <= 0 || height <= 0 || stride / 4 < width) return;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
-        if (impl_->pending) return;  // worker is behind; drop this one
-        // Both networks work on <=640 px input, so copying the full 1080p frame
-        // (8 MB per submit) was pure memory traffic on the render thread.
-        // Nearest-neighbour downscale to 640 wide during the copy instead.
-        const int dw = (width > 640) ? 640 : width;
-        const int dh = (int)((long long)height * dw / width);
-        if (dw == width) {
-            impl_->frame.assign(bgra, bgra + bytes);
-            impl_->fstride = stride;
-        } else {
-            impl_->frame.resize((size_t)dw * dh * 4);
-            uint8_t* dst = impl_->frame.data();
-            for (int y = 0; y < dh; ++y) {
-                const uint8_t* srcRow = bgra + (size_t)((long long)y * height / dh) * stride;
-                uint8_t* dstRow = dst + (size_t)y * dw * 4;
-                for (int x = 0; x < dw; ++x) {
-                    const uint8_t* px = srcRow + (size_t)((long long)x * width / dw) * 4;
-                    std::memcpy(dstRow + (size_t)x * 4, px, 4);
-                }
-            }
-            impl_->fstride = dw * 4;
-        }
-        impl_->fw = dw;
-        impl_->fh = dh;
-        impl_->fseq = seq;
+        if (impl_->quit || !impl_->worker.joinable()) return;
+        const double timestamp = NowMs();
+        // While busy, the next crop is not yet known: keep the full source so
+        // the worker can also re-detect. Always replace an older pending frame.
+        MeshCrop crop{};
+        if (!impl_->busy && impl_->published.Fresh(width, height, seq, timestamp))
+            crop = impl_->nextCrop;
+        impl_->frame.Copy(bgra, width, height, stride, crop);
+        impl_->frame.submittedMs = timestamp;
+        impl_->frame.seq = seq;
+        impl_->submittedW = width;
+        impl_->submittedH = height;
+        impl_->submittedSeq = seq;
         impl_->pending = true;
     }
-    impl_->cv.notify_one();
+    impl_->cv.notify_all();
 }
 
 FaceLandmarks FaceTracker::Latest() const {
     std::lock_guard<std::mutex> lk(impl_->mu);
-    return impl_->published;
+    return impl_->LatestLocked(impl_->submittedSeq);
 }
 
 FaceLandmarks FaceTracker::WaitLatest(uint64_t targetSeq, int maxWaitMs) const {
     std::unique_lock<std::mutex> lk(impl_->mu);
     if (maxWaitMs > 0) {
         impl_->cv.wait_for(lk, std::chrono::milliseconds(maxWaitMs), [this, targetSeq] {
-            return impl_->quit ||
-                   (!impl_->busy && !impl_->pending && impl_->lastPublishedSeq >= targetSeq);
+            return impl_->quit || (impl_->hasCompleted && impl_->completedSeq >= targetSeq);
         });
     }
-    return impl_->published;
+    return impl_->LatestLocked(targetSeq);
 }
 
 void FaceTracker::WaitIdle() {
