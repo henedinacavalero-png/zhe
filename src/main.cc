@@ -3290,7 +3290,7 @@ int RunConfigProbe(const std::string& root) {
     a.beauty.flipV = true;
     a.beauty.rotation = 2;
     a.beauty.crop43 = true;
-    a.beauty.crop43AutoCenter = false;
+    a.beauty.crop43AutoCenter = true;
     a.beauty.crop43Pan = 0.35f;
     a.beauty.portrait916 = true;
     a.beauty.portraitNative = false;

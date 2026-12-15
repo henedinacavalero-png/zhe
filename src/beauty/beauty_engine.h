@@ -107,7 +107,7 @@ struct BeautyParams {
     bool flipV = false;          // 垂直翻转
     int rotation = 0;            // 0=0° / 1=90° / 2=180° / 3=270°
     bool crop43 = false;           // 真 4:3 无黑边课堂画幅 (e.g. 1440x1080)
-    bool crop43AutoCenter = true;  // 4:3 时 AI 人脸自动居中跟随
+    bool crop43AutoCenter = false; // 4:3 时 AI 人脸自动居中跟随（默认关闭）
     float crop43Pan = 0.0f;        // 4:3 水平取景微调 -1..+1 (0=居中)
 
     // Free crop + canvas placement (v5.5, replaces the removed 9:16 portrait).

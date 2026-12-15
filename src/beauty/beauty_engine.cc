@@ -824,29 +824,34 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         int x0 = maxX0 / 2;
         if (!params.bypass) {
             const float pan = std::max(-1.0f, std::min(1.0f, params.crop43Pan));
-            if (params.crop43AutoCenter && downstreamLm.valid) {
-                const float aspect = (float)in.width / (float)std::max(1, in.height);
-                auto mapX = [&](int id) {
-                    float fx = downstreamLm.pts[(size_t)id * 2 + 0];
-                    float fy = downstreamLm.pts[(size_t)id * 2 + 1];
-                    if (!warp_.IsActive()) TransformFilter::MapPointForward(tp, aspect, fx, fy);
-                    return fx;
-                };
-                const float faceCx =
-                    std::max(0.0f, std::min(1.0f, (mapX(1) + mapX(234) + mapX(454)) / 3.0f));
-                if (!crop43TrackInit_) {
-                    crop43SmoothX_ = faceCx;
-                    crop43TrackInit_ = true;
-                } else {
-                    const float diff = faceCx - crop43SmoothX_;
-                    if (std::fabs(diff) > 0.022f) {
-                        const float target =
-                            faceCx - (diff > 0.0f ? 0.022f : -0.022f);
-                        crop43SmoothX_ += (target - crop43SmoothX_) * 0.085f;
+            if (params.crop43AutoCenter) {
+                if (downstreamLm.valid) {
+                    const float aspect = (float)in.width / (float)std::max(1, in.height);
+                    auto mapX = [&](int id) {
+                        float fx = downstreamLm.pts[(size_t)id * 2 + 0];
+                        float fy = downstreamLm.pts[(size_t)id * 2 + 1];
+                        if (!warp_.IsActive()) TransformFilter::MapPointForward(tp, aspect, fx, fy);
+                        return fx;
+                    };
+                    const float faceCx =
+                        std::max(0.0f, std::min(1.0f, (mapX(1) + mapX(234) + mapX(454)) / 3.0f));
+                    if (!crop43TrackInit_) {
+                        crop43SmoothX_ = faceCx;
+                        crop43TrackInit_ = true;
+                    } else {
+                        const float diff = faceCx - crop43SmoothX_;
+                        if (std::fabs(diff) > 0.025f) {
+                            const float target =
+                                faceCx - (diff > 0.0f ? 0.025f : -0.025f);
+                            crop43SmoothX_ += (target - crop43SmoothX_) * 0.085f;
+                        }
                     }
                 }
+                // Hold the last smoothed face position when face tracking drops
+                // instead of snapping back to center (prevents jumping/shaking).
+                const float baseCx = crop43TrackInit_ ? crop43SmoothX_ : 0.5f;
                 const float biasShift = pan * (0.5f * (float)maxX0 / (float)rawW);
-                const float finalCx = crop43SmoothX_ + biasShift;
+                const float finalCx = baseCx + biasShift;
                 x0 = (int)std::lround(finalCx * (float)rawW - (float)cropW * 0.5f);
             } else {
                 crop43TrackInit_ = false;

@@ -2293,7 +2293,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     ui.params.flipV = false;
                     ui.params.rotation = 0;
                     ui.params.crop43 = false;
-                    ui.params.crop43AutoCenter = true;
+                    ui.params.crop43AutoCenter = false;
                     ui.params.crop43Pan = 0.0f;
                     ui.params.cropL = ui.params.cropR = ui.params.cropT = ui.params.cropB = 0.0f;
                     ui.params.canvasScale = 1.0f;
