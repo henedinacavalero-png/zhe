@@ -255,7 +255,7 @@ struct PortraitDetail::Worker {
 
 PortraitDetail::PortraitDetail() = default;
 PortraitDetail::~PortraitDetail() = default;
-void PortraitDetail::Shutdown() { worker_.reset(); lastTime_ = 0; map_ = {}; correction_.clear(); }
+void PortraitDetail::Shutdown() { worker_.reset(); lastTime_ = 0; smoothGain_ = 0.0f; map_ = {}; correction_.clear(); }
 void PortraitDetail::Reset() {
     if (worker_ && lastTime_ != 0) {
         std::lock_guard<std::mutex> lock(worker_->mu);
@@ -264,6 +264,7 @@ void PortraitDetail::Reset() {
         worker_->next = 0;
     }
     map_.confidence = 0;
+    smoothGain_ = 0.0f;
     correction_.clear();
     lastTime_ = 0;
 }
@@ -305,18 +306,21 @@ const PortraitMap& PortraitDetail::Update(const Frame& f, const FaceLandmarks& r
         }
     }
     auto median = [&](float* a, float fallback) {
-        if (count < 20) return fallback;
+        if (count < 12) return fallback;
         std::nth_element(a,a+count/2,a+count);
         return a[count/2];
     };
-    float k = (!lastTime_ || offline_) ? 1.0f : float(1-std::exp(-(now-lastTime_)/360.0));
-    map_.light += k*(median(luma,0.55f)-map_.light);
-    map_.yellow += k*(median(yellow,0.06f)-map_.yellow);
-    map_.redness += k*(median(red,0.10f)-map_.redness);
+    const float fbLight = lastTime_ ? map_.light : 0.55f;
+    const float fbYellow = lastTime_ ? map_.yellow : 0.06f;
+    const float fbRed = lastTime_ ? map_.redness : 0.10f;
+    float k = (!lastTime_ || offline_) ? 1.0f : float(1-std::exp(-(now-lastTime_)/500.0));
+    map_.light += k*(median(luma, fbLight)-map_.light);
+    map_.yellow += k*(median(yellow, fbYellow)-map_.yellow);
+    map_.redness += k*(median(red, fbRed)-map_.redness);
     lastTime_ = now;
 
     std::shared_ptr<const Correction> result;
-    float gain = 0;
+    float targetGain = 0.0f;
     if (retouch && raw.boxW*f.width >= 90 && raw.boxH*f.height >= 90) {
         if (!worker_) worker_ = std::make_unique<Worker>();
         Correction face{};
@@ -329,16 +333,24 @@ const PortraitMap& PortraitDetail::Update(const Frame& f, const FaceLandmarks& r
         if (result) {
             const double age = now - result->time;
             const float shift = std::hypot(face.centerX-result->centerX,face.centerY-result->centerY)/face.width;
-            gain = Unit(float((520-age)/220)) * Unit(1.6f-5*shift) *
-                   Unit(1.5f-4*std::fabs(result->width/face.width-1)) * Unit(1.25f-6*std::fabs(face.yaw-result->yaw));
+            targetGain = Unit(float((620-age)/260)) * Unit(1.6f-4.0f*shift) *
+                         Unit(1.5f-3.0f*std::fabs(result->width/face.width-1)) *
+                         Unit(1.30f-3.5f*std::fabs(face.yaw-result->yaw));
         }
     }
+    if (offline_) {
+        smoothGain_ = targetGain;
+    } else {
+        const float kG = std::clamp(k * 2.5f, 0.08f, 0.35f);
+        smoothGain_ += (targetGain - smoothGain_) * kG;
+    }
+    const float gain = (result && smoothGain_ > 0.01f) ? smoothGain_ : 0.0f;
     Raster(map_,screen,gain > 0 ? result.get() : nullptr,gain);
     // The correction texture is already face-local. Ease new low-rate estimates
     // across display frames, never the face contour or current video pixels.
     if (!offline_ && gain > 0) {
         if (correction_.empty()) correction_.assign(map_.rgba.size(), 128.0f);
-        const float blend = std::clamp(k * 4.5f,0.20f,1.0f);
+        const float blend = std::clamp(k * 3.5f,0.14f,0.85f);
         for (size_t p = 0; p < map_.rgba.size(); p += 4) {
             for (int ch = 0; ch < 3; ++ch) {
                 float& old = correction_[p+ch];
@@ -346,6 +358,8 @@ const PortraitMap& PortraitDetail::Update(const Frame& f, const FaceLandmarks& r
                 map_.rgba[p+ch] = uint8_t(old+0.5f);
             }
         }
-    } else correction_.clear();
+    } else if (smoothGain_ < 0.01f) {
+        correction_.clear();
+    }
     return map_;
 }

@@ -398,7 +398,7 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
     wasActive_ = on;
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
         auto* prog = filter_->GetGlProgram();
-        prog->SetUniformValue("weight",on ? lm.weight : 0.0f);
+        prog->SetUniformValue("weight",on ? (lm.weight * lm.yawFactor) : 0.0f);
         if (!on) return;
         prog->SetUniformValue("aspect",aspect);
         const float step = std::clamp(Length(face[291]-face[61])*0.018f,1.0f/height_,3.5f/height_);

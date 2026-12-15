@@ -52,9 +52,9 @@ std::wstring NarrowPathToWide(const std::string& s) {
     return w;
 }
 
-constexpr float kScoreThreshold = 0.60f;
-constexpr double kMaxAgeMs = 150.0;  // age of the input, not of the inference completion
-constexpr uint64_t kMaxLagFrames = 3;
+constexpr float kScoreThreshold = 0.45f;
+constexpr double kMaxAgeMs = 520.0;  // allow graceful hold + smooth fade-out on brief half-face misses
+constexpr uint64_t kMaxLagFrames = 16;
 
 double NowMs() {
     using namespace std::chrono;
@@ -135,7 +135,8 @@ struct OneEuro {
 
     void Reset() { primed = false; }
 
-    float Filter(float x, double t, float motionAlpha) {
+    float Filter(float x, double t, float motionAlpha, float cutoffScale = 1.0f,
+                 float betaScale = 1.0f) {
         if (!primed) {
             primed = true;
             xPrev = x;
@@ -150,7 +151,7 @@ struct OneEuro {
         const float aD = Alpha(dCutoff, dt);
         const float dxHat = aD * dx + (1.0f - aD) * dxPrev;
         dxPrev = dxHat;
-        const float cutoff = minCutoff + beta * std::fabs(dxHat);
+        const float cutoff = minCutoff * cutoffScale + (beta * betaScale) * std::fabs(dxHat);
         const float a = std::max(motionAlpha, Alpha(cutoff, dt));
         const float xHat = a * x + (1.0f - a) * xPrev;
         xPrev = xHat;
@@ -202,6 +203,8 @@ struct FaceTracker::Impl {
     OneEuro fx[FaceLandmarks::kCount];
     OneEuro fy[FaceLandmarks::kCount];
     std::array<float, FaceLandmarks::kCount * 2> prevRawPts{};
+    float roiX = 0.0f, roiY = 0.0f, roiW = 0.0f, roiH = 0.0f;  // unclamped smoothed full-face ROI
+    bool hasRoi = false;
     int framesSinceDetect = 0;
     bool holding = false;
     float frameMaxScore = 0.0f;
@@ -260,8 +263,8 @@ struct FaceTracker::Impl {
     }
 
     bool CanReuseRoi() const {
-        return track.face.valid && !holding && framesSinceDetect < 10 &&
-               track.face.boxW > 0.04f && track.face.boxH > 0.04f &&
+        return track.face.valid && hasRoi && !holding && framesSinceDetect < 30 &&
+               roiW > 0.04f && roiH > 0.04f &&
                !getenv("YUNET_PROBE") && !getenv("DUMP_DET") && !getenv("DUMP_CLS") &&
                !getenv("YUNET_RAW");
     }
@@ -269,6 +272,8 @@ struct FaceTracker::Impl {
     void ResetTrack() {
         track = {};
         holding = false;
+        hasRoi = false;
+        roiX = roiY = roiW = roiH = 0.0f;
         framesSinceDetect = 0;
         for (auto& f : fx) f.Reset();
         for (auto& f : fy) f.Reset();
@@ -322,7 +327,7 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
     const int w = input.w, h = input.h, stride = input.cols * 4;
     const uint8_t* bgra = input.pixels.data();
     const double timestamp = input.submittedMs;
-    const bool usedRoiTrack = CanReuseRoi();
+    bool usedRoiTrack = CanReuseRoi();
     if (!usedRoiTrack && (input.cols != w || input.rows != h)) return false;
     // One-shot diagnostic (YUNET_PROBE=1): the export does not document its input
     // convention. OpenCV feeds BGR 0..255 after padding to a multiple of 32, so
@@ -363,9 +368,13 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
     }
 
     // ---------------- 1. YuNet detection OR fast previous-ROI tracking ----------------
-    // Reuse a clean lock for up to ten frames. A miss forces full detection.
+    // Reuse a clean unclamped ROI for up to 30 frames (~1s) to prevent periodic
+    // YuNet-vs-Mesh crop jumps on partial/edge faces.
     FaceLandmarks& face = track.face;
-    float fx0 = face.boxX, fy0 = face.boxY, fw = face.boxW, fh = face.boxH;
+    float fx0 = hasRoi ? roiX : face.boxX;
+    float fy0 = hasRoi ? roiY : face.boxY;
+    float fw = hasRoi ? roiW : face.boxW;
+    float fh = hasRoi ? roiH : face.boxH;
     double tDetMs = 0.0;
     FaceBox best;
 
@@ -506,12 +515,44 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
             Logf("[yunet-top] cls=%.3f stride=%d cell=%d,%d bbox=%.4f,%.4f,%.4f,%.4f", top1Cls,
                  top1Stride, top1R, top1C, top1Box[0], top1Box[1], top1Box[2], top1Box[3]);
         }
-        if (best.score <= 0.0f) return false;
-        fx0 = best.x / 640.0f;
-        fy0 = best.y / 640.0f;
-        fw = best.w / 640.0f;
-        fh = best.h / 640.0f;
-        framesSinceDetect = 0;
+        if (best.score <= 0.0f) {
+            // YuNet often misses half-faces that FaceMesh can still track cleanly.
+            // Fall back to the existing unclamped ROI before giving up on the frame.
+            if (face.valid && hasRoi) {
+                usedRoiTrack = true;
+                ++framesSinceDetect;
+            } else {
+                return false;
+            }
+        } else {
+            const float detX = best.x / 640.0f;
+            const float detY = best.y / 640.0f;
+            const float detW = best.w / 640.0f;
+            const float detH = best.h / 640.0f;
+            if (face.valid && hasRoi) {
+                const float dcx = detX + detW * 0.5f - (roiX + roiW * 0.5f);
+                const float dcy = detY + detH * 0.5f - (roiY + roiH * 0.5f);
+                const float refSide = std::max(0.05f, std::max(roiW, roiH));
+                if (std::hypot(dcx, dcy) < 0.65f * refSide) {
+                    // Gently pull ROI toward YuNet instead of snapping the crop window.
+                    fx0 = roiX * 0.78f + detX * 0.22f;
+                    fy0 = roiY * 0.78f + detY * 0.22f;
+                    fw = roiW * 0.78f + detW * 0.22f;
+                    fh = roiH * 0.78f + detH * 0.22f;
+                } else {
+                    fx0 = detX;
+                    fy0 = detY;
+                    fw = detW;
+                    fh = detH;
+                }
+            } else {
+                fx0 = detX;
+                fy0 = detY;
+                fw = detW;
+                fh = detH;
+            }
+            framesSinceDetect = 0;
+        }
     }
 
     Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
@@ -530,13 +571,18 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
 
     const int mw = meshW, mh = meshH;
     meshBuf.resize((size_t)mw * mh * 3);
-    // True bilinear ROI sampling into 192x192 FaceMesh input: eliminates
-    // nearest-neighbor sub-pixel spatial aliasing and reduces landmark jitter.
+    // True bilinear ROI sampling into 192x192 FaceMesh input with MediaPipe-style
+    // black zero-padding outside frame edges (prevents edge-pixel streaks from
+    // distorting landmarks when half the face is off-screen).
     const float stepY = (float)rh / (float)mh;
     const float stepX = (float)rw / (float)mw;
     for (int y = 0; y < mh; ++y) {
-        const float fy = std::clamp(ry - input.top + (y + 0.5f) * stepY - 0.5f,
-                                    0.0f, (float)(input.rows - 1));
+        const float gy = ry + (y + 0.5f) * stepY - 0.5f;
+        if (gy < 0.0f || gy > (float)(h - 1)) {
+            std::memset(meshBuf.data() + (size_t)y * mw * 3, 0, (size_t)mw * 3 * sizeof(float));
+            continue;
+        }
+        const float fy = std::clamp(gy - input.top, 0.0f, (float)(input.rows - 1));
         const int y0 = (int)fy;
         const int y1 = std::min(input.rows - 1, y0 + 1);
         const float wy = fy - (float)y0;
@@ -544,8 +590,13 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
         const uint8_t* row0 = bgra + (size_t)y0 * stride;
         const uint8_t* row1 = bgra + (size_t)y1 * stride;
         for (int x = 0; x < mw; ++x) {
-            const float fx = std::clamp(rx - input.left + (x + 0.5f) * stepX - 0.5f,
-                                        0.0f, (float)(input.cols - 1));
+            float* d = meshBuf.data() + ((size_t)y * mw + x) * 3;
+            const float gx = rx + (x + 0.5f) * stepX - 0.5f;
+            if (gx < 0.0f || gx > (float)(w - 1)) {
+                d[0] = d[1] = d[2] = 0.0f;
+                continue;
+            }
+            const float fx = std::clamp(gx - input.left, 0.0f, (float)(input.cols - 1));
             const int x0 = (int)fx;
             const int x1 = std::min(input.cols - 1, x0 + 1);
             const float wx = fx - (float)x0;
@@ -555,7 +606,6 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
             const uint8_t* p10 = row1 + (size_t)x0 * 4;
             const uint8_t* p11 = row1 + (size_t)x1 * 4;
             const float w00 = iwx * iwy, w01 = wx * iwy, w10 = iwx * wy, w11 = wx * wy;
-            float* d = meshBuf.data() + ((size_t)y * mw + x) * 3;
             d[0] = (p00[2] * w00 + p01[2] * w01 + p10[2] * w10 + p11[2] * w11) * (1.0f / 255.0f);
             d[1] = (p00[1] * w00 + p01[1] * w01 + p10[1] * w10 + p11[1] * w11) * (1.0f / 255.0f);
             d[2] = (p00[0] * w00 + p01[0] * w01 + p10[0] * w10 + p11[0] * w11) * (1.0f / 255.0f);
@@ -623,9 +673,10 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
         Logf("[face] box=%.3f,%.3f %.3fx%.3f (score %.2f) mesh=%.3f", fx0, fy0, fw, fh,
              best.score, faceScore);
     }
-    // ROI-only tracking has no independent detector confirmation. A weak mesh
-    // must not feed back into the next crop, even if it looks geometrically valid.
-    if (faceScore < (usedRoiTrack ? 0.65f : 0.50f)) return false;
+    // ROI-only tracking has no independent detector confirmation, but a half-face
+    // near the frame edge legitimately scores around 0.45..0.65. Keep thresholds
+    // permissive enough to stay locked on partial faces while rejecting noise.
+    if (faceScore < (usedRoiTrack ? 0.42f : 0.38f)) return false;
     for (int i = 0; i < FaceLandmarks::kCount; ++i)
         if (!std::isfinite(lm[i * 3]) || !std::isfinite(lm[i * 3 + 1])) return false;
 
@@ -638,16 +689,16 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
     }
     const float invW = lmScaleX, invH = lmScaleX;
 
-    // Validity from geometry + mesh confidence: a real mesh puts nearly all 468
-    // points inside the crop. When tracking from previous ROI, require a strict
-    // in-crop ratio so drift forces an immediate YuNet re-detect next frame.
+    // Validity from geometry + mesh confidence: a partial/half face at the frame
+    // edge has ~50-65% of landmarks inside the crop. Requiring 425/468 dropped
+    // half-faces constantly and caused beauty strobe/flicker.
     int inside = 0;
     for (int i = 0; i < 468; ++i) {
         const float qx = lm[i * 3] * invW;
         const float qy = lm[i * 3 + 1] * invH;
         if (qx > -0.15f && qx < 1.15f && qy > -0.15f && qy < 1.15f) ++inside;
     }
-    if (inside <= (usedRoiTrack ? 425 : 400)) return false;
+    if (inside <= (usedRoiTrack ? 260 : 230)) return false;
 
     // Convert raw landmarks to full-frame normalised coordinates first so we can
     // check jump / occlusion / extreme yaw before touching One-Euro filters.
@@ -672,55 +723,118 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
     if (visibleW * w < 0.15f * rw || visibleH * h < 0.15f * rh) return false;
 
     // Pixel distances make horizontal and vertical motion comparable on 16:9.
-    // Only coherent movement opens all filters together; blinks and local noise
-    // stay under the individual One-Euro filters. Reject jumps before updating.
+    // Only use IN-FRAME anchors and median displacement so jittery occluded /
+    // off-screen landmarks on a half-face never spike motionAlpha and blow past
+    // One-Euro smoothing.
     float motionAlpha = 0.0f;
+    bool resetFiltersForRelock = false;
     if (face.valid) {
         const float dxEye = (prevRawPts[263 * 2] - prevRawPts[33 * 2]) * w;
         const float dyEye = (prevRawPts[263 * 2 + 1] - prevRawPts[33 * 2 + 1]) * h;
         const float iod = std::max(4.0f, std::sqrt(dxEye * dxEye + dyEye * dyEye));
         static constexpr int kAnchors[8] = {1, 168, 33, 133, 362, 263, 61, 291};
-        float dispSum = 0.0f, sumX = 0.0f, sumY = 0.0f;
+        float anchorDisp[8];
+        float sumX = 0.0f, sumY = 0.0f;
+        int nVis = 0;
         for (int id : kAnchors) {
-            const float dx = (cand[id * 2] - prevRawPts[id * 2]) * w;
-            const float dy = (cand[id * 2 + 1] - prevRawPts[id * 2 + 1]) * h;
-            dispSum += std::sqrt(dx * dx + dy * dy);
+            const float cxA = cand[id * 2], cyA = cand[id * 2 + 1];
+            const float pxA = prevRawPts[id * 2], pyA = prevRawPts[id * 2 + 1];
+            if (cxA < 0.03f || cxA > 0.97f || cyA < 0.03f || cyA > 0.97f ||
+                pxA < 0.03f || pxA > 0.97f || pyA < 0.03f || pyA > 0.97f) {
+                continue;
+            }
+            const float dx = (cxA - pxA) * w;
+            const float dy = (cyA - pyA) * h;
+            anchorDisp[nVis++] = std::sqrt(dx * dx + dy * dy);
             sumX += dx;
             sumY += dy;
         }
-        if (dispSum > 8.0f * 0.45f * iod) return false;
-        const float motion = std::sqrt(sumX * sumX + sumY * sumY) / (8.0f * iod);
-        motionAlpha = 0.90f * std::clamp((motion - 0.012f) / 0.055f, 0.0f, 1.0f);
+        if (nVis > 0) {
+            std::sort(anchorDisp, anchorDisp + nVis);
+            const float medDisp = anchorDisp[nVis / 2];
+            if (medDisp > 0.45f * iod) {
+                if (!holding || usedRoiTrack) return false;
+                resetFiltersForRelock = true;
+            } else {
+                const float coherent = std::sqrt(sumX * sumX + sumY * sumY) / ((float)nVis * iod);
+                const float motion = std::min(coherent, medDisp / iod);
+                motionAlpha = 0.90f * std::clamp((motion - 0.014f) / 0.060f, 0.0f, 1.0f);
+            }
+        }
     }
 
-    // Yaw symmetry guard: fade makeup smoothly on extreme side-profile turns so
-    // lipstick/blusher never floats into the background.
+    // Yaw symmetry guard: smoothed independently for makeup (NaturalMakeupFilter)
+    // so extreme side-profile turns fade lipstick/blusher cleanly WITHOUT making
+    // skin smoothing/whitening pulse whenever only half the face is visible.
     const float noseX = cand[1 * 2];
     const float dL = std::fabs(noseX - cand[234 * 2]);
     const float dR = std::fabs(cand[454 * 2] - noseX);
     const float dMax = std::max(dL, dR);
     const float sym = (dMax > 0.005f) ? (std::min(dL, dR) / dMax) : 0.0f;
-    face.yawFactor = std::clamp((sym - 0.04f) / 0.14f, 0.0f, 1.0f);
-    const float confidence = std::clamp((faceScore - 0.35f) / 0.50f, 0.0f, 1.0f);
-    const float target = face.yawFactor * confidence;
-    const float k = face.valid ? 1.0f - std::exp(-(float)(timestamp - track.sourceMs) / 120.0f) : 1.0f;
-    face.weight += (target - face.weight) * k;
+    const float yawTarget = std::clamp((sym - 0.04f) / 0.14f, 0.0f, 1.0f);
+    const double dtMs = face.valid ? std::clamp(timestamp - track.sourceMs, 1.0, 250.0) : 33.0;
+    const float kYaw = face.valid ? (1.0f - std::exp(-(float)dtMs / 160.0f)) : 1.0f;
+    face.yawFactor = face.valid ? (face.yawFactor + (yawTarget - face.yawFactor) * kYaw) : yawTarget;
+
+    // Detect partial / edge-clipped / strong-profile faces so we apply extra
+    // One-Euro damping on the extrapolated mesh (eliminating visible warp/skin wobble).
+    const bool partialFace = (minX < 0.02f || maxX > 0.98f || minY < 0.02f || maxY > 0.98f ||
+                              sym < 0.35f || faceScore < 0.72f);
+    const float cutoffScale = partialFace ? 0.42f : 1.0f;
+    const float betaScale = partialFace ? 0.25f : 1.0f;
+    if (partialFace) motionAlpha = std::min(motionAlpha, 0.28f);
+
+    // Master beauty weight: keep steady ~1.0 once a face is confirmed (including
+    // half-faces whose logit score hovers around 0.45..0.80) so skin whitening &
+    // smoothing never pump/fluctuate with noisy neural confidence.
+    const float target = std::clamp((faceScore - 0.18f) / 0.30f, 0.85f, 1.0f);
+    if (!face.valid) {
+        // Offline / first-frame probes get full weight immediately; live re-entry fades in smoothly.
+        face.weight = (input.seq <= 1) ? target : std::max(0.25f, face.weight);
+    }
+    const float kW = (input.seq <= 1 && !face.valid)
+                         ? 1.0f
+                         : (1.0f - std::exp(-(float)dtMs / 150.0f));
+    face.weight += (target - face.weight) * kW;
     face.valid = true;
     face.seq = input.seq;
     face.boxX = std::max(0.0f, minX);
     face.boxY = std::max(0.0f, minY);
     face.boxW = visibleW;
     face.boxH = visibleH;
+
+    // Update unclamped full-face ROI smoothly so the next FaceMesh crop never
+    // shrinks or jitters when half the face crosses a screen edge.
+    const float rawRoiW = std::max(0.04f, maxX - minX);
+    const float rawRoiH = std::max(0.04f, maxY - minY);
+    if (!hasRoi || resetFiltersForRelock) {
+        roiX = minX;
+        roiY = minY;
+        roiW = rawRoiW;
+        roiH = rawRoiH;
+        hasRoi = true;
+    } else {
+        const float rAlpha = partialFace ? 0.22f : 0.40f;
+        roiX += (minX - roiX) * rAlpha;
+        roiY += (minY - roiY) * rAlpha;
+        roiW += (rawRoiW - roiW) * rAlpha;
+        roiH += (rawRoiH - roiH) * rAlpha;
+    }
+
     track.w = w;
     track.h = h;
     track.sourceMs = timestamp;
     holding = false;
     prevRawPts = cand;
+    if (resetFiltersForRelock) {
+        for (auto& f : fx) f.Reset();
+        for (auto& f : fy) f.Reset();
+    }
     for (int i = 0; i < FaceLandmarks::kCount; ++i) {
         const float nx = cand[i * 2], ny = cand[i * 2 + 1];
         if (nx < 0.0f || nx > 1.0f || ny < 0.0f || ny > 1.0f) ++frameBad;
-        face.pts[i * 2] = fx[i].Filter(nx, timestamp, motionAlpha);
-        face.pts[i * 2 + 1] = fy[i].Filter(ny, timestamp, motionAlpha);
+        face.pts[i * 2] = fx[i].Filter(nx, timestamp, motionAlpha, cutoffScale, betaScale);
+        face.pts[i * 2 + 1] = fy[i].Filter(ny, timestamp, motionAlpha, cutoffScale, betaScale);
     }
     return true;
 }
@@ -743,23 +857,31 @@ void FaceTracker::Impl::Loop() {
             ResetTrack();
         bool hit = false;
         try {
-            hit = t0 - local.submittedMs <= kMaxAgeMs && RunOnce(local);
+            hit = t0 - local.submittedMs <= 150.0 && RunOnce(local);
         } catch (const Ort::Exception& e) {
             Logf("[face] inference failed: %s", e.what());
         }
         if (!hit) {
-            // Bridge one short occlusion at reduced strength. Keep the true
-            // landmark sequence and age, and never reuse this ROI on a miss.
-            if (track.face.valid && !holding && local.submittedMs - track.sourceMs <= 75.0) {
+            // Graceful hold + smooth fade-out: bridge brief half-face / occlusion
+            // misses cleanly without 1-frame strobe drops. Never reuse ROI while holding
+            // so every missed frame runs full-frame YuNet to re-lock immediately.
+            const double missMs = local.submittedMs - track.sourceMs;
+            if (track.face.valid && missMs <= 480.0 && track.face.weight > 0.03f) {
                 holding = true;
-                track.face.weight *= 0.55f;
+                if (missMs <= 200.0) {
+                    // Grace hold: practically steady across 1..6 frame detector flickers.
+                    track.face.weight *= 0.985f;
+                } else {
+                    // Smooth fade-out if face truly left the frame.
+                    track.face.weight *= 0.84f;
+                }
             } else {
                 ResetTrack();
             }
         }
         const double ms = NowMs() - t0;
         const auto& face = track.face;
-        const MeshCrop crop = CanReuseRoi() ? MakeCrop(face.boxX, face.boxY, face.boxW, face.boxH,
+        const MeshCrop crop = CanReuseRoi() ? MakeCrop(roiX, roiY, roiW, roiH,
                                                       local.w, local.h) : MeshCrop{};
         {
             std::lock_guard<std::mutex> lk(mu);

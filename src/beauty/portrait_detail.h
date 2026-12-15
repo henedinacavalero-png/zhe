@@ -30,4 +30,5 @@ private:
     std::vector<float> correction_;
     bool offline_ = false;
     double lastTime_ = 0;
+    float smoothGain_ = 0.0f;
 };
