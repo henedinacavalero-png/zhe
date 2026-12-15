@@ -474,9 +474,10 @@ Preset PresetFromKey(const std::string& key) {
 // Clean smooth skin with high micro-texture retention, subtle brightening/ruddy,
 // gentle under-eye lift, very restrained slimFace/bigEye + glasses protection ON,
 // zero makeup / zero filter tint / zero stickers.
-// The user's tuned everyday look (场景1, 2026-12-14). Sets every look field,
-// so applying it never leaves stale makeup, sculpt or filter values behind.
-// Camera, framing, matting and mirror are left alone.
+// The user's tuned everyday look (场景1, 2026-12-15): clean skin + sculpt only,
+// zero full-face makeup so no makeup overlay flickers on startup. Sets every
+// look field so applying it never leaves stale makeup, sculpt or filter values
+// behind. Camera, framing, matting and mirror are left alone.
 void ApplyRecommendedBeauty(BeautyParams& params) {
     params.smooth = 2.95f;
     params.skinTexture = 4.42f;
@@ -502,23 +503,23 @@ void ApplyRecommendedBeauty(BeautyParams& params) {
     params.sculpt.noseBridge = 0.419f;
     params.sculpt.noseTip = 0.551f;
     params.sculpt.browThick = 0.035f;
-    params.eyebrow = 1.57f;
+    params.eyebrow = 0.0f;
     params.browColor = 0;
-    params.lipstick = 3.31f;
+    params.lipstick = 0.0f;
     params.lipstickColor = 0;
     params.lipFinish = 0;
     params.blusher = 0.0f;
     params.blusherStyle = 0;
-    params.contour = 0.93f;
-    params.eyeshadow = 0.73f;
-    params.eyeshadowColor = 5;
+    params.contour = 0.0f;
+    params.eyeshadow = 0.0f;
+    params.eyeshadowColor = 0;
     params.eyeliner = 0.0f;
     params.eyelinerColor = 0;
-    params.aegyoSal = 1.31f;
+    params.aegyoSal = 0.0f;
     params.contactLens = 0.0f;
     params.contactShade = 0;
-    params.brightEye = 10.0f;
-    params.whitenTeeth = 10.0f;
+    params.brightEye = 0.0f;
+    params.whitenTeeth = 0.0f;
     params.autoColorAlign = false;
     params.shadowLift = params.highlightRoll = params.faceLight = params.softGlow = 0.0f;
     params.contrast = params.vibrance = params.warmth = params.tint = 0.0f;

@@ -4366,11 +4366,29 @@ int main(int argc, char** argv) {
         outH = h;
     };
 
+    // Peek startup scene ("场景1") BEFORE starting SoftcamSink so the virtual
+    // camera immediately opens at 1440x1080 if 4:3 was saved — preventing an
+    // already-open receiver (e.g. 高途教师) from grabbing a stale 1920x1080
+    // mapping during window creation.
+    bool initialCrop43 = cfg.beauty.crop43;
+    if (!autoOpenForSnapshot) {
+        const std::string startupPresetsDir = rootUtf8 + "\\presets";
+        for (const auto& up : ScanUserPresets(startupPresetsDir)) {
+            if (up.name == "场景1") {
+                BeautyParams peeked;
+                if (LoadUserPresetFile(up.fullPath, peeked)) {
+                    initialCrop43 = peeked.crop43;
+                }
+                break;
+            }
+        }
+    }
+
     SoftcamSink sink;
     int sinkW = 0, sinkH = 0;
     computeSinkDims((autoOpenForSnapshot && capture.Width() > 0) ? capture.Width() : cfg.width,
                     (autoOpenForSnapshot && capture.Height() > 0) ? capture.Height() : cfg.height,
-                    cfg.beauty.crop43, cfg.portraitOutput, sinkW, sinkH);
+                    initialCrop43, cfg.portraitOutput, sinkW, sinkH);
     int sinkFps = autoOpenForSnapshot ? EffectiveFps(capture, cfg.fps)
                                       : (cfg.fps > 0 ? cfg.fps : 30);
     // Always enable virtual camera streaming by default on launch
@@ -4549,6 +4567,45 @@ int main(int argc, char** argv) {
         nextStandbyPushMs = NowMs() + 500.0;
     };
     if (!ui.cameraAdded) pushStandbyToOutputs();
+
+    bool lastSinkCrop43 = ui.params.crop43;
+    bool lastSinkPortrait = ui.portraitOutput;
+    int pendingSinkW = 0, pendingSinkH = 0;
+    double nextSinkRetryMs = 0.0;
+    auto renegotiateSink = [&](int wantW, int wantH, const char* reason, bool& outWasConnected) -> bool {
+        outWasConnected = false;
+        if (!pushEnabled) return false;
+        if (sink.Running() && sink.Width() == wantW && sink.Height() == wantH) {
+            pendingSinkW = pendingSinkH = 0;
+            return true;
+        }
+        const int targetFps = ui.cameraAdded ? EffectiveFps(capture, cfg.fps)
+                                             : (cfg.fps > 0 ? cfg.fps : 30);
+        outWasConnected = sink.Running() && sink.IsConnected();
+        // Deactivate old shared memory so any connected DirectShow receiver
+        // (e.g. 高途教师 / OBS) sees m_is_active==0 within ~33 ms and calls
+        // releaseFrameBuffer(), letting CreateFileMapping succeed with new dims.
+        sink.Stop();
+        std::string rerr;
+        const int maxAttempts = outWasConnected ? 25 : 6;  // up to ~750 ms if connected
+        for (int attempt = 0; attempt < maxAttempts; ++attempt) {
+            if (sink.Start(wantW, wantH, targetFps, rerr)) {
+                pendingSinkW = pendingSinkH = 0;
+                Logf("[PUSH] renegotiated virtual camera to %dx%d (%s, wasConnected=%d, attempt=%d)",
+                     wantW, wantH, reason, outWasConnected ? 1 : 0, attempt + 1);
+                if (!ui.cameraAdded) pushStandbyToOutputs();
+                return true;
+            }
+            Sleep(30);
+        }
+        // Receiver still holds the old shared memory; keep retrying in main loop.
+        pendingSinkW = wantW;
+        pendingSinkH = wantH;
+        nextSinkRetryMs = NowMs() + 250.0;
+        Logf("[PUSH] renegotiate %dx%d (%s) waiting for receiver release: %s",
+             wantW, wantH, reason, rerr.c_str());
+        return false;
+    };
 
     Frame work;
     std::vector<uint8_t> beautySplitBuf;
@@ -5728,38 +5785,45 @@ int main(int argc, char** argv) {
                     ui.params.canvasScale = 1.0f;
                     ui.params.canvasOffX = ui.params.canvasOffY = 0.0f;
                 }
+                // Persist 4:3 toggle to config.json immediately so reopening the app
+                // always starts Softcam at the right resolution.
+                {
+                    AppConfig updated = cfg;
+                    updated.beauty.crop43 = ui.params.crop43;
+                    updated.beauty.crop43AutoCenter = ui.params.crop43AutoCenter;
+                    updated.beauty.crop43Pan = ui.params.crop43Pan;
+                    std::string cerr;
+                    if (SaveConfig(configPath, updated, cerr)) {
+                        cfg.beauty.crop43 = ui.params.crop43;
+                        cfg.beauty.crop43AutoCenter = ui.params.crop43AutoCenter;
+                        cfg.beauty.crop43Pan = ui.params.crop43Pan;
+                    }
+                }
+                lastSinkCrop43 = ui.params.crop43;
                 int wantW = 0, wantH = 0;
                 computeSinkDims((ui.cameraAdded && capture.Width() > 0) ? capture.Width() : cfg.width,
                                 (ui.cameraAdded && capture.Height() > 0) ? capture.Height() : cfg.height,
                                 ui.params.crop43, ui.portraitOutput, wantW, wantH);
-                if (pushEnabled && sink.Running() &&
-                    (sink.Width() != wantW || sink.Height() != wantH)) {
-                    if (!sink.IsConnected()) {
-                        // Safe to renegotiate virtual camera format immediately when no receiver is connected.
-                        const int targetFps = ui.cameraAdded ? EffectiveFps(capture, cfg.fps)
-                                                             : (cfg.fps > 0 ? cfg.fps : 30);
-                        sink.Stop();
-                        std::string rerr;
-                        if (sink.Start(wantW, wantH, targetFps, rerr)) {
-                            Logf("[PUSH] renegotiated virtual camera to %dx%d (%s)", wantW, wantH,
-                                 ui.params.crop43 ? "4:3" : "16:9");
-                            ui.toastText = ui.params.crop43
-                                               ? "已切换真 4:3 无黑边输出（1440×1080）"
-                                               : "已恢复 16:9 原比例输出（1920×1080）";
-                            ui.toastUntilMs = NowMs() + 2600.0;
-                        } else {
-                            pushEnabled = false;
-                            ui.pushEnabled = false;
-                            Logf("[PUSH] renegotiate %dx%d failed: %s", wantW, wantH, rerr.c_str());
-                        }
-                    } else {
+                if (pushEnabled) {
+                    bool wasConn = false;
+                    const bool ok = renegotiateSink(wantW, wantH, ui.params.crop43 ? "4:3" : "16:9", wasConn);
+                    if (ok && !wasConn) {
                         ui.toastText = ui.params.crop43
-                                           ? "已切换真 4:3：如接收端仍有黑边，在直播软件重开一次摄像头即可满屏"
-                                           : "已切换 16:9：如接收端比例未更新，在直播软件重开一次摄像头即可";
-                        ui.toastUntilMs = NowMs() + 3600.0;
+                                           ? "已切换真 4:3 无黑边输出（1440×1080）"
+                                           : "已恢复 16:9 原比例输出（1920×1080）";
+                        ui.toastUntilMs = NowMs() + 2600.0;
+                    } else if (ok && wasConn) {
+                        ui.toastText = ui.params.crop43
+                                           ? "已切换真 4:3（1440×1080），请在直播软件重开一次「清颜相机」生效"
+                                           : "已恢复 16:9（1920×1080），请在直播软件重开一次「清颜相机」生效";
+                        ui.toastUntilMs = NowMs() + 4000.0;
+                    } else {
+                        ui.toastText = "等待直播软件释放旧分辨率：请先关闭摄像头，再重选「清颜相机」";
+                        ui.toastUntilMs = NowMs() + 4200.0;
                     }
+                } else if (!ui.cameraAdded) {
+                    pushStandbyToOutputs();
                 }
-                if (!ui.cameraAdded) pushStandbyToOutputs();
             }
             if (ui.portraitOutput != wasPortrait) {
                 engine.SetPortraitOutput(ui.portraitOutput);
@@ -5771,7 +5835,17 @@ int main(int argc, char** argv) {
                     ui.saveFailed = true;
                     Logf("[CFG] output orientation not saved: %s", err.c_str());
                 }
-                if (!ui.cameraAdded) pushStandbyToOutputs();
+                lastSinkPortrait = ui.portraitOutput;
+                if (pushEnabled) {
+                    int wantW = 0, wantH = 0;
+                    computeSinkDims((ui.cameraAdded && capture.Width() > 0) ? capture.Width() : cfg.width,
+                                    (ui.cameraAdded && capture.Height() > 0) ? capture.Height() : cfg.height,
+                                    ui.params.crop43, ui.portraitOutput, wantW, wantH);
+                    bool wasConn = false;
+                    renegotiateSink(wantW, wantH, ui.portraitOutput ? "portrait" : "landscape", wasConn);
+                } else if (!ui.cameraAdded) {
+                    pushStandbyToOutputs();
+                }
             }
             if (startupPumpCount < 2) ++startupPumpCount;
             if (loopTrace) {
@@ -5781,11 +5855,57 @@ int main(int argc, char** argv) {
             }
             nextUiMs = NowMs() + (1000.0 / 60.0);
         }
+        // Catch 4:3 / orientation changes triggered outside the button (e.g. scene switch or reset).
+        if (ui.params.crop43 != lastSinkCrop43 || ui.portraitOutput != lastSinkPortrait) {
+            const bool cropChanged = (ui.params.crop43 != lastSinkCrop43);
+            lastSinkCrop43 = ui.params.crop43;
+            lastSinkPortrait = ui.portraitOutput;
+            if (cropChanged && cfg.beauty.crop43 != ui.params.crop43) {
+                AppConfig updated = cfg;
+                updated.beauty.crop43 = ui.params.crop43;
+                updated.beauty.crop43AutoCenter = ui.params.crop43AutoCenter;
+                updated.beauty.crop43Pan = ui.params.crop43Pan;
+                std::string cerr;
+                if (SaveConfig(configPath, updated, cerr)) {
+                    cfg.beauty.crop43 = ui.params.crop43;
+                    cfg.beauty.crop43AutoCenter = ui.params.crop43AutoCenter;
+                    cfg.beauty.crop43Pan = ui.params.crop43Pan;
+                }
+            }
+            if (pushEnabled) {
+                int wantW = 0, wantH = 0;
+                computeSinkDims((ui.cameraAdded && capture.Width() > 0) ? capture.Width() : cfg.width,
+                                (ui.cameraAdded && capture.Height() > 0) ? capture.Height() : cfg.height,
+                                ui.params.crop43, ui.portraitOutput, wantW, wantH);
+                bool wasConn = false;
+                renegotiateSink(wantW, wantH, "scene/reset", wasConn);
+            }
+        }
+        // Complete a deferred renegotiation as soon as the receiver releases the old mapping.
+        if (pushEnabled && !sink.Running() && pendingSinkW > 0 && pendingSinkH > 0 &&
+            NowMs() >= nextSinkRetryMs) {
+            const int targetFps = ui.cameraAdded ? EffectiveFps(capture, cfg.fps)
+                                                 : (cfg.fps > 0 ? cfg.fps : 30);
+            std::string rerr;
+            if (sink.Start(pendingSinkW, pendingSinkH, targetFps, rerr)) {
+                Logf("[PUSH] deferred renegotiation succeeded at %dx%d", pendingSinkW, pendingSinkH);
+                char tbuf[160];
+                sprintf_s(tbuf, sizeof(tbuf), "虚拟摄像头已切换至 %dx%d，现在可重新选择「清颜相机」",
+                          pendingSinkW, pendingSinkH);
+                ui.toastText = tbuf;
+                ui.toastUntilMs = NowMs() + 3200.0;
+                pendingSinkW = pendingSinkH = 0;
+                if (!ui.cameraAdded) pushStandbyToOutputs();
+            } else {
+                nextSinkRetryMs = NowMs() + 250.0;
+            }
+        }
         // The bottom-bar pill really starts and stops the virtual camera now:
         //  - off -> on : recreate the softcam camera at the current capture size
         //  - on -> off : scDeleteCamera, so the device disappears instead of
         //                repeating the last frame forever
         if (ui.pushEnabled != pushEnabled) {
+            pendingSinkW = pendingSinkH = 0;
             if (ui.pushEnabled) {
                 int targetW = 0, targetH = 0;
                 computeSinkDims((ui.cameraAdded && capture.Width() > 0) ? capture.Width() : cfg.width,
@@ -5796,6 +5916,8 @@ int main(int argc, char** argv) {
                 std::string perr;
                 if (sink.Start(targetW, targetH, targetFps, perr)) {
                     pushEnabled = true;
+                    lastSinkCrop43 = ui.params.crop43;
+                    lastSinkPortrait = ui.portraitOutput;
                     if (!ui.cameraAdded) pushStandbyToOutputs();
                     Logf("[PUSH] started from UI at %dx%d", targetW, targetH);
                 } else {
