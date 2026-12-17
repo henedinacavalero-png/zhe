@@ -335,24 +335,27 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
     }
 
     // ===================================================================
-    // 2. 脸型 (FACE SHAPE): 瘦脸 / V脸 / 窄脸 / 颧骨(L/R) / 下颌骨(L/R) / 下巴 / 发际线
+    // 2. 脸型 (FACE SHAPE): 瘦脸 / 小脸 / 削脸 / V脸 / 窄脸 / 颧骨(L/R) / 下颌骨(L/R) / 下巴 / 发际线
     // ===================================================================
     // One target polyline from temple to temple. Profile knots correspond to
     // anatomical landmarks, not rows of an idealised ellipse. The two sides
     // meet at 152, whose horizontal position is pinned even for unilateral edits.
     const float slim = strength(std::max(0.0f, p.slimFace));
+    const float smallFace = strength(std::max(0.0f, p.smallFace));
+    const float carve = strength(std::max(0.0f, p.carveFace));
     const float vLine = strength(std::max(0.0f, p.vFace));
     const float narrow = strength(std::max(0.0f, p.narrowFace));
     const float chin = strength(p.chin);
     const float cheek[] = {paired(p.cheekbone, p.cheekboneL), paired(p.cheekbone, p.cheekboneR)};
     const float jaw[] = {paired(p.jawbone, p.jawboneL), paired(p.jawbone, p.jawboneR)};
-    if (slim || vLine || narrow || chin || cheek[0] || cheek[1] || jaw[0] || jaw[1]) {
+    if (slim || smallFace || carve || vLine || narrow || chin || cheek[0] || cheek[1] || jaw[0] || jaw[1]) {
         struct Knot {
             int id[2];
             float slim, v, narrow, cheek, jaw, chin;
+            float shrink = 0.0f, lift = 0.0f, carve = 0.0f;
         };
         static constexpr Knot profile[] = {
-            // left/right   slim    V      narrow cheek  jaw    chin
+            // left/right   slim    V      narrow cheek  jaw    chin   shrink lift   carve
             {{109, 338}, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f},
             {{ 67, 297}, 0.04f, 0.00f, 0.22f, 0.00f, 0.00f, 0.00f},
             {{103, 332}, 0.15f, 0.00f, 0.55f, 0.00f, 0.00f, 0.00f},
@@ -360,17 +363,17 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
             {{ 21, 251}, 0.38f, 0.00f, 0.81f, 0.08f, 0.00f, 0.00f},
             {{162, 389}, 0.46f, 0.00f, 0.86f, 0.32f, 0.00f, 0.00f},
             {{127, 356}, 0.53f, 0.00f, 0.89f, 0.68f, 0.00f, 0.00f},
-            {{234, 454}, 0.62f, 0.03f, 0.93f, 1.00f, 0.00f, 0.00f},
-            {{ 93, 323}, 0.71f, 0.12f, 0.96f, 1.00f, 0.04f, 0.00f},
-            {{132, 361}, 0.83f, 0.28f, 0.99f, 0.68f, 0.22f, 0.00f},
-            {{ 58, 288}, 0.94f, 0.51f, 1.00f, 0.27f, 0.65f, 0.00f},
-            {{172, 397}, 1.00f, 0.75f, 1.00f, 0.04f, 1.00f, 0.00f},
-            {{136, 365}, 0.96f, 0.93f, 0.96f, 0.00f, 1.00f, 0.06f},
-            {{150, 379}, 0.79f, 1.00f, 0.84f, 0.00f, 0.76f, 0.19f},
-            {{149, 378}, 0.59f, 0.90f, 0.67f, 0.00f, 0.45f, 0.37f},
-            {{176, 400}, 0.35f, 0.68f, 0.44f, 0.00f, 0.19f, 0.64f},
-            {{148, 377}, 0.15f, 0.36f, 0.21f, 0.00f, 0.04f, 0.89f},
-            {{152, 152}, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 1.00f},
+            {{234, 454}, 0.62f, 0.03f, 0.93f, 1.00f, 0.00f, 0.00f, 0.08f, 0.00f, 0.00f},
+            {{ 93, 323}, 0.71f, 0.12f, 0.96f, 1.00f, 0.04f, 0.00f, 0.37f, 0.04f, 0.00f},
+            {{132, 361}, 0.83f, 0.28f, 0.99f, 0.68f, 0.22f, 0.00f, 0.76f, 0.17f, 0.16f},
+            {{ 58, 288}, 0.94f, 0.51f, 1.00f, 0.27f, 0.65f, 0.00f, 1.00f, 0.37f, 0.66f},
+            {{172, 397}, 1.00f, 0.75f, 1.00f, 0.04f, 1.00f, 0.00f, 0.96f, 0.58f, 1.00f},
+            {{136, 365}, 0.96f, 0.93f, 0.96f, 0.00f, 1.00f, 0.06f, 0.85f, 0.73f, 0.77f},
+            {{150, 379}, 0.79f, 1.00f, 0.84f, 0.00f, 0.76f, 0.19f, 0.71f, 0.83f, 0.37f},
+            {{149, 378}, 0.59f, 0.90f, 0.67f, 0.00f, 0.45f, 0.37f, 0.56f, 0.90f, 0.10f},
+            {{176, 400}, 0.35f, 0.68f, 0.44f, 0.00f, 0.19f, 0.64f, 0.39f, 0.96f, 0.00f},
+            {{148, 377}, 0.15f, 0.36f, 0.21f, 0.00f, 0.04f, 0.89f, 0.21f, 0.99f, 0.00f},
+            {{152, 152}, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 1.00f, 0.00f, 1.00f, 0.00f},
         };
         constexpr int last = (int)(sizeof(profile) / sizeof(profile[0])) - 1;
         struct Segment {
@@ -383,6 +386,13 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
             const float sign = side ? 1.0f : -1.0f;
             const Vec2 cheekDir = pNoseTip - (pt(profile[7].id[side]) + pt(profile[8].id[side])) * 0.5f;
             const Vec2 jawDir = pt(17) - (pt(profile[11].id[side]) + pt(profile[12].id[side])) * 0.5f;
+            // 削脸 follows the inward normal of the jaw angle (58 -> 136),
+            // rather than pulling the chin into a V or tracking lip motion.
+            const Vec2 jawEdge = pt(profile[12].id[side]) - pt(profile[10].id[side]);
+            const float angle = ClampF(-sign * Dot(jawEdge, axisR) /
+                                       std::max(0.04f * faceH, Dot(jawEdge, axisD)), 0.25f, 1.0f);
+            const Vec2 bevel = (axisR * -sign - axisD * angle) *
+                               (0.048f * faceW * carve / std::sqrt(1.0f + angle * angle));
             Vec2 prev{}, prevDelta{};
             for (int j = 0; j <= last; ++j) {
                 const Knot& k = profile[j];
@@ -396,6 +406,13 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
                 Vec2 delta = axisR * (-sign * inward) + axisD * (0.050f * faceH * chin * k.chin) +
                              cheekDir * (0.100f * cheek[side] * k.cheek) +
                              jawDir * (0.110f * jaw[side] * k.jaw);
+                // 小脸 starts below the glasses, then trades horizontal travel
+                // for lift towards the chin. Both sides meet with the same lift.
+                if (smallFace) {
+                    delta = delta - axisR * (sign * 0.055f * faceW * smallFace * k.shrink)
+                                  - axisD * (0.035f * faceH * smallFace * k.lift);
+                }
+                if (carve) delta = delta + bevel * k.carve;
                 // Stacked shape controls share one travel budget per contour knot.
                 const float travel = Len(delta), cap = 0.085f * faceW;
                 if (travel > cap) delta = delta * (cap / travel);
@@ -451,13 +468,37 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
         });
     }
 
-    // 发际线 (-低 / +高)
+    // 发际线 (-低 / +高). One curved band, not overlapping pulls. The mesh
+    // ends at the forehead, so taper into the hair above the estimated line.
     if (std::fabs(p.forehead) > 0.002f) {
-        const float s = strength(p.forehead);
-        const Vec2 d = axisD * (-0.045f * faceH * s);
-        addPull(pFhC, d, faceW * 0.44f, faceH * 0.26f);
-        addPull(pt(109), d * 0.65f, faceW * 0.34f, faceH * 0.22f);
-        addPull(pt(338), d * 0.65f, faceW * 0.34f, faceH * 0.22f);
+        const float travel = 0.041f * faceH * strength(p.forehead);
+        const auto height = [&](int id) { return Dot(pt(id) - pFhC, axisD) / faceH; };
+        const float browTop = std::min({height(107), height(66), height(105), height(63), height(70),
+                                        height(336), height(296), height(334), height(293), height(300)});
+        struct Temple { float invSpan, depth; };
+        const auto templeAt = [&](int id) {
+            const float span = std::fabs(Dot(pt(id) - pFhC, axisR));
+            return Temple{1.0f / ClampF(span, 0.24f * faceW, 0.44f * faceW),
+                          ClampF(height(id), 0.045f, 0.13f)};
+        };
+        const Temple temples[] = {templeAt(54), templeAt(284)};
+        const float rx = 0.56f * faceW, ry = 0.38f * faceH;
+        visit(pFhC, std::fabs(axisR.x) * rx + std::fabs(axisD.x) * ry,
+                    std::fabs(axisR.y) * rx + std::fabs(axisD.y) * ry, [&](size_t i, Vec2 q) {
+            const float x = Dot(q, axisR), y = Dot(q, axisD) / faceH;
+            const Temple& temple = temples[x > 0.0f];
+            const float u = std::fabs(x) * temple.invSpan;
+            if (u >= 1.27f || y >= browTop - 0.025f) return;
+            const float corner = SmoothStep01((u - 0.42f) / 0.68f);
+            const float arc = temple.depth * u * u;
+            // Carry the fringe with the hairline and progressively less of the
+            // crown. Fade to zero above the highest brow, including its tail.
+            const float hair = SmoothStep01((y - arc + 0.30f) / 0.28f);
+            const float brow = SmoothStep01((browTop - 0.025f - y) / std::max(0.08f, 0.14f - arc));
+            const float w = hair * brow * (1.0f - SmoothStep01((u - 0.72f) / 0.55f));
+            const float outward = (x > 0.0f ? 1.0f : -1.0f) * 0.32f * corner;
+            move(i, (axisR * outward - axisD) * (travel * w));
+        });
     }
 
     // ===================================================================
@@ -790,7 +831,8 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
         }
     }
 
-    // Lock the actual picture edges, including free-crop and 4:3 black bars.
+    // Lock only actual picture edges (including free-crop placement). True 4:3
+    // is cropped after the warp and may pan anywhere across the full frame.
     // Leave one full texel inside each edge fixed so bilinear taps cannot leak.
     Vec2 lo{}, hi{1.0f, 1.0f};
     if (!xf.FrameIdentity()) {
@@ -799,9 +841,6 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
         const Vec2 center{0.5f + xf.canvasOffX, 0.5f + xf.canvasOffY};
         lo = {std::max(0.0f, center.x - half.x), std::max(0.0f, center.y - half.y)};
         hi = {std::min(1.0f, center.x + half.x), std::min(1.0f, center.y + half.y)};
-    } else if (xf.crop43) {
-        lo.x = 0.125f;
-        hi.x = 0.875f;
     }
     for (int y = 0; y < kGridH; ++y) {
         const float v = (y + 0.5f) * invH;

@@ -524,7 +524,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
                 for (int i = 0; i < FaceLandmarks::kCount; ++i)
                     TransformFilter::MapPointForward(tp, aspect, screen.pts[2*i], screen.pts[2*i+1]);
             }
-            skin = &portraitDetail_.Update(in, landmarks_, screen, fsp.smooth > 0.01f);
+            skin = &portraitDetail_.Update(in, landmarks_, screen, fsp.smooth);
         } else if (!params.bypass) {
             portraitDetail_.Reset();
         }
@@ -550,6 +550,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         mp.contour = mkOn ? MapFace(params.contour) : 0.0f;
         mp.eyeshadow = MapFace(eyeshadowV);
         mp.eyeshadowShade = params.eyeshadowColor;
+        mp.eyelashes = mkOn ? MapFace(params.eyelashes) : 0.0f;
         mp.eyeliner = mkOn ? MapFace(params.eyeliner) : 0.0f;
         mp.eyelinerColor = params.eyelinerColor;
         mp.aegyoSal = mkOn ? MapFace(params.aegyoSal) : 0.0f;
@@ -562,7 +563,8 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         mp.nasolabial = MapFace(nasolabialV);
         mp.eyebrow = MapFace(eyebrowV);
         mp.browColor = params.browColor;
-        makeup_.Update(downstreamLm, downstreamTp, mp);
+        mp.browStyle = params.browStyle;
+        makeup_.Update(downstreamLm, downstreamTp, mp, in, landmarks_, params.bypass);
     }
 
     // Colour / light / 3D LUT pass. Slider ranges are mapped here so the shader

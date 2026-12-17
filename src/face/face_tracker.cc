@@ -204,6 +204,7 @@ struct FaceTracker::Impl {
     OneEuro fy[FaceLandmarks::kCount];
     std::array<float, FaceLandmarks::kCount * 2> prevRawPts{};
     float roiX = 0.0f, roiY = 0.0f, roiW = 0.0f, roiH = 0.0f;  // unclamped smoothed full-face ROI
+    float lastMinX = 0.0f, lastMinY = 0.0f;  // previous raw mesh corner, for crop lead
     bool hasRoi = false;
     int framesSinceDetect = 0;
     bool holding = false;
@@ -788,13 +789,12 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
     // half-faces whose logit score hovers around 0.45..0.80) so skin whitening &
     // smoothing never pump/fluctuate with noisy neural confidence.
     const float target = std::clamp((faceScore - 0.18f) / 0.30f, 0.85f, 1.0f);
-    if (!face.valid) {
-        // Offline / first-frame probes get full weight immediately; live re-entry fades in smoothly.
-        face.weight = (input.seq <= 1) ? target : std::max(0.25f, face.weight);
-    }
+    // After a miss, dtMs includes the entire time off camera. Do not apply
+    // that elapsed time as a single jump in brightness on the re-lock frame.
+    const float blendMs = holding || !face.valid ? 16.0f : std::min(50.0f, (float)dtMs);
     const float kW = (input.seq <= 1 && !face.valid)
                          ? 1.0f
-                         : (1.0f - std::exp(-(float)dtMs / 150.0f));
+                         : (1.0f - std::exp(-blendMs / 150.0f));
     face.weight += (target - face.weight) * kW;
     face.valid = true;
     face.seq = input.seq;
@@ -814,12 +814,27 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
         roiH = rawRoiH;
         hasRoi = true;
     } else {
+        // Size stays smooth. Position follows the face at once and leads by the
+        // last frame's motion: FaceMesh pulls points toward the crop centre, so
+        // a crop trailing behind the head would also drag the landmarks back.
         const float rAlpha = partialFace ? 0.22f : 0.40f;
-        roiX += (minX - roiX) * rAlpha;
-        roiY += (minY - roiY) * rAlpha;
+        const float follow = partialFace ? 0.5f : 1.0f;
+        // Below ~1 px of motion this is mesh noise, not movement: keep the old
+        // gentle EMA so a still face gets a still crop.
+        const float mdx = (minX - lastMinX) * w, mdy = (minY - lastMinY) * h;
+        const float moving = std::clamp((std::sqrt(mdx * mdx + mdy * mdy) - 0.9f) / 1.6f, 0.0f, 1.0f);
+        const float lead = (partialFace ? 0.0f : 0.85f) * moving;
+        const float maxLead = 0.25f * rawRoiW;
+        const float tx = minX + std::clamp(lead * (minX - lastMinX), -maxLead, maxLead);
+        const float ty = minY + std::clamp(lead * (minY - lastMinY), -maxLead, maxLead);
+        const float k = rAlpha + (follow - rAlpha) * moving;
+        roiX += (tx - roiX) * k;
+        roiY += (ty - roiY) * k;
         roiW += (rawRoiW - roiW) * rAlpha;
         roiH += (rawRoiH - roiH) * rAlpha;
     }
+    lastMinX = minX;
+    lastMinY = minY;
 
     track.w = w;
     track.h = h;
@@ -829,6 +844,34 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
     if (resetFiltersForRelock) {
         for (auto& f : fx) f.Reset();
         for (auto& f : fy) f.Reset();
+    } else if (fx[1].primed) {
+        // Rigid head motion is coherent across the whole mesh, so a robust
+        // median of 468 displacements is far less noisy than any single point.
+        // Move every filter state by it first: One-Euro then only smooths the
+        // per-point residual, and makeup stays glued to the eyes during a turn
+        // instead of trailing ~2 frames behind. A soft dead zone keeps the
+        // correlated sub-pixel crop jitter out when sitting still.
+        std::array<float, FaceLandmarks::kCount> ddx, ddy;
+        int n = 0;
+        for (int i = 0; i < FaceLandmarks::kCount; ++i) {
+            const float cx = cand[i * 2], cy = cand[i * 2 + 1];
+            if (cx < 0.0f || cx > 1.0f || cy < 0.0f || cy > 1.0f) continue;
+            ddx[n] = (cx - fx[i].xPrev) * w;
+            ddy[n] = (cy - fy[i].xPrev) * h;
+            ++n;
+        }
+        if (n > 40) {
+            std::nth_element(ddx.begin(), ddx.begin() + n / 2, ddx.begin() + n);
+            std::nth_element(ddy.begin(), ddy.begin() + n / 2, ddy.begin() + n);
+            const float mx = ddx[n / 2], my = ddy[n / 2];
+            const float len = std::sqrt(mx * mx + my * my);
+            const float t = std::clamp((len - 0.35f) / 1.15f, 0.0f, 1.0f);
+            const float gain = (partialFace ? 0.6f : 1.0f) * t * t * (3.0f - 2.0f * t);
+            for (int i = 0; i < FaceLandmarks::kCount; ++i) {
+                fx[i].xPrev += gain * mx / w;
+                fy[i].xPrev += gain * my / h;
+            }
+        }
     }
     for (int i = 0; i < FaceLandmarks::kCount; ++i) {
         const float nx = cand[i * 2], ny = cand[i * 2 + 1];

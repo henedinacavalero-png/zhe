@@ -39,6 +39,7 @@ struct UiState {
     bool deviceRefreshRequested = false; // user clicked refresh inside camera picker
     bool saveRequested = false;   // "保存为默认配置"
     bool nativePropsRequested = false;  // "画面调整…" -> open the driver property sheet
+    bool fluentMode = false;
     bool portraitOutput = false;  // Global final-output 90° CCW rotation, independent of scene crop.
     bool pushEnabled = true;
     bool pushConnected = false;

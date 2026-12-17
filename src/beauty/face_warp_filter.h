@@ -42,6 +42,8 @@ struct FaceWarpParams {
 
     // 2) 脸型 (Face Shape)
     float slimFace = 0.0f;      // 瘦脸 0..1
+    float smallFace = 0.0f;     // 小脸 0..1（收脸宽、提下半脸、缩短下巴）
+    float carveFace = 0.0f;     // 削脸 0..1（修下颌角）
     float vFace = 0.0f;         // V脸 0..1
     float narrowFace = 0.0f;    // 窄脸 0..1
     float cheekbone = 0.0f;     // 瘦颧骨 -1..1
@@ -121,7 +123,7 @@ struct FaceWarpParams {
             &lipPlump,    &lipPlumpUpper,&lipPlumpLower,&smile,        &mouthTilt,
             &mouthShiftX, &mouthPosY,    &browThick,    &browLength,   &browLengthL,
             &browLengthR, &browDist,     &browTilt,     &browPosY,     &browArch,
-            &browArchL,   &browArchR,
+            &browArchL,   &browArchR,   &smallFace,    &carveFace,
         };
         for (const float* v : vals) {
             if (std::fabs(*v) > 0.002f) return true;

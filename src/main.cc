@@ -180,6 +180,7 @@ uint64_t ParamsDigest(const BeautyParams& p) {
     mixF(p.nasolabial);
     mixF(p.eyebrow);
     mixI(p.browColor);
+    mixI(p.browStyle);
     mixF(p.lipstick);
     mixI(p.lipstickColor);
     mixI(p.lipFinish);
@@ -188,6 +189,9 @@ uint64_t ParamsDigest(const BeautyParams& p) {
     mixF(p.contour);
     mixF(p.eyeshadow);
     mixI(p.eyeshadowColor);
+    mixF(p.eyelashes);
+    mixF(p.eyeliner);
+    mixI(p.eyelinerColor);
     mixF(p.aegyoSal);
     mixF(p.contactLens);
     mixI(p.contactShade);
@@ -2139,7 +2143,7 @@ int RunRecordClip(int deviceIndex, const std::string& dir, int seconds, int ever
 int RunRenderClip(const std::string& root, const std::string& rootUtf8, const std::string& dir,
                   const std::string& scene, const std::string& tag, float smoothOverride,
                   float whiteOverride, float slimOverride, float eyeOverride,
-                  float noseOverride, float vFaceOverride, float narrowOverride, bool realtime) {
+                  float noseOverride, float vFaceOverride, float narrowOverride, bool realtime, bool fluent) {
     std::vector<std::string> files;
     {
         WIN32_FIND_DATAA fd;
@@ -2156,14 +2160,16 @@ int RunRenderClip(const std::string& root, const std::string& rootUtf8, const st
     }
     BeautyParams params;
     const std::string presetPath = rootUtf8 + "\\presets\\" + scene + ".json";
-    if (scene == "@natural-portrait") {
+    if (scene == "@first-scene") {
+        ApplyFirstSceneBeauty(params);
+    } else if (scene == "@natural-portrait") {
         ApplyNaturalPortrait(params);
     } else if (LoadUserPresetFile(presetPath, params)) {
         printf("[render] params from scene '%s'\n", scene.c_str());
     } else {
         printf("[render] scene '%s' not found, using built-in defaults\n", scene.c_str());
     }
-    params.mirror = false;          // keep raw geometry so cmp panels line up
+    params.mirror = getenv("RENDER_MIRROR") != nullptr;  // default: raw geometry so cmp panels line up
     params.bypass = false;
     params.chromaEnabled = false;   // no segmenter offline; judge skin/tone only
     if (smoothOverride >= 0.0f) params.smooth = smoothOverride;
@@ -2195,6 +2201,7 @@ int RunRenderClip(const std::string& root, const std::string& rootUtf8, const st
         tracker.Shutdown();
         return 2;
     }
+    eng.SetFluentMode(fluent);
     eng.SetOfflinePortrait(!realtime);
     const std::string outDir = dir + "\\render_" + tag;
     CreateDirectoryA(outDir.c_str(), nullptr);
@@ -2269,7 +2276,8 @@ int RunRenderClip(const std::string& root, const std::string& rootUtf8, const st
 
 // Exercise real tracker, asynchronous retouch worker and full GPU chain on a
 // local BGRA fixture. No camera, sender, disk capture or GUI in timed section.
-int RunPortraitBench(const std::string& root, const std::string& imagePath, int seconds) {
+int RunPortraitBench(const std::string& root, const std::string& imagePath, int seconds,
+                     bool fluent, const BeautyParams& look) {
     Frame sample;
     if (!LoadBmpBgra(imagePath, sample.data, sample.width, sample.height, sample.stride)) return 2;
     FaceTracker tracker;
@@ -2279,8 +2287,8 @@ int RunPortraitBench(const std::string& root, const std::string& imagePath, int 
         printf("[portrait] init failed: %s %s\n", error.c_str(), engine.LastError().c_str());
         return 3;
     }
-    BeautyParams look;
-    ApplyNaturalPortrait(look);
+    engine.SetFluentMode(fluent);
+    printf("[portrait] mode=%s smooth=%.2f\n", fluent ? "fluent" : "normal", look.smooth);
     tracker.Submit(sample.data.data(),sample.width,sample.height,sample.stride,1);
     tracker.WaitIdle();
     const auto lm = tracker.Latest();
@@ -2292,7 +2300,7 @@ int RunPortraitBench(const std::string& root, const std::string& imagePath, int 
     std::vector<uint8_t> baseline(engine.Output(),engine.Output()+n);
     BeautyParams skin;
     skin.white = 5.0f;
-    skin.smooth = 6.0f;
+    skin.smooth = look.smooth;
     if (!engine.Process(sample,skin)) return 5;
     size_t changed = 0;
     for (size_t i=0; i<n; i+=4)
@@ -2328,6 +2336,30 @@ int RunPortraitBench(const std::string& root, const std::string& imagePath, int 
            "private=%.1f->%.1fMB corrected_pixels=%zu\n",sample.width,sample.height,int(times.size()),faces,
            1000.0*times.size()/span,times[times.size()/2],times[size_t(0.95*(times.size()-1))],
            times.back(),memory,PrivateBytesMB(),changed);
+    // Compare the GPU-only output before and after submitting an asynchronous
+    // job. A queued result from before the toggle must never affect a later frame.
+    if (!fluent && look.smooth > 3.0f) {
+        // Pin both the geometry and exposure estimate to the same sample;
+        // the timed run above used changing tracker snapshots and a temporal EMA.
+        engine.SetLandmarks(lm);
+        engine.SetFluentMode(true);
+        engine.ResetAutoColorAlign();
+        if (!engine.Process(sample, skin)) return 11;
+        std::vector<uint8_t> gpu(engine.Output(), engine.Output() + n);
+        engine.SetFluentMode(false);
+        if (!engine.Process(sample, skin)) return 11;
+        engine.SetFluentMode(true);
+        for (int i = 0; i < 10; ++i) {
+            if (!engine.Process(sample, skin) || std::memcmp(gpu.data(), engine.Output(), n) != 0) {
+                printf("[portrait] FAIL stale result after fluent toggle\n");
+                return 11;
+            }
+        }
+        engine.SetFluentMode(false);
+        engine.SetOfflinePortrait(true);
+        if (!engine.Process(sample, skin)) return 12;
+        printf("[portrait] fluent toggle, in-flight cancellation and restart OK\n");
+    }
     return faces >= int(0.90*times.size()) ? 0 : 10;
 }
 
@@ -3004,8 +3036,10 @@ int RunBeautyProbe(const std::string& root) {
         }
         // ROI over both cheeks, below the eyes and above the mouth.
         const int rx0 = int(W * 0.38f), rx1 = int(W * 0.62f), ry0 = int(H * 0.52f), ry1 = int(H * 0.60f);
-        struct Stat { double luma = 0, red = 0, noise = 0, moved = 0; };
+        struct Stat { double luma = 0, red = 0, noise = 0, changed = 0; };
         std::vector<uint8_t> neutral;
+        int maxBackgroundDelta = 0;
+        engine.SetFluentMode(true);  // Test GPU skin without a timing-dependent neural residual.
         auto run = [&](const BeautyParams& bp, Stat& s) {
             engine.SetLandmarks(face);
             if (!engine.Process(skin, bp) || !engine.Output()) return false;
@@ -3025,9 +3059,14 @@ int RunBeautyProbe(const std::string& root) {
             s.luma /= n; s.red /= n; s.noise /= n;
             if (!neutral.empty()) {
                 size_t changed = 0;
-                for (size_t i = 0; i < neutral.size(); i += 4)
-                    if (std::abs(int(o[i + 1]) - int(neutral[i + 1])) > 8) ++changed;
-                s.moved = 100.0 * changed / (neutral.size() / 4);
+                for (size_t i = 0; i < neutral.size(); i += 4) {
+                    const int diff = std::max({std::abs(int(o[i]) - neutral[i]),
+                                               std::abs(int(o[i+1]) - neutral[i+1]),
+                                               std::abs(int(o[i+2]) - neutral[i+2])});
+                    if (diff > 8) ++changed;
+                    if (skin.data[i] == skin.data[i+2]) maxBackgroundDelta = std::max(maxBackgroundDelta, diff);
+                }
+                s.changed = 100.0 * changed / (neutral.size() / 4);
             } else {
                 neutral.assign(o, o + size_t(ow) * engine.OutputHeight() * 4);
             }
@@ -3038,11 +3077,12 @@ int RunBeautyProbe(const std::string& root) {
         Stat base;
         faceSkinOk = run(off, base);
         printf("\n=========== face controls (canonical 468 mesh, cheek ROI) ===========\n");
-        printf("%-18s %8s %8s %8s %9s\n", "case", "luma", "R-G", "grain", "moved%");
+        printf("%-18s %8s %8s %8s %9s\n", "case", "luma", "R-G", "grain", "delta>8%");
         printf("%-18s %8.1f %8.1f %8.2f %9s\n", "off", base.luma, base.red, base.noise, "-");
         struct SkinCase { const char* name; float smooth, texture, white, ruddy, light; };
         const SkinCase skinCases[] = {
-            {"smooth5", 5, 6, 0, 0, 0},    {"smooth10", 10, 6, 0, 0, 0},
+            {"smooth5", 5, 6, 0, 0, 0},    {"smooth6", 6, 6, 0, 0, 0},
+            {"smooth8", 8, 6, 0, 0, 0},    {"smooth10", 10, 6, 0, 0, 0},
             {"smooth10+keep0", 10, 0, 0, 0, 0}, {"smooth10+keep10", 10, 10, 0, 0, 0},
             {"white5", 0, 6, 5, 0, 0},     {"white10", 0, 6, 10, 0, 0},
             {"ruddy5", 0, 6, 0, 5, 0},     {"ruddy10", 0, 6, 0, 10, 0},
@@ -3056,13 +3096,17 @@ int RunBeautyProbe(const std::string& root) {
             Stat s;
             faceSkinOk = run(bp, s) && faceSkinOk;
             got[c.name] = s;
-            printf("%-18s %8.1f %8.1f %8.2f %9.1f\n", c.name, s.luma, s.red, s.noise, s.moved);
+            printf("%-18s %8.1f %8.1f %8.2f %9.1f\n", c.name, s.luma, s.red, s.noise, s.changed);
         }
         // Visible, monotonic and separable: these are the acceptance thresholds.
         auto need = [&](const char* what, bool ok) {
             printf("  %-44s %s\n", what, ok ? "OK" : "FAIL");
             faceSkinOk = faceSkinOk && ok;
         };
+        printf("  neutral background max RGB delta: %d\n", maxBackgroundDelta);
+        need("neutral surround stays neutral", maxBackgroundDelta <= 1);
+        need("smooth6 > smooth8 > smooth10 grain", got["smooth6"].noise > got["smooth8"].noise &&
+             got["smooth8"].noise > got["smooth10"].noise);
         need("smooth5 removes >=35% grain", got["smooth5"].noise < 0.65 * base.noise);
         need("smooth10 stronger than smooth5", got["smooth10"].noise < got["smooth5"].noise);
         need("texture keep 10 restores >=2x grain of keep 0",
@@ -3072,9 +3116,49 @@ int RunBeautyProbe(const std::string& root) {
         need("ruddy5 adds >=4 R-G", got["ruddy5"].red > base.red + 4.0);
         need("ruddy10 adds >=8 R-G", got["ruddy10"].red > base.red + 8.0);
         need("facelight10 lifts cheek >=8 levels", got["facelight10"].luma > base.luma + 8.0);
+        need("white5 stays near half of full lift",
+             std::abs(2*got["white5"].luma - got["white10"].luma - base.luma) < 4.0);
+
+        // Fixed mesh: verify placement in rendered pixels, not just that a
+        // shader changed the global detail score. Coordinates use the left eye.
+        auto maxDelta = [&](int x, int y, int w, int h) {
+            int peak = 0;
+            const auto* out = engine.Output();
+            for (int j = y; j < y+h; ++j) for (int i = x; i < x+w; ++i) {
+                const size_t k = (size_t(j)*W+i)*4;
+                for (int c = 0; c < 3; ++c)
+                    peak = std::max(peak, std::abs(int(out[k+c])-int(neutral[k+c])));
+            }
+            return peak;
+        };
+        bool makeupPlacement = true;
+        for (int shade = 0; shade < kEyeshadowShadeCount; ++shade) {
+            BeautyParams eyes;
+            eyes.eyeshadow = 10;
+            eyes.eyelashes = 10;
+            eyes.eyeshadowColor = shade;
+            if (!engine.Process(skin,eyes) || !engine.Output()) { makeupPlacement = false; break; }
+            const int brow = maxDelta(270,176,31,12);
+            const int lash = maxDelta(270,198,31,9);
+            printf("  eye shade %d: brow delta=%d, lash delta=%d\n",shade,brow,lash);
+            makeupPlacement = makeupPlacement && brow <= 1 && lash >= 10;
+        }
+        need("eye shades stay below brow and darken roots", makeupPlacement);
+
+        for (int mode = 0; mode < 3; ++mode) {
+            BeautyParams single = off;
+            if (mode == 0) single.eyeshadow = 10;
+            if (mode == 1) single.eyelashes = 10;
+            if (mode == 2) single.eyeliner = 10;
+            const char* names[] = {"shadow only", "lashes only", "liner only"};
+            need(names[mode], engine.Process(skin,single) && engine.Output() &&
+                 maxDelta(270,176,31,12) <= 1 && maxDelta(270,193,31,14) >= 5);
+        }
 
         struct WarpCase { const char* name; float FaceWarpParams::*field; float value; float slim = 0, eye = 0, chin = 0; };
         const WarpCase warpCases[] = {
+            {"smallFace50", &FaceWarpParams::smallFace, 0.5f}, {"smallFace100", &FaceWarpParams::smallFace, 1.0f},
+            {"carveFace50", &FaceWarpParams::carveFace, 0.5f}, {"carveFace100", &FaceWarpParams::carveFace, 1.0f},
             {"slimFace50", nullptr, 0, 5.0f},           {"slimFace100", nullptr, 0, 10.0f},
             {"bigEye50", nullptr, 0, 0, 5.0f},          {"headShrink70", &FaceWarpParams::headShrink, 0.7f},
             {"crownHeight59", &FaceWarpParams::crownHeight, 0.59f},
@@ -3103,7 +3187,7 @@ int RunBeautyProbe(const std::string& root) {
             // shift at each corner makes the eye ~12% larger.
             const double eyePx = std::hypot((face.pts[2 * 133] - face.pts[2 * 33]) * W,
                                             (face.pts[2 * 133 + 1] - face.pts[2 * 33 + 1]) * H);
-            const bool ok = c.eye > 0 ? maxPx >= 0.06 * eyePx : maxPx >= 1.5;
+            const bool ok = changed > 0 && (c.eye > 0 ? maxPx >= 0.06 * eyePx : maxPx >= 1.5);
             if (c.eye > 0) printf("  (eye width %.1f px, shift %.0f%%)\n", eyePx, 100.0 * maxPx / eyePx);
             faceWarpOk = faceWarpOk && ok;
             printf("%-18s %10.2f %10.2f  %s\n", c.name, maxPx, pct, ok ? "OK" : "FAIL");
@@ -3229,6 +3313,7 @@ int RunConfigProbe(const std::string& root) {
     const std::string path = root + "\\logs\\config_probe.json";
 
     AppConfig a;
+    a.fluentMode = true;
     a.portraitOutput = true;
     a.deviceName = "HP FHD Camera";
     a.width = 960;
@@ -3248,6 +3333,8 @@ int RunConfigProbe(const std::string& root) {
     a.beauty.sculpt.headShrink = 0.45f;
     a.beauty.sculpt.crownHeight = 0.35f;
     a.beauty.sculpt.crownWidthL = -0.25f;
+    a.beauty.sculpt.smallFace = 0.63f;
+    a.beauty.sculpt.carveFace = 0.37f;
     a.beauty.sculpt.vFace = 0.50f;
     a.beauty.sculpt.cheekboneR = 0.40f;
     a.beauty.sculpt.eyeTilt = 0.30f;
@@ -3259,6 +3346,7 @@ int RunConfigProbe(const std::string& root) {
     a.beauty.darkCircle = 4.0f;
     a.beauty.nasolabial = 3.0f;
     a.beauty.eyebrow = 4.5f;
+    a.beauty.browStyle = 3;
     a.beauty.browColor = 2;
     a.beauty.lipstick = 5.0f;
     a.beauty.lipstickColor = 4;
@@ -3268,6 +3356,7 @@ int RunConfigProbe(const std::string& root) {
     a.beauty.contour = 4.0f;
     a.beauty.eyeshadow = 4.0f;
     a.beauty.eyeshadowColor = 2;
+    a.beauty.eyelashes = 7.25f;
     a.beauty.eyeliner = 4.5f;
     a.beauty.eyelinerColor = 1;
     a.beauty.aegyoSal = 3.5f;
@@ -3375,6 +3464,8 @@ int RunConfigProbe(const std::string& root) {
           fabs(b.beauty.sculpt.headShrink - a.beauty.sculpt.headShrink) < 0.01f &&
               fabs(b.beauty.sculpt.crownHeight - a.beauty.sculpt.crownHeight) < 0.01f &&
               fabs(b.beauty.sculpt.crownWidthL - a.beauty.sculpt.crownWidthL) < 0.01f &&
+              fabs(b.beauty.sculpt.smallFace - a.beauty.sculpt.smallFace) < 0.001f &&
+              fabs(b.beauty.sculpt.carveFace - a.beauty.sculpt.carveFace) < 0.001f &&
               fabs(b.beauty.sculpt.vFace - a.beauty.sculpt.vFace) < 0.01f &&
               fabs(b.beauty.sculpt.cheekboneR - a.beauty.sculpt.cheekboneR) < 0.01f &&
               fabs(b.beauty.sculpt.eyeTilt - a.beauty.sculpt.eyeTilt) < 0.01f &&
@@ -3386,6 +3477,7 @@ int RunConfigProbe(const std::string& root) {
     check("makeup", fabs(b.beauty.darkCircle - a.beauty.darkCircle) < 0.01f &&
                         fabs(b.beauty.nasolabial - a.beauty.nasolabial) < 0.01f &&
                         fabs(b.beauty.eyebrow - a.beauty.eyebrow) < 0.01f &&
+                        b.beauty.browStyle == a.beauty.browStyle &&
                         b.beauty.browColor == a.beauty.browColor &&
                         fabs(b.beauty.lipstick - a.beauty.lipstick) < 0.01f &&
                         b.beauty.lipstickColor == a.beauty.lipstickColor &&
@@ -3395,6 +3487,7 @@ int RunConfigProbe(const std::string& root) {
                         fabs(b.beauty.contour - a.beauty.contour) < 0.01f &&
                         fabs(b.beauty.eyeshadow - a.beauty.eyeshadow) < 0.01f &&
                         b.beauty.eyeshadowColor == a.beauty.eyeshadowColor &&
+                        fabs(b.beauty.eyelashes - a.beauty.eyelashes) < 0.01f &&
                         fabs(b.beauty.eyeliner - a.beauty.eyeliner) < 0.01f &&
                         b.beauty.eyelinerColor == a.beauty.eyelinerColor &&
                         fabs(b.beauty.aegyoSal - a.beauty.aegyoSal) < 0.01f &&
@@ -3456,6 +3549,7 @@ int RunConfigProbe(const std::string& root) {
     check("mirror", b.beauty.mirror == a.beauty.mirror);
     check("preset", b.preset == a.preset);
     check("output_portrait", b.portraitOutput);
+    check("fluent_mode", b.fluentMode);
     {
         const std::string legacyPath = root + "/logs/orientation_legacy_probe.json";
         const std::wstring legacyW = Utf8ToWideLocal(legacyPath);
@@ -3463,11 +3557,22 @@ int RunConfigProbe(const std::string& root) {
         AppConfig legacy;
         bool written = false;
         if (_wfopen_s(&legacyFile, legacyW.c_str(), L"wb") == 0 && legacyFile) {
-            written = fputs("{\"portrait_916\":true,\"portrait_native\":true}", legacyFile) >= 0;
+            written = fputs(R"({"portrait_916":true,"portrait_native":true,"eyeshadow":8,"eyeliner":3})",
+                            legacyFile) >= 0;
             written = fclose(legacyFile) == 0 && written;
         }
         check("legacy portrait not activated", written && LoadConfig(legacyPath, legacy) &&
               legacy.beauty.portrait916 && !legacy.portraitOutput);
+        check("legacy eye mix derives lashes", legacy.beauty.eyelashes > 6 && legacy.beauty.eyelashes < 9);
+        legacy.beauty.eyelashes = 0;
+        AppConfig explicitZero;
+        check("explicit zero lashes stays off", SaveConfig(legacyPath,legacy,err) &&
+              LoadConfig(legacyPath,explicitZero) && explicitZero.beauty.eyelashes == 0 &&
+              explicitZero.beauty.eyeshadow == 8 && explicitZero.beauty.eyeliner == 3);
+        ApplyMakeupPreset(2,legacy.beauty);
+        check("makeup preset sets lashes", legacy.beauty.eyelashes > 0);
+        ApplyMakeupPreset(0,legacy.beauty);
+        check("remove makeup clears lashes", legacy.beauty.eyelashes == 0);
     }
     check("minimized", b.minimized == a.minimized);
     check("camera_hw count", b.cameraHw.size() == a.cameraHw.size());
@@ -3492,6 +3597,7 @@ int RunConfigProbe(const std::string& root) {
         }
         BeautyParams loadedP;
         const bool ld = sv && LoadUserPresetFile(savedPath, loadedP) &&
+                        fabs(loadedP.eyelashes - a.beauty.eyelashes) < 0.01f &&
                         fabs(loadedP.eyebrow - a.beauty.eyebrow) < 0.01f &&
                         fabs(loadedP.forehead - a.beauty.forehead) < 0.01f;
         if (sv) DeleteUserPresetFile(savedPath);
@@ -3502,6 +3608,13 @@ int RunConfigProbe(const std::string& root) {
         portrait.canvasScale = 0.75f;
         portrait.sculpt.headShrink = 0.4f;
         ApplyNaturalPortrait(portrait);
+        BeautyParams firstScene;
+        ApplyFirstSceneBeauty(firstScene);
+        check("first scene half-strength, no makeup", fabs(firstScene.smooth * 2 - portrait.smooth) < 0.001f &&
+              fabs(firstScene.bigEye * 2 - portrait.bigEye) < 0.001f &&
+              fabs(firstScene.sculpt.vFace * 2 - portrait.sculpt.vFace) < 0.001f &&
+              firstScene.skinTexture == portrait.skinTexture && firstScene.lipstick == 0 &&
+              firstScene.eyeshadow == 0 && firstScene.eyelashes == 0 && firstScene.eyeliner == 0 && firstScene.eyebrow == 0);
         std::string camera;
         const bool saved = SaveUserPreset(pDir, "自然上镜", portrait, savedPath, perr, "Camera A");
         check("natural portrait + unchanged framing", saved &&
@@ -4009,6 +4122,7 @@ int main(int argc, char** argv) {
     std::string snapshotPath;
     std::string recordClipDir, renderClipDir;
     std::string clipScene = "场景1", clipTag = "cur";
+    bool sceneSpecified = false;
     float clipSlim = -1.0f, clipEye = -1.0f, clipNose = -1.0f, clipVFace = -1.0f,
           clipNarrow = -1.0f;
     int clipEvery = 3;
@@ -4099,6 +4213,7 @@ int main(int argc, char** argv) {
         } else if (strcmp(a, "--clip-realtime") == 0) {
             clipRealtime = true;
         } else if (strncmp(a, "--scene=", 8) == 0) {
+            sceneSpecified = true;
             // Scene files use UTF-8 names, whereas CRT argv uses the system code page.
             int count = 0;
             auto args = CommandLineToArgvW(GetCommandLineW(), &count);
@@ -4211,7 +4326,18 @@ int main(int argc, char** argv) {
     if (captureCheck) return RunCaptureCheck(deviceIndex, seconds > 0 ? seconds : 5);
     if (dshowRaw) return DShowRawProbe(deviceIndex, seconds > 0 ? seconds : 4);
 
-    if (portraitBench) return RunPortraitBench(root, faceImage, seconds);
+    if (portraitBench) {
+        BeautyParams look;
+        if (sceneSpecified) {
+            if (!LoadUserPresetFile(rootUtf8 + "\\presets\\" + clipScene + ".json", look)) return 2;
+            look.chromaEnabled = false;  // no segmenter in the portrait benchmark
+        } else {
+            ApplyNaturalPortrait(look);
+        }
+        if (argSmooth) look.smooth = argParams.smooth;
+        if (argWhite) look.white = argParams.white;
+        return RunPortraitBench(root, faceImage, seconds, cfg.fluentMode, look);
+    }
     if (beautyProbe) return RunBeautyProbe(root);
     if (!recordClipDir.empty()) {
         SetConsoleOutputCP(CP_UTF8);
@@ -4224,7 +4350,7 @@ int main(int argc, char** argv) {
         return RunRenderClip(root, rootUtf8, renderClipDir, clipScene, clipTag,
                              argSmooth ? argParams.smooth : -1.0f,
                              argWhite ? argParams.white : -1.0f,
-                             clipSlim, clipEye, clipNose, clipVFace, clipNarrow, clipRealtime);
+                             clipSlim, clipEye, clipNose, clipVFace, clipNarrow, clipRealtime, cfg.fluentMode);
     }
     if (matteProbe && !faceImage.empty()) return RunMatteImageProbe(root, faceImage);
     if (engineColorProbe) return RunEngineColorProbe(root);
@@ -4445,6 +4571,8 @@ int main(int argc, char** argv) {
     ui.userPresets = ScanUserPresets(presetsDir);
     ui.softcamRegistered = IsSoftcamRegistered();
     ui.autoStartEnabled = IsAutoStartEnabledW();
+    ui.fluentMode = cfg.fluentMode;
+    engine.SetFluentMode(ui.fluentMode);
     ui.portraitOutput = cfg.portraitOutput;
     engine.SetPortraitOutput(ui.portraitOutput);
     ui.hotkeys = cfg.hotkeys;  // load persisted hotkey bindings into UI state
@@ -4477,7 +4605,7 @@ int main(int argc, char** argv) {
             ui.activeUserPreset = "场景1";
         } else {
             BeautyParams fresh;
-            ApplyRecommendedBeauty(fresh);
+            ApplyFirstSceneBeauty(fresh);
             std::string outPath, perr;
             SaveUserPreset(presetsDir, "场景1", fresh, outPath, perr, "");
             ui.userPresets = ScanUserPresets(presetsDir);
@@ -4691,7 +4819,7 @@ int main(int argc, char** argv) {
         if (clearSessionBinding && !ui.activeUserPreset.empty()) {
             sessionSceneCamera[ui.activeUserPreset].clear();
         }
-        personSegmenter.ResetTemporal();
+        if (segState.load() == 2) personSegmenter.ResetTemporal();
         pushStandbyToOutputs();
     };
 
@@ -4746,7 +4874,7 @@ int main(int argc, char** argv) {
         ui.props = capture.Props();
         if (!ui.activeUserPreset.empty()) sessionSceneCamera[ui.activeUserPreset] = devices[idx];
 
-        personSegmenter.ResetTemporal();
+        if (segState.load() == 2) personSegmenter.ResetTemporal();
         saveActiveSceneNow();
         syncSavedDigest();
         if (showToast) {
@@ -4884,6 +5012,7 @@ int main(int argc, char** argv) {
             out.beauty.bypass = false;  // the button state is never persisted
             out.preset = PresetKey(MatchPreset(out.beauty));
             out.push = pushEnabled;
+            out.fluentMode = ui.fluentMode;
             out.portraitOutput = ui.portraitOutput;
             out.minimized = cfg.minimized;
             out.hotkeys = ui.hotkeys;  // persist any hotkey changes from settings page
@@ -5472,7 +5601,6 @@ int main(int argc, char** argv) {
             ui.params.overlayOpacity = 0.0f;
             ui.params.videoFxStyle = 0;
             ui.params.animStyle = 0;
-            ui.params.eyeliner = 0.0f;
             // Only load & run FaceTracker while a face-driven slider is active.
             const BeautyParams& bp0 = ui.params;
             const bool needWarp = !bp0.muteWarp &&
@@ -5485,7 +5613,8 @@ int main(int argc, char** argv) {
             const bool needMakeup = !bp0.muteMakeup &&
                                     (bp0.eyebrow > 0.01f || bp0.lipstick > 0.01f ||
                                      bp0.blusher > 0.01f || bp0.contour > 0.01f ||
-                                     bp0.eyeshadow > 0.01f || bp0.aegyoSal > 0.01f ||
+                                     bp0.eyeshadow > 0.01f || bp0.eyelashes > 0.01f || bp0.eyeliner > 0.01f ||
+                                     bp0.aegyoSal > 0.01f ||
                                      bp0.contactLens > 0.01f || bp0.brightEye > 0.01f ||
                                      bp0.whitenTeeth > 0.01f);
             const bool needExpr = !bp0.muteExpr && !bp0.stickerPath.empty();
@@ -5774,9 +5903,23 @@ int main(int argc, char** argv) {
             const uint8_t* pRaw = haveSplit ? rawSplitBuf.data() : nullptr;
             const int pw = !showVideo ? 0 : (haveSplit ? splitW : engine.OutputWidth());
             const int ph = !showVideo ? 0 : (haveSplit ? splitH : engine.OutputHeight());
+            const bool wasFluent = ui.fluentMode;
             const bool wasPortrait = ui.portraitOutput;
             const bool wasCrop43 = ui.params.crop43;
             window.Pump(ui, pBeauty, pw, ph, pRaw);
+            if (ui.fluentMode != wasFluent) {
+                engine.SetFluentMode(ui.fluentMode);
+                cfg.fluentMode = ui.fluentMode;
+                std::string error;
+                if (!SaveConfig(configPath, cfg, error)) {
+                    ui.saveFailed = true;
+                    ui.toastText = "流畅模式已切换，但配置保存失败";
+                    Logf("[CFG] fluent mode not saved: %s", error.c_str());
+                } else {
+                    ui.toastText = ui.fluentMode ? "已开启流畅模式 · GPU 美肤" : "已恢复标准模式";
+                }
+                ui.toastUntilMs = NowMs() + 2300.0;
+            }
             if (ui.params.crop43 != wasCrop43) {
                 if (ui.params.crop43) {
                     // Turning on true 4:3 clears free-crop so 1440x1080 takes effect immediately.

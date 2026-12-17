@@ -106,19 +106,16 @@ const char* kColorEffectFragmentShader = R"(
 
         vec3 g = c;
         if (toneStyle == 1) {
-            // 1 清透冷白: bright airy cool-white skin, strong de-yellow, ice-blue soft-light wash
-            g = pow(max(c, vec3(0.0001)), vec3(0.92, 0.90, 0.85));
-            g = blendSoftLight(g, vec3(0.46, 0.54, 0.68));
-            g = g + vec3(-0.01, 0.02, 0.06) * sh + vec3(0.03);
-            float gl = dot(g, vec3(0.299, 0.587, 0.114));
-            g = mix(vec3(gl), g, 1.08);
+            // 1 清透冷白: lift midtones and counter yellow, not a blue veil
+            // over neutral shadows. Per-channel curves anchor black and white.
+            float yellow = smoothstep(0.01,0.16,c.g-c.b);
+            vec3 lift = vec3(0.043,0.058,0.078+0.046*yellow);
+            g = c + 4.0*c*(1.0-c)*lift;
         } else if (toneStyle == 2) {
-            // 2 暖光粉嫩: rosy pink-peach studio wash + bright luminous screen glow
-            g = pow(max(c, vec3(0.0001)), vec3(0.88, 0.94, 0.95));
-            g = blendSoftLight(g, vec3(0.68, 0.50, 0.56));
-            g = blendScreen(g, vec3(0.08, 0.03, 0.05) * (0.4 + 0.6 * mid));
-            float gl = dot(g, vec3(0.299, 0.587, 0.114));
-            g = mix(vec3(gl), g, 1.12);
+            // 2 暖光粉嫩: warm luminous mids, with less orange on sallow skin.
+            float yellow = smoothstep(0.01,0.16,c.g-c.b);
+            vec3 lift = vec3(0.108,0.052,0.037+0.026*yellow);
+            g = c + 4.0*c*(1.0-c)*lift;
         } else if (toneStyle == 3) {
             // 3 高级质感: editorial cinema contrast, cool slate shadows, restrained luxury tone + vignette
             g = softCurve(c, 1.8);
@@ -176,13 +173,11 @@ const char* kColorEffectFragmentShader = R"(
             g = vec3(curve)+(c-vec3(l))*vibranceGain;
             g += vec3(0.005,0.002,-0.004)*mid + vec3(-0.004,0.001,0.010)*toe*sh;
         } else {
-            // 9 清晰课堂: crisp high-clarity studio dehaze + bright neutral skin + anti-glare highlights
-            g = (c - vec3(0.46)) * 1.24 + vec3(0.50);
-            g = clamp(g, 0.0, 1.0);
-            g = blendSoftLight(g, vec3(0.52, 0.54, 0.58));
-            g -= vec3(0.10) * hi * hi;
-            float gl = dot(g, vec3(0.299, 0.587, 0.114));
-            g = mix(vec3(gl), g, 1.12);
+            // 9 清晰课堂: keep whiteboard gradients increasing all the way
+            // to white. Restore contrast around the mids without clipping the
+            // upper range first (the old subtractive shoulder reversed it).
+            float curve = l + (0.043+0.20*(l-0.5))*mid - 0.095*hi*mid;
+            g = vec3(curve) + (c-vec3(l))*(1.0+0.09*mid);
         }
 
         return mix(c, clamp(g, 0.0, 1.0), toneStrength);
@@ -235,12 +230,18 @@ const char* kColorEffectFragmentShader = R"(
             base = clamp(base + vec3(clamp(detail, -0.12, 0.12)*gain), 0.0, 1.0);
         }
 
-        // ---- 0. skin-weighted ruddy (matches legacy CPU ApplyRuddy math) ----
-        if (ruddy > 0.001) {
-            float skinW = clamp((base.r - base.b) / 0.1568627, 0.0, 1.0);
-            float w = ruddy * skinW;
-            base.r = clamp(base.r + (1.0 - base.r) * w * 0.16, 0.0, 1.0);
-            base.b = clamp(base.b - base.b * w * 0.1066667, 0.0, 1.0);
+        // Legacy chain only: no mesh is available. Use the ungraded image,
+        // never a fixed screen-space spotlight or the LUT's colour cast.
+        float fallbackSkin = 0.0;
+        if (ruddy > 0.001 || faceLight > 0.001) {
+            float l = dot(base,vec3(0.299,0.587,0.114));
+            float rg = base.r-base.g;
+            float gb = base.g-base.b;
+            fallbackSkin = smoothstep(0.025,0.095,rg) * (1.0-smoothstep(0.20,0.33,rg)) *
+                           smoothstep(-0.025,0.035,gb) * (1.0-smoothstep(0.16,0.28,gb)) *
+                           smoothstep(0.12,0.32,l) * (1.0-smoothstep(0.77,0.96,l));
+            float rosy = ruddy*fallbackSkin*4.0*l*(1.0-l);
+            base += vec3(0.077,0.011,0.007+0.23*gb) * rosy * (1.0-smoothstep(0.80,1.0,base.r));
         }
 
         // ---- 1. built-in portrait style grade (split-tone + soft-light wash) ----
@@ -285,20 +286,16 @@ const char* kColorEffectFragmentShader = R"(
         }
         if (highlightRoll > 0.001) {
             float l = dot(c, vec3(0.299, 0.587, 0.114));
-            float hiMask = smoothstep(0.55, 1.0, l);
-            // Pull blown highlights down gently while keeping midtone skin crisp.
-            float pull = highlightRoll * 0.28 * hiMask * hiMask;
-            c = clamp(c - vec3(pull), 0.0, 1.0);
+            // Continuous slope at the knee and positive even at full roll.
+            // Compress only the excess above the knee, keeping hue intact.
+            float excess = max(l-0.60,0.0);
+            float pull = excess - excess/(1.0+1.65*highlightRoll*excess);
+            c *= 1.0 - pull/max(l,0.0001);
         }
 
-        // ---- 3b. virtual ring-light face fill ----
+        // ---- 3b. legacy fill (the regular path uses FreqSkinFilter) ----
         if (faceLight > 0.001) {
-            vec2 d = (textureCoordinate - vec2(0.50, 0.45)) * vec2(1.15, 1.45);
-            float radial = 1.0 - smoothstep(0.0, 0.85, length(d));
-            float l = dot(c, vec3(0.299, 0.587, 0.114));
-            // Protect pure highlights and deep black hair from washing out.
-            float toneMask = smoothstep(0.03, 0.25, l) * (1.0 - l * 0.65);
-            c = clamp(c + vec3(faceLight * 0.22 * radial * toneMask), 0.0, 1.0);
+            c += 0.46*faceLight*fallbackSkin*c*(1.0-c);
         }
 
         // ---- 4. contrast & skin-safe vibrance ----

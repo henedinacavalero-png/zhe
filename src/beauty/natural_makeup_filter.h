@@ -21,6 +21,7 @@ constexpr int kLipFinishCount = 3;
 constexpr int kBlushStyleCount = 4;
 constexpr int kEyeshadowShadeCount = 6;
 constexpr int kBrowColorCount = 4;
+constexpr int kBrowStyleCount = 4;
 constexpr int kContactShadeCount = 4;
 
 struct LipShade {
@@ -42,9 +43,10 @@ struct NaturalMakeupParams {
     float blusher = 0.0f;       // 0..1
     int blushStyle = 0;         // 0..3
     float contour = 0.0f;       // 0..1 立体修容与鼻影高光
-    float eyeshadow = 0.0f;     // 0..1
+    float eyeshadow = 0.0f;     // 0..1 眼影晕染
     int eyeshadowShade = 0;     // 0..5
-    float eyeliner = 0.0f;      // 0..1 精准上眼线
+    float eyelashes = 0.0f;     // 0..1 上下睫毛
+    float eyeliner = 0.0f;      // 0..1 独立加深上眼线
     int eyelinerColor = 0;      // 0=自然黑, 1=柔雾棕
     float aegyoSal = 0.0f;      // 0..1 立体卧蚕
     float contactLens = 0.0f;   // 0..1 自然美瞳
@@ -55,7 +57,10 @@ struct NaturalMakeupParams {
     float nasolabial = 0.0f;    // 0..1 nasolabial fold softening
     float eyebrow = 0.0f;       // 0..1 natural eyebrow definition
     int browColor = 0;          // 0..3 眉色
+    int browStyle = 0;          // 0=自然毛流, 1=平眉, 2=弯眉, 3=剑眉
 };
+
+struct Frame;
 
 class NaturalMakeupFilter {
 public:
@@ -64,7 +69,9 @@ public:
 
     void SetImageSize(int width, int height);
 
-    void Update(const FaceLandmarks& lm, const TransformParams& xf, const NaturalMakeupParams& p);
+    void ResetEyeMotion();
+    void Update(const FaceLandmarks& lm, const TransformParams& xf, const NaturalMakeupParams& p,
+                const Frame& input, const FaceLandmarks& raw, bool bypass);
     // Feed slot 1 before each video frame, including bypass / no face.
     void RenderMaterialInput();
 

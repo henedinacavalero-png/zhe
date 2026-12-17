@@ -50,7 +50,14 @@ const std::array<float, 468>& SkinWeights() {
         for (int id : {10,338,297,332,284,251,389,356,454,323,361,288,397,365,379,378,
                        400,377,152,148,176,149,150,136,172,58,132,93,234,127,162,21,54,103,67,109})
             w[id] = 0.0f;
-        for (int id : {1,2,4,5,6,19,94,98,168,195,197,326}) w[id] = 0.52f;
+        for (int id : {1,2,4,5,6,19,94,168,195,197}) w[id] = 0.52f;
+        // Dark nostril rims and lash roots get an extra feathered ring so
+        // interpolation at small face sizes cannot wash the outline away.
+        for (int id : {98,327,49,279,102,331,48,278,44,274,79,309,125,354,141,370,
+                       130,359,247,467,30,260,29,259,27,257,28,258,56,286,190,414,
+                       243,463,25,255,110,339,24,254,23,253,22,252,26,256,112,341}) w[id] = 0.20f;
+        for (int id : {20,250,60,290,75,305,97,326,99,328,238,458,240,460,241,461,242,462})
+            w[id] = 0.0f;
         for (int id : {33,246,161,160,159,158,157,173,133,155,154,153,145,144,163,7,
                        263,466,388,387,386,385,384,398,362,382,381,380,374,373,390,249,
                        70,63,105,66,107,55,65,52,53,46,300,293,334,296,336,285,295,282,283,276,
@@ -132,7 +139,7 @@ struct PortraitDetail::Worker {
     std::mutex mu;
     std::condition_variable wake;
     std::thread thread;
-    bool stop = false, busy = false, failed = false;
+    bool stop = false, busy = false, failed = false, unload = false;
     uint64_t generation = 0, jobGeneration = 0;
     double next = 0;
     std::vector<float> input;
@@ -156,23 +163,38 @@ struct PortraitDetail::Worker {
         opts.SetInterOpNumThreads(1);
         opts.AddConfigEntry("session.intra_op.allow_spinning", "0");
         opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-        Ort::Session session(env, RetouchPath().c_str(), opts);
+        std::unique_ptr<Ort::Session> session;
         const std::vector<int64_t> dims = {1,3,kNet,kNet};
-        if (session.GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape() != dims ||
-            session.GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape() != dims)
-            throw std::runtime_error("unexpected retouch model geometry");
         auto mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
         const char* names[] = {"image", "blend"};
         bool first = true;
         for (;;) {
             std::unique_lock<std::mutex> lock(mu);
-            wake.wait(lock, [&] { return busy || stop; });
+            wake.wait(lock, [&] { return busy || unload || stop; });
             if (stop) return;
+            if (unload) {
+                unload = false;
+                lock.unlock();
+                session.reset();  // Never wait for in-flight inference or ORT teardown on the UI thread.
+                first = true;
+                continue;
+            }
+            if (jobGeneration != generation) {
+                busy = false;
+                wake.notify_all();
+                continue;
+            }
             auto result = std::make_shared<Correction>(job);
             lock.unlock();
+            if (!session) {
+                session = std::make_unique<Ort::Session>(env, RetouchPath().c_str(), opts);
+                if (session->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape() != dims ||
+                    session->GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape() != dims)
+                    throw std::runtime_error("unexpected retouch model geometry");
+            }
             const double start = ClockMs();
             auto image = Ort::Value::CreateTensor<float>(mem, input.data(), input.size(), dims.data(), dims.size());
-            auto outputs = session.Run(Ort::RunOptions{nullptr}, names, &image, 1, names+1, 1);
+            auto outputs = session->Run(Ort::RunOptions{nullptr}, names, &image, 1, names+1, 1);
             const auto shape = outputs[0].GetTensorTypeAndShapeInfo();
             if (shape.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || shape.GetShape()!=dims)
                 throw std::runtime_error("invalid retouch output");
@@ -255,8 +277,25 @@ struct PortraitDetail::Worker {
 
 PortraitDetail::PortraitDetail() = default;
 PortraitDetail::~PortraitDetail() = default;
-void PortraitDetail::Shutdown() { worker_.reset(); lastTime_ = 0; smoothGain_ = 0.0f; map_ = {}; correction_.clear(); }
+void PortraitDetail::SetFluentMode(bool enabled) {
+    if (fluent_ == enabled) return;
+    fluent_ = enabled;
+    if (enabled && worker_) {
+        std::lock_guard<std::mutex> lock(worker_->mu);
+        ++worker_->generation;
+        worker_->latest.reset();
+        worker_->next = 0;
+        worker_->unload = true;
+        worker_->wake.notify_all();
+    }
+    retouching_ = false;
+    smoothGain_ = 0;
+    correction_.clear();
+}
+
+void PortraitDetail::Shutdown() { worker_.reset(); Reset(); map_ = {}; }
 void PortraitDetail::Reset() {
+    retouching_ = false;
     if (worker_ && lastTime_ != 0) {
         std::lock_guard<std::mutex> lock(worker_->mu);
         ++worker_->generation;
@@ -270,7 +309,7 @@ void PortraitDetail::Reset() {
 }
 
 const PortraitMap& PortraitDetail::Update(const Frame& f, const FaceLandmarks& raw,
-                                          const FaceLandmarks& screen, bool retouch) {
+                                          const FaceLandmarks& screen, float smooth) {
     if (!raw.valid || !screen.valid || raw.weight < 0.02f) {
         if (lastTime_ != 0) Reset();
         return map_;
@@ -289,11 +328,33 @@ const PortraitMap& PortraitDetail::Update(const Frame& f, const FaceLandmarks& r
     map_.x = x0 - 0.03f*(x1-x0); map_.w = 1.06f*(x1-x0);
     map_.y = y0 - 0.03f*(y1-y0); map_.h = 1.06f*(y1-y0);
     map_.confidence = Unit(raw.weight);
-    // Robust local exposure estimate: sample cheeks and forehead before any effects.
-    float luma[147], yellow[147], red[147];
+    // Protect the vermilion separately from the skin mesh. Tone correction
+    // extends outside the mesh (neck, ears), so mesh holes alone are insufficient.
+    auto local = [&](int id) -> Point {
+        return {(screen.pts[2*id] - map_.x) / map_.w, (screen.pts[2*id+1] - map_.y) / map_.h};
+    };
+    const auto left = local(61), right = local(291), upper = local(0), lower = local(17);
+    const float ux = right.x-left.x, uy = right.y-left.y;
+    const float width = std::max(0.04f, std::hypot(ux,uy));
+    const float height = std::max(0.055f, std::fabs(ux*(lower.y-upper.y)-uy*(lower.x-upper.x))/width);
+    map_.lipX = 0.5f*(upper.x+lower.x);
+    map_.lipY = 0.5f*(upper.y+lower.y);
+    map_.lipUx = ux / (width*width*0.55f);
+    map_.lipUy = uy / (width*width*0.55f);
+    map_.lipVx = -uy / (width*height*0.65f);
+    map_.lipVy = ux / (width*height*0.65f);
+    const auto chin = local(152);
+    map_.jawX = chin.x;
+    map_.jawY = chin.y;
+
+    // The lower cheek samples reduce sensitivity to spectacle highlights,
+    // green reflections near the temples and bangs covering the forehead.
+    static constexpr int anchors[] = {50,280,151,205,425,206,426};
+    constexpr size_t samples = 49 * (sizeof(anchors) / sizeof(anchors[0]));
+    float luma[samples], yellow[samples], red[samples];
     int count = 0;
-    const int radius = std::max(2, int(raw.boxW*f.width*0.042f));
-    for (int id : {50,280,151}) {
+    const int radius = std::max(2, int(raw.boxW*f.width*0.035f));
+    for (int id : anchors) {
         for (int j = -3; j <= 3; ++j) for (int i = -3; i <= 3; ++i) {
             int x = int(raw.pts[id*2]*f.width) + radius*i/3;
             int y = int(raw.pts[id*2+1]*f.height) + radius*j/3;
@@ -321,7 +382,20 @@ const PortraitMap& PortraitDetail::Update(const Frame& f, const FaceLandmarks& r
 
     std::shared_ptr<const Correction> result;
     float targetGain = 0.0f;
-    if (retouch && raw.boxW*f.width >= 90 && raw.boxH*f.height >= 90) {
+    // Weak smoothing is GPU-only. Don't run a clamped network crop on half a face.
+    const float modelMix = fluent_ ? 0.0f : Unit((smooth - 0.30f) / 0.20f);
+    const bool retouch = modelMix > 0 && raw.boxW*f.width >= 90 && raw.boxH*f.height >= 90 &&
+                         raw.boxX > 0 && raw.boxY > 0 && raw.boxX + raw.boxW < 1 && raw.boxY + raw.boxH < 1;
+    if (!retouch && retouching_ && worker_) {
+        std::lock_guard<std::mutex> lock(worker_->mu);
+        ++worker_->generation;
+        worker_->latest.reset();
+        worker_->next = 0;
+        correction_.clear();
+        smoothGain_ = 0;
+    }
+    retouching_ = retouch;
+    if (retouch) {
         if (!worker_) worker_ = std::make_unique<Worker>();
         Correction face{};
         face.centerX = (raw.boxX+0.5f*raw.boxW)*f.width;
@@ -333,7 +407,8 @@ const PortraitMap& PortraitDetail::Update(const Frame& f, const FaceLandmarks& r
         if (result) {
             const double age = now - result->time;
             const float shift = std::hypot(face.centerX-result->centerX,face.centerY-result->centerY)/face.width;
-            targetGain = Unit(float((620-age)/260)) * Unit(1.6f-4.0f*shift) *
+            const float margin = std::min({raw.boxX, raw.boxY, 1-raw.boxX-raw.boxW, 1-raw.boxY-raw.boxH});
+            targetGain = modelMix * Unit(margin / 0.04f) * Unit(float((620-age)/260)) * Unit(1.6f-4.0f*shift) *
                          Unit(1.5f-3.0f*std::fabs(result->width/face.width-1)) *
                          Unit(1.30f-3.5f*std::fabs(face.yaw-result->yaw));
         }

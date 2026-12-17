@@ -256,13 +256,14 @@ void ApplyPreset(Preset p, BeautyParams& params) {
         params.darkCircle = 0.0f;
         params.nasolabial = 0.0f;
         params.eyebrow = 0.0f;
-        params.browColor = 0;
+        params.browStyle = params.browColor = 0;
         params.lipstick = 0.0f;
         params.lipstickColor = 0;
         params.lipFinish = 0;
         params.blusher = 0.0f;
         params.blusherStyle = 0;
         params.contour = 0.0f;
+        params.eyelashes = 0.0f;
         params.eyeshadow = 0.0f;
         params.eyeshadowColor = 0;
         params.eyeliner = 0.0f;
@@ -379,6 +380,16 @@ const char* MakeupPresetNameZh(int index) {
     return kNames[index];
 }
 
+// Older scenes drove the fibres from the combined shadow and liner gain.
+// Invert MapFace once when importing them. An explicit zero is never migrated.
+static float LegacyLashes(const BeautyParams& p) {
+    constexpr float gain[kEyeshadowShadeCount] = {0.85f,0.74f,0.85f,0.81f,0.88f,0.94f};
+    const int shade = std::clamp(p.eyeshadowColor,0,kEyeshadowShadeCount-1);
+    const float shadow = 0.92f*gain[shade]*BeautyEngine::MapFace(p.eyeshadow);
+    const float ink = shadow+(1-shadow)*BeautyEngine::MapFace(p.eyeliner);
+    return 10.0f*std::pow(ink,1.25f);
+}
+
 void ApplyMakeupPreset(int index, BeautyParams& p) {
     p.muteMakeup = false;
     // Reset all makeup v2 channels first so switching themes never leaves stray settings
@@ -389,7 +400,7 @@ void ApplyMakeupPreset(int index, BeautyParams& p) {
     p.eyeliner = 0.0f;  p.eyelinerColor = 0;
     p.aegyoSal = 0.0f;
     p.contactLens = 0.0f; p.contactShade = 0;
-    p.eyebrow = 0.0f; p.browColor = 0;
+    p.eyebrow = 0.0f; p.browStyle = p.browColor = 0;
     p.brightEye = 0.0f;
     p.whitenTeeth = 0.0f;
     switch (index) {
@@ -460,6 +471,7 @@ void ApplyMakeupPreset(int index, BeautyParams& p) {
         default:  // 0: 一键卸妆 (already cleared above)
             break;
     }
+    p.eyelashes = LegacyLashes(p);
 }
 
 Preset PresetFromKey(const std::string& key) {
@@ -470,14 +482,7 @@ Preset PresetFromKey(const std::string& key) {
     return Preset::Custom;
 }
 
-// Restrained, unisex everyday light-beauty baseline for initial 场景1 & "恢复推荐默认":
-// Clean smooth skin with high micro-texture retention, subtle brightening/ruddy,
-// gentle under-eye lift, very restrained slimFace/bigEye + glasses protection ON,
-// zero makeup / zero filter tint / zero stickers.
-// The user's tuned everyday look (场景1, 2026-12-15): clean skin + sculpt only,
-// zero full-face makeup so no makeup overlay flickers on startup. Sets every
-// look field so applying it never leaves stale makeup, sculpt or filter values
-// behind. Camera, framing, matting and mirror are left alone.
+// Explicitly applying a look leaves camera, framing, matting and mirror alone.
 void ApplyRecommendedBeauty(BeautyParams& params) {
     params.smooth = 2.95f;
     params.skinTexture = 4.42f;
@@ -504,7 +509,7 @@ void ApplyRecommendedBeauty(BeautyParams& params) {
     params.sculpt.noseTip = 0.551f;
     params.sculpt.browThick = 0.035f;
     params.eyebrow = 0.0f;
-    params.browColor = 0;
+    params.browStyle = params.browColor = 0;
     params.lipstick = 0.0f;
     params.lipstickColor = 0;
     params.lipFinish = 0;
@@ -513,6 +518,7 @@ void ApplyRecommendedBeauty(BeautyParams& params) {
     params.contour = 0.0f;
     params.eyeshadow = 0.0f;
     params.eyeshadowColor = 0;
+    params.eyelashes = 0.0f;
     params.eyeliner = 0.0f;
     params.eyelinerColor = 0;
     params.aegyoSal = 0.0f;
@@ -530,12 +536,41 @@ void ApplyRecommendedBeauty(BeautyParams& params) {
     params.muteSkin = params.muteWarp = params.muteMakeup = params.muteFilter = false;
 }
 
-// 一键应用 · 自然上镜 and the 自然上镜 scene share the same look.
+// Only called when there is no 场景1. Texture retention is a ratio, not
+// effect strength. Keep the ratio, colour selection and all slider ranges.
+void ApplyFirstSceneBeauty(BeautyParams& p) {
+    ApplyRecommendedBeauty(p);
+    p.smooth *= 0.5f;
+    p.white *= 0.5f;
+    p.sharpen *= 0.5f;
+    p.ruddy *= 0.5f;
+    p.slimFace *= 0.5f;
+    p.bigEye *= 0.5f;
+    p.chin *= 0.5f;
+    p.noseSlim *= 0.5f;
+    p.forehead *= 0.5f;
+    p.sculpt.headShrink *= 0.5f;
+    p.sculpt.crownHeight = -0.293f * 0.5f;
+    p.sculpt.vFace *= 0.5f;
+    p.sculpt.cheekbone *= 0.5f;
+    p.sculpt.jawbone *= 0.5f;
+    p.sculpt.eyeWidth *= 0.5f;
+    p.sculpt.noseWing *= 0.5f;
+    p.sculpt.noseBridge *= 0.5f;
+    p.sculpt.noseTip *= 0.5f;
+    p.sculpt.browThick *= 0.5f;
+    p.toneStyle = 9;  // 清晰课堂
+    p.toneStrength = 7.83f * 0.5f;
+}
+
 void ApplyNaturalPortrait(BeautyParams& p) {
     ApplyRecommendedBeauty(p);
 }
 
 Preset MatchPreset(const BeautyParams& params) {
+    if (params.sculpt.smallFace > 0.0f || params.sculpt.carveFace > 0.0f ||
+        params.eyelashes > 0.0f || params.eyeliner > 0.0f)
+        return Preset::Custom;
     const Preset candidates[] = {Preset::Natural, Preset::Fresh, Preset::Backlight, Preset::Original};
     for (Preset p : candidates) {
         BeautyParams probe;
@@ -600,6 +635,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     GetFloat(json, "nasolabial", cfg.beauty.nasolabial);
     GetFloat(json, "eyebrow", cfg.beauty.eyebrow);
     GetInt(json, "brow_color", cfg.beauty.browColor);
+    GetInt(json, "brow_style", cfg.beauty.browStyle);
     GetFloat(json, "lipstick", cfg.beauty.lipstick);
     GetInt(json, "lip_finish", cfg.beauty.lipFinish);
     GetFloat(json, "blusher", cfg.beauty.blusher);
@@ -607,6 +643,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     GetFloat(json, "contour", cfg.beauty.contour);
     GetFloat(json, "eyeshadow", cfg.beauty.eyeshadow);
     GetInt(json, "eyeshadow_color", cfg.beauty.eyeshadowColor);
+    const bool hasLashes = GetFloat(json, "eyelashes", cfg.beauty.eyelashes);
     GetFloat(json, "eyeliner", cfg.beauty.eyeliner);
     GetInt(json, "eyeliner_color", cfg.beauty.eyelinerColor);
     GetFloat(json, "aegyo_sal", cfg.beauty.aegyoSal);
@@ -702,6 +739,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     GetBool(json, "mirror", cfg.beauty.mirror);
     GetString(json, "preset", cfg.preset);
     GetBool(json, "output_portrait", cfg.portraitOutput);
+    GetBool(json, "fluent_mode", cfg.fluentMode);
     GetBool(json, "push", cfg.push);
     GetBool(json, "minimized", cfg.minimized);
 
@@ -730,6 +768,8 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
         {"sc_mid_face", &sc.midFace, false},
         {"sc_philtrum", &sc.philtrum, false},
         {"sc_lower_face", &sc.lowerFace, false},
+        {"sc_small_face", &sc.smallFace, true},
+        {"sc_carve_face", &sc.carveFace, true},
         {"sc_v_face", &sc.vFace, true},
         {"sc_narrow_face", &sc.narrowFace, true},
         {"sc_cheekbone", &sc.cheekbone, false},
@@ -835,6 +875,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     clamp01(cfg.beauty.contactLens);
     clamp01(cfg.beauty.brightEye);
     clamp01(cfg.beauty.whitenTeeth);
+    if (cfg.beauty.browStyle < 0 || cfg.beauty.browStyle >= kBrowStyleCount) cfg.beauty.browStyle = 0;
     if (cfg.beauty.browColor < 0 || cfg.beauty.browColor >= kBrowColorCount) cfg.beauty.browColor = 0;
     if (cfg.beauty.lipstickColor < 0 || cfg.beauty.lipstickColor >= kLipShadeCount)
         cfg.beauty.lipstickColor = 0;
@@ -843,6 +884,8 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
         cfg.beauty.blusherStyle = 0;
     if (cfg.beauty.eyeshadowColor < 0 || cfg.beauty.eyeshadowColor >= kEyeshadowShadeCount)
         cfg.beauty.eyeshadowColor = 0;
+    if (!hasLashes) cfg.beauty.eyelashes = LegacyLashes(cfg.beauty);
+    clamp01(cfg.beauty.eyelashes);
     if (cfg.beauty.eyelinerColor < 0 || cfg.beauty.eyelinerColor > 1) cfg.beauty.eyelinerColor = 0;
     if (cfg.beauty.contactShade < 0 || cfg.beauty.contactShade >= kContactShadeCount)
         cfg.beauty.contactShade = 0;
@@ -947,6 +990,8 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"eyebrow\": %.2f,\n", cfg.beauty.eyebrow);
     out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"brow_style\": %d,\n", cfg.beauty.browStyle);
+    out += buf;
     sprintf_s(buf, sizeof(buf), "  \"brow_color\": %d,\n", cfg.beauty.browColor);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"lipstick\": %.2f,\n", cfg.beauty.lipstick);
@@ -964,6 +1009,8 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     sprintf_s(buf, sizeof(buf), "  \"eyeshadow\": %.2f,\n", cfg.beauty.eyeshadow);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"eyeshadow_color\": %d,\n", cfg.beauty.eyeshadowColor);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"eyelashes\": %.2f,\n", cfg.beauty.eyelashes);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"eyeliner\": %.2f,\n", cfg.beauty.eyeliner);
     out += buf;
@@ -1115,6 +1162,7 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"preset\": \"%s\",\n", EscapeJson(cfg.preset).c_str());
     out += buf;
+    if (cfg.fluentMode) out += "  \"fluent_mode\": true,\n";
     sprintf_s(buf, sizeof(buf), "  \"output_portrait\": %s,\n", cfg.portraitOutput ? "true" : "false");
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"push\": %s,\n", cfg.push ? "true" : "false");
@@ -1133,6 +1181,7 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
         {"sc_crown_w", sc.crownWidth},         {"sc_crown_wl", sc.crownWidthL},
         {"sc_crown_wr", sc.crownWidthR},       {"sc_mid_face", sc.midFace},
         {"sc_philtrum", sc.philtrum},          {"sc_lower_face", sc.lowerFace},
+        {"sc_small_face", sc.smallFace},        {"sc_carve_face", sc.carveFace},
         {"sc_v_face", sc.vFace},               {"sc_narrow_face", sc.narrowFace},
         {"sc_cheekbone", sc.cheekbone},        {"sc_cheekbone_l", sc.cheekboneL},
         {"sc_cheekbone_r", sc.cheekboneR},     {"sc_jawbone", sc.jawbone},

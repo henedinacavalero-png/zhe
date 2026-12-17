@@ -12,6 +12,9 @@ struct PortraitMap {
     std::vector<uint8_t> rgba;
     float x = 0, y = 0, w = 0, h = 0;
     float light = 0.55f, yellow = 0.0f, redness = 0.0f, confidence = 0.0f;
+    // Screen-space lip centre and inverse axes (normalized to the local map).
+    float lipX = 0, lipY = 0, lipUx = 0, lipUy = 0, lipVx = 0, lipVy = 0;
+    float jawX = 0, jawY = 0;
 };
 
 class PortraitDetail {
@@ -21,14 +24,17 @@ public:
     void Reset();
     void Shutdown();
     void SetOffline(bool on) { offline_ = on; }  // deterministic still / clip rendering
+    void SetFluentMode(bool enabled);
     const PortraitMap& Update(const Frame& frame, const FaceLandmarks& raw,
-                              const FaceLandmarks& displayed, bool retouch);
+                              const FaceLandmarks& displayed, float smooth);
 private:
     struct Worker;
     std::unique_ptr<Worker> worker_;
     PortraitMap map_;
     std::vector<float> correction_;
     bool offline_ = false;
+    bool fluent_ = false;
+    bool retouching_ = false;
     double lastTime_ = 0;
     float smoothGain_ = 0.0f;
 };

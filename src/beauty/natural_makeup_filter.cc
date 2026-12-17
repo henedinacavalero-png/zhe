@@ -1,5 +1,6 @@
 // Local post-sculpt UV patches + a single GLSL 1.20 colour composite.
 #include "beauty/natural_makeup_filter.h"
+#include "frame.h"
 
 #include <gpupixel/gpupixel.h>
 
@@ -50,10 +51,10 @@ const char* BlushStyleNameZh(int index) {
 
 const LipShade& GetEyeshadowShade(int index) {
     static const LipShade kShades[kEyeshadowShadeCount] = {
-        {"大地奶咖", 0.56f, 0.39f, 0.30f},
-        {"纯欲蜜桃", 0.86f, 0.52f, 0.52f},
+        {"大地奶咖", 0.52f, 0.45f, 0.415f},
+        {"纯欲蜜桃", 0.86f, 0.55f, 0.50f},
         {"玫瑰碎金", 0.78f, 0.45f, 0.49f},
-        {"日落橘棕", 0.82f, 0.46f, 0.32f},
+        {"元气日常", 0.69f, 0.51f, 0.465f},
         {"温柔芋紫", 0.64f, 0.48f, 0.66f},
         {"轻甜烟熏", 0.40f, 0.33f, 0.38f},
     };
@@ -100,7 +101,7 @@ constexpr char kMakeupShader[] = R"(
     uniform vec4 mouthRect, cheekRect, leftRect, rightRect;
     uniform vec4 lip, blush, shadow, brow, lens;
     uniform int lipFinish;
-    uniform float teeth, contour, noseFlush, brightEye, liner, brownLiner, aegyo;
+    uniform float teeth, contour, noseFlush, brightEye, brownLiner, inkScale;
     uniform vec4 eyeL, eyeR;
     uniform float darkCircle, nasolabial;
     uniform vec4 dcL, dcR, nlL, nlR;
@@ -110,13 +111,22 @@ constexpr char kMakeupShader[] = R"(
     vec3 chroma(vec3 x) { return x - vec3(lum(x)); }
     vec2 localUV(vec4 rect) { return (textureCoordinate1 - rect.xy) * rect.zw; }
     bool inside(vec2 q) {
-        return q.x > 0.0 && q.x < 1.0 && q.y > 0.0 && q.y < 1.0;
+        // Stay half a texel inside each padded 192x144 tile: interpolating
+        // unsigned clear (0) with signed clear (128) would draw a dark seam.
+        return q.x > 0.004 && q.x < 0.996 && q.y > 0.004 && q.y < 0.996;
     }
     float falloff(vec2 pos, vec4 shape, vec2 axis) {
         vec2 delta = pos - shape.xy;
         vec2 q = vec2(dot(delta,axis), dot(delta,vec2(-axis.y,axis.x))) / shape.zw;
         float s = 1.0 - smoothstep(0.0, 1.0, length(q));
         return s*s;
+    }
+    // Soft Light (piecewise cubic toe). Unlike adding chroma, this holds
+    // blacks and whites and lets the underlying lid texture set the contrast.
+    vec3 softLight(vec3 base, vec3 colour) {
+        vec3 d = mix(((16.0*base-12.0)*base+4.0)*base, sqrt(base), step(vec3(0.25),base));
+        vec3 slope = mix(base*(1.0-base),d-base,step(vec3(0.5),colour));
+        return base+(2.0*colour-1.0)*slope;
     }
     // Only used inside lip / brow masks. Edge-aware colour comes from the
     // centre sample; these four neighbours estimate local light, not RGB.
@@ -164,11 +174,13 @@ constexpr char kMakeupShader[] = R"(
             vec4 m = texture2D(inputImageTexture1, cheekUV*0.5+vec2(0.5,0.0));
             float k = weight * skin * (1.0-lipMask.r) * (1.0-abs(eyeMask.b));
             // Broad, slightly cooler half-shadow and broken satin bridge light.
-            rgb -= rgb * vec3(0.087,0.104,0.109) * (k*contour*m.g);
-            rgb += (1.0-rgb) * vec3(0.16,0.142,0.127) * (k*contour*m.b);
+            rgb -= rgb * vec3(0.115,0.138,0.143) * (k*contour*m.g);
+            rgb += (1.0-rgb) * vec3(0.19,0.167,0.149) * (k*contour*m.b);
             float flush = max(m.r, m.a*noseFlush*0.33);
-            float depth = 0.042 * (1.0-lum(blush.rgb));
-            rgb += (chroma(blush.rgb)*0.217 - vec3(depth)) * (flush*k*blush.a);
+            // The core carries more colour; ease off skin already flushed red.
+            float blood = smoothstep(0.13,0.34,src.r-src.g);
+            float density = flush*k*blush.a*(1.0-0.43*blood);
+            rgb += (chroma(blush.rgb)*(0.22+0.10*flush)-vec3(0.019*flush))*density;
         }
 
         // Keep the original under-eye and nasolabial correction masks, including
@@ -191,21 +203,20 @@ constexpr char kMakeupShader[] = R"(
         if (lipMask.r > 0.001 && lip.a > 0.001) {
             float detail = relief(y);
             float gleam = smoothstep(0.49,0.84,y+detail) * (1.0-smoothstep(0.07,0.24,warmth));
-            float pigment = lipMask.r;
-            if (lipFinish == 2) pigment = 0.21*lipMask.r + 0.95*lipMask.g;
-            // Pigment replaces some existing chroma; luminosity changes only
-            // with dye density. Protect the dark seam, teeth and real catchlights.
-            float gate = smoothstep(0.045,0.23,y) * (1.0-0.84*gleam);
+            float pigment = lipFinish == 2 ? 0.16*lipMask.r + 0.94*lipMask.g : lipMask.r;
+            // Keep natural creases, the dark seam and white catchlights. A
+            // little original lip colour remains even at maximum coverage.
+            float gate = smoothstep(0.055,0.24,y) * (1.0-0.91*gleam);
             float k = weight * lip.a * gate * min(pigment,1.0);
-            float depth = 0.035 + 0.19*(0.60-lum(lip.rgb));
+            float depth = 0.021 + 0.19*(0.60-lum(lip.rgb)) + 0.045*lipMask.g;
             float light = min(y,1.0-y) * 2.0;
-            vec3 dye = chroma(lip.rgb) * (0.54 + 0.44*light);
-            vec3 tint = rgb + 0.63*(dye-chroma(rgb)) - vec3(y*depth) + vec3(0.32*detail);
+            vec3 dye = chroma(lip.rgb)*(0.53+0.39*light+0.13*lipMask.g);
+            float grain = lipFinish == 0 ? 0.17 : 0.34;
+            vec3 tint = rgb + 0.68*(dye-chroma(rgb)) - vec3(y*depth) + vec3(grain*detail);
             rgb = mix(rgb,clamp(tint,0.0,1.0),k);
-            if (lipFinish == 1) {
-                float spec = lipMask.b * (0.08 + 0.29*smoothstep(0.31,0.79,y+detail*2.7));
-                rgb += (1.0-rgb) * vec3(1.0,0.88,0.85) * (spec*weight*lip.a*gate);
-            }
+            float reflection = smoothstep(0.28,0.77,y+detail*2.7);
+            float spec = lipFinish == 1 ? 0.09+0.39*reflection : 0.044*reflection;
+            rgb += (1.0-rgb)*vec3(1.0,0.91,0.89)*(spec*lipMask.b*weight*lip.a*gate);
         }
         if (lipMask.a > 0.001 && teeth > 0.001) {
             float sat = max(src.r,max(src.g,src.b)) - min(src.r,min(src.g,src.b));
@@ -232,24 +243,46 @@ constexpr char kMakeupShader[] = R"(
                 lift = (lift-0.45)*(1.0+0.24*brightEye)+0.45;
                 rgb = mix(rgb,clamp(lift,0.0,1.0),aperture*brightEye*weight*0.65);
             }
-            float lid = mid * weight * (1.0-aperture);
-            float shadeDepth = 0.060 + 0.17*(1.0-lum(shadow.rgb));
-            rgb += (chroma(shadow.rgb)*0.48-rgb*shadeDepth) * (lid*eyeMask.g*shadow.a);
-            float puff = eyeMask.a * lid * aegyo;
-            rgb += (1.0-rgb)*vec3(0.172,0.150,0.126)*max(0.0,puff);
-            rgb += rgb*vec3(0.055,0.070,0.076)*min(0.0,puff);
-            vec3 ink = mix(vec3(0.105,0.088,0.092),vec3(0.28,0.184,0.142),brownLiner);
-            rgb = mix(rgb,min(rgb,ink+rgb*0.18),eyeMask.r*liner*weight*0.75);
+            float lid = mid*weight*(1.0-aperture);
+            if (eyeMask.g > 0.001 && shadow.a > 0.001) {
+                // Keep the lens and skin texture. Blend a muted taupe undertone
+                // into each shade; coverage, not a colour threshold, sets opacity.
+                vec3 base = clamp(rgb,0.0,1.0);
+                vec3 shade = mix(vec3(0.57,0.436,0.385),shadow.rgb,0.55);
+                vec3 powder = softLight(base,shade)*mix(vec3(1.0),shade,0.32);
+                powder += 0.16*(chroma(shade)-chroma(base));
+                rgb = mix(rgb,powder,lid*shadow.a*eyeMask.g);
+            }
+            // Signed A contains the independently scaled lid pearl, lower-lid
+            // crest and softer shadow beneath it. Keep source light modulation.
+            float light = eyeMask.a*lid;
+            rgb += (1.0-rgb)*vec3(0.224,0.194,0.164)*max(0.0,light);
+            rgb += rgb*vec3(0.085,0.101,0.110)*min(0.0,light);
+            if (eyeMask.r > 0.0) {
+                // The diffuse fringe picks up warm brown, while the dense
+                // roots keep the selected ink. Never shift the lash line.
+                vec3 ink = mix(vec3(0.028,0.016,0.014),vec3(0.17,0.112,0.092),brownLiner);
+                float fringe = 1.0-smoothstep(0.18,0.86,eyeMask.r/inkScale);
+                ink += vec3(0.128,0.063,0.034)*fringe;
+                float root = eyeMask.r*weight*(1.0-aperture)*(1.0-smoothstep(0.76,0.96,y));
+                rgb = mix(rgb,min(rgb,ink+rgb*0.052),root);
+            }
             if (eyeMask.b > 0.001 && brow.a > 0.001) {
-                // Reinforce real follicles and their contrast, never stamp
-                // individual synthetic hairs or a flat, opaque brow shape.
-                float detail = relief(y);
-                float hair = 1.0-smoothstep(0.29,0.73,y+detail*1.5);
-                float density = 0.39 + 0.45*hair + 0.16*smoothstep(0.0,0.06,-detail);
-                float depth = 0.57-0.55*lum(brow.rgb);
-                vec3 tone = rgb*(1.0-depth) + chroma(brow.rgb)*(0.35+0.40*y) + vec3(0.67*detail);
-                float k = eyeMask.b*brow.a*weight*density*smoothstep(0.035,0.20,y);
-                rgb = mix(rgb,clamp(tone,0.0,1.0),k);
+                // Dye the person's own brow. A hair is darker than the skin a
+                // few pixels away; only those pixels take the full colour, so
+                // nothing is drawn where there is no hair. Sparse gaps between
+                // hairs get a faint powder that fills them without a new outline.
+                vec2 sx = vec2(pixelStep.x*2.5,0.0), sy = vec2(0.0,pixelStep.y*2.5);
+                float around = max(max(lum(texture2D(inputImageTexture,textureCoordinate+sy*2.0).rgb),
+                                       lum(texture2D(inputImageTexture,textureCoordinate-sy*2.0).rgb)),
+                                   max(lum(texture2D(inputImageTexture,textureCoordinate+sx).rgb),
+                                       lum(texture2D(inputImageTexture,textureCoordinate-sx).rgb)));
+                float hair = smoothstep(0.025,0.11,around-y);
+                float k = eyeMask.b*brow.a*weight*smoothstep(0.035,0.16,y);
+                float depth = clamp(0.55-lum(brow.rgb),0.0,0.40);
+                vec3 dyed = rgb*(1.0-depth*(0.55+0.45*hair)) + chroma(brow.rgb)*(0.30+0.55*y);
+                dyed = mix(rgb,dyed,0.22+0.78*hair);
+                rgb = mix(rgb,clamp(dyed,0.0,1.0),k);
             }
         }
         gl_FragColor = vec4(clamp(rgb,0.0,1.0),src.a);
@@ -296,26 +329,155 @@ void SetRetouch(gpupixel::GPUPixelGLProgram* prog, const Face& f, const NaturalM
         }
     }
 }
+
+// Register each eye in a head-relative basis. The interocular baseline is
+// less sensitive to blinks than a single lid. Reproject the reference through
+// roll and scale changes rather than dropping its offset on every small turn.
+struct EyeMotion {
+    static constexpr int cols = 23, rows = 11;
+    std::array<float,cols*rows> patch{};
+    Point centre{}, offset{}, baseline{};
+    float width = 0, exposure = 0;
+    uint64_t seq = 0;
+
+    void Reset() { width = 0; offset = {}; }
+
+    Point Follow(const Frame& frame, const FaceLandmarks& lm, const EyeIds& ids, float& blink, bool reopening) {
+        auto raw = [&](int i) { return Point{lm.pts[2*i]*frame.width, lm.pts[2*i+1]*frame.height}; };
+        const Point a = raw(ids.upper[0]), b = raw(ids.upper[8]);
+        const Point dir = b-a, head = raw(263)-raw(33);
+        const float w = Length(dir), span = Length(head);
+        const Point c = (a+b)*0.30f + raw(ids.upper[4])*0.40f;
+        if (!(w >= 22 && w <= frame.width*0.48f && span > 1.5f*w && c.x > w && c.y > w &&
+              c.x+w < frame.width-1 && c.y+w < frame.height-1)) {
+            Reset();
+            return {};
+        }
+        const Point right = dir*(1.0f/w);
+        const Point normal{-right.y,right.x};
+        const float sign = Dot(normal,raw(1)-raw(168)) < 0 ? -1.0f : 1.0f;
+        auto luma = [&](Point p) {
+            const int x = int(p.x), y = int(p.y);
+            const float dx = p.x-x, dy = p.y-y;
+            const uint8_t* row = frame.data.data()+size_t(y)*frame.stride+4*x;
+            auto read = [](const uint8_t* px) { return (px[0]+2*px[1]+px[2])*0.25f; };
+            const float top = read(row)*(1-dx)+read(row+4)*dx;
+            row += frame.stride;
+            return top*(1-dy)+(read(row)*(1-dx)+read(row+4)*dx)*dy;
+        };
+        const bool continuous = width > 0 && lm.seq >= seq && lm.seq-seq <= 3 &&
+            Length(c-centre) < 0.52f*w && Dot(head,baseline) > 0;
+        const float radius = std::min(16.0f,w*0.16f);
+        const float size = continuous ? width*span/Length(baseline) : w;
+        const float step = std::clamp(size,0.88f*w,1.12f*w)*0.052f;
+        const Point dx = head*(step/span), dy{-dx.y,dx.x};
+        // Patch radius <= 0.71*w plus <= 0.16*w of search, inside
+        // the margin checked above even after roll and scale changes.
+        auto sample = [&](int x, int y, Point delta) {
+            return luma(c+dx*float(x-cols/2)+dy*float(y-rows/2)+delta);
+        };
+        float light = 0;
+        for (int x = 0; x < cols; ++x)
+            light += sample(x,0,{})+sample(x,rows-1,{});
+        light /= 2*cols;
+        centre = c;
+        seq = lm.seq;
+        if (continuous && !reopening) {
+            const float bias = std::clamp(light-exposure,-28.0f,28.0f);
+            auto cost = [&](Point shift) {
+                float err = 0;
+                for (int y = 0; y < rows; ++y) for (int x = 0; x < cols; ++x) {
+                    const float d = sample(x,y,shift)-patch[y*cols+x]-bias;
+                    err += std::min(d*d,625.0f);
+                }
+                return err/(cols*rows);
+            };
+            Point best{};
+            float score = cost(best);
+            offset = offset*std::min(1.0f,radius/std::max(0.001f,Length(offset)));
+            const float prior = cost(offset);
+            if (prior < score) { best = offset; score = prior; }
+            for (float s = radius*0.5f; s >= 0.10f && score > 0.01f; s *= 0.5f) {
+                const Point origin = best;
+                for (int i = -1; i <= 1; ++i) for (int j = -1; j <= 1; ++j) {
+                    if (!i && !j) continue;
+                    const Point test = origin+Point{i*s,j*s};
+                    if (Dot(test,test) > radius*radius) continue;
+                    const float error = cost(test);
+                    if (error < score) { score = error; best = test; }
+                }
+            }
+            if (score < 105.0f && std::fabs(size-w) < 0.17f*w) {
+                // Smooth only the uncertain residual. Large, well-matched
+                // movements must reach this frame without another frame of lag.
+                const float trust = Ramp(105,22,score);
+                offset = Mix(offset,best,0.24f+0.76f*trust);
+                return {Dot(offset,right)/w,sign*Dot(offset,normal)/w};
+            }
+
+            // On a mismatch, look for a closing lid before the mesh catches up.
+            // Require a majority of the five stations to avoid a single reflection.
+            const Point down = normal*sign;
+            float falls[5]{};
+            for (int i = 0; i < 5; ++i) {
+                const Point lid = raw(ids.upper[i+2]);
+                if (!(Length(lid-c) <= 0.59f*w)) continue;
+                float peak = 9.0f;
+                for (int k = -5; k <= 19; ++k) {
+                    const Point v = lid+down*(k*w*0.01f);
+                    const float edge = luma(v-down*(w*0.035f))-luma(v+down*(w*0.035f));
+                    if (edge > peak) { peak = edge; falls[i] = k*0.01f; }
+                }
+            }
+            std::sort(falls,falls+5);
+            blink = Ramp(0.035f,0.087f,falls[2]);
+        }
+        // A closed lid is not a new registration target. Keep the last open
+        // reference across the blink without carrying over a pupil offset.
+        if (continuous && (reopening || blink > 0.45f)) {
+            offset = {};
+            return {};
+        }
+        // Refresh from the mesh on a turn, occlusion or scale change.
+        exposure = light;
+        baseline = head;
+        width = step/0.052f;
+        offset = continuous && blink < 0.1f ? offset*0.45f : Point{};
+        for (int y = 0; y < rows; ++y) for (int x = 0; x < cols; ++x)
+            patch[y*cols+x] = sample(x,y,offset);
+        return {Dot(offset,right)/w,sign*Dot(offset,normal)/w};
+    }
+};
+
 }  // namespace
 
 struct NaturalMakeupFilter::Materials {
     std::shared_ptr<gpupixel::SourceImage> neutral, texture;
-    std::array<Swatch,PaintCount> maps;
+    Swatches maps;
     std::array<Tile,4> tiles;
     std::vector<Pixel> pixels;
     bool useTexture = false;
+    EyeMotion motion[2];
 
-    bool Prepare(const Face& f, const NaturalMakeupParams& p, float& open) {
+    bool Prepare(const Face& f, const NaturalMakeupParams& p, float& open,
+                 const Frame& input, const FaceLandmarks& raw) {
         for (Tile& t : tiles) t.Clear();
         if (p.lipstick > 0.001f || p.whitenTeeth > 0.001f) open = BuildMouth(tiles[0],f,p);
         if (p.blusher > 0.001f || p.contour > 0.001f) BuildCheeks(tiles[1],f,p);
-        for (int i = 0; i < 2; ++i) BuildEye(tiles[2+i],f,kEyes[i],p);
+        for (int i = 0; i < 2; ++i) {
+            Point offset{};
+            float blink = 0;
+            if ((p.eyeshadow > 0.001f || p.eyelashes > 0.001f || p.eyeliner > 0.001f) && raw.valid && raw.yawFactor > 0.65f)
+                offset = motion[i].Follow(input,raw,kEyes[i],blink,tiles[2+i].blinking);
+            else motion[i].Reset();
+            BuildEye(tiles[2+i],f,kEyes[i],p,offset,blink);
+        }
         useTexture = false;
         for (const Tile& t : tiles) useTexture |= !t.triangles.empty();
         if (useTexture) pixels.assign(kAtlasW*kAtlasH,Pixel{});
         for (int i = 0; i < 4; ++i) {
             const int offset = (i%2)*kTileW + (i/2)*kTileH*kAtlasW;
-            tiles[i].Bake(useTexture ? pixels.data()+offset : nullptr, i>=2, maps.data());
+            tiles[i].Bake(useTexture ? pixels.data()+offset : nullptr, i>=2, maps);
         }
         if (!useTexture) return true;
         static_assert(sizeof(Pixel) == 4, "RGBA upload must be packed");
@@ -326,7 +488,7 @@ struct NaturalMakeupFilter::Materials {
 
 bool NaturalMakeupFilter::Init(const std::string& name) {
     auto materials = std::make_shared<Materials>();
-    for (int i = 0; i < PaintCount; ++i) materials->maps[i].PaintMap(Paint(i));
+    materials->maps.PaintAll();
     const uint8_t clear[] = {0,0,0,0};
     materials->neutral = gpupixel::SourceImage::CreateFromBuffer(1,1,4,clear);
     if (!materials->neutral) return false;
@@ -366,16 +528,26 @@ void NaturalMakeupFilter::RenderMaterialInput() {
 
 void NaturalMakeupFilter::SetImageSize(int width, int height) {
     if (width > 0 && height > 0) {
+        if (width != width_ || height != height_) ResetEyeMotion();
         width_ = width;
         height_ = height;
     }
 }
 
+void NaturalMakeupFilter::ResetEyeMotion() {
+    if (!materials_) return;
+    for (int i = 0; i < 2; ++i) {
+        materials_->motion[i].Reset();
+        materials_->tiles[2+i].ResetBlink();
+    }
+}
+
 void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
-                                 const NaturalMakeupParams& p) {
+                                 const NaturalMakeupParams& p, const Frame& input,
+                                 const FaceLandmarks& raw, bool bypass) {
     if (!filter_) return;
     const bool want = p.lipstick > 0.001f || p.blusher > 0.001f || p.contour > 0.001f ||
-                      p.eyeshadow > 0.001f || p.eyeliner > 0.001f || p.aegyoSal > 0.001f ||
+                      p.eyeshadow > 0.001f || p.eyelashes > 0.001f || p.eyeliner > 0.001f || p.aegyoSal > 0.001f ||
                       p.contactLens > 0.001f || p.brightEye > 0.001f || p.whitenTeeth > 0.001f ||
                       p.darkCircle > 0.001f || p.nasolabial > 0.001f || p.eyebrow > 0.001f;
     const float aspect = float(width_) / float(height_);
@@ -392,8 +564,10 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
             }
             face[i] = {x*aspect,y};
         }
-        if (on) on = materials_->Prepare(face,p,open);
+        if (on) on = materials_->Prepare(face,p,open,input,raw);
     }
+    // Split preview renders a second bypass pass for the same camera frame.
+    if (!bypass && (!on || (p.eyeshadow <= 0.001f && p.eyelashes <= 0.001f && p.eyeliner <= 0.001f))) ResetEyeMotion();
     if (!on && !wasActive_) return;
     wasActive_ = on;
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
@@ -425,8 +599,7 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
         prog->SetUniformValue("teeth",p.whitenTeeth*open);
         prog->SetUniformValue("contour",p.contour);
         prog->SetUniformValue("noseFlush",style == 1 ? 1.0f : 0.0f);
-        prog->SetUniformValue("aegyo",p.aegyoSal);
-        prog->SetUniformValue("liner",p.eyeliner);
+        prog->SetUniformValue("inkScale",std::max(0.001f,std::max(p.eyelashes,p.eyeliner)));
         prog->SetUniformValue("brownLiner",p.eyelinerColor == 1 ? 1.0f : 0.0f);
         prog->SetUniformValue("brightEye",p.brightEye);
         prog->SetUniformValue("darkCircle",p.darkCircle);

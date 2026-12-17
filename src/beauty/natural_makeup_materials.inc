@@ -21,61 +21,99 @@ float Wash(float x, float centre, float falloff) {
     return std::exp(-t * t);
 }
 
-// Signed channels in the eye tiles: negative is aperture / crease; positive
-// is brow / light. Zero maps exactly to byte 128, even at transparent edges.
-enum Paint { UpperLip, LowerLip, Teeth, Brow, Shadow, Liner, Puff, Aperture,
+// In saved shade order. Heights are fractions of the local lash-to-brow gap;
+// wing length and lift are in eye widths. UV runs from nose to temple on both eyes.
+struct EyeLook {
+    float arch, outer, wing, lift, corner, pearlU, pearl;
+};
+constexpr EyeLook kEyeLooks[kEyeshadowShadeCount] = {
+    // arch outer wing   lift     V   gleam  gain
+    {0.43f,0.46f,0.162f,0.092f,0.46f,0.43f,0.18f}, // 奶咖
+    {0.51f,0.35f,0.126f,0.073f,0.22f,0.52f,0.35f}, // 蜜桃
+    {0.47f,0.49f,0.158f,0.096f,0.41f,0.49f,0.60f}, // 碎金
+    {0.46f,0.42f,0.145f,0.081f,0.33f,0.38f,0.25f}, // 元气
+    {0.36f,0.52f,0.175f,0.112f,0.52f,0.31f,0.23f}, // 芋紫
+    {0.51f,0.54f,0.186f,0.104f,0.62f,0.41f,0.10f}, // 烟熏
+};
+int EyeStyle(int shade) { return shade >= 0 && shade < kEyeshadowShadeCount ? shade : 0; }
+
+// Eyes: R = lash shadow, G = pigment, B = brow / -aperture,
+// A = lid pearl or lower-lid relief. Signed zero is exactly byte 128.
+enum Paint { UpperLip, LowerLip, Teeth, Brow, Shadow, Liner, Puff, LowerLid, Aperture,
              Apple, Igari, Peach, Sweep, Nose, PaintCount };
 using Ink = std::array<float, 4>;
-Ink PaintAt(Paint kind, float u, float v) {
+Ink PaintAt(Paint kind, float u, float v, int style) {
+    const EyeLook& look = kEyeLooks[style];
     switch (kind) {
     case UpperLip:
     case LowerLip: {
         // v runs from just outside the vermilion to the mouth opening.
         const float x = std::fabs(2.0f * u - 1.0f);
-        const float edge = Ramp(0.00f, 0.38f, v) * (1 - Ramp(0.79f, 1.0f, x));
-        const float stain = Ramp(0.20f, 0.93f, v) * (1 - 0.28f * x * x);
+        const float edge = Ramp(0.00f, 0.36f, v) * Ramp(1, 0.78f, x);
+        const float stain = Ramp(0.23f, 0.92f, v) * (1 - 0.42f*x*x);
+        // A diffuse reflection broken into short wet ridges, rather than
+        // a white band across the entire lower lip. B is also used for satin.
+        const float ridge = v - 0.55f - 0.13f*x*x;
         const float sheen = kind == LowerLip
-            ? Wash(v, 0.54f + 0.11f*x*x, 0.21f) *
-              (0.78f * Wash(u, 0.42f, 0.17f) + 0.58f * Wash(u, 0.65f, 0.12f))
-            : 0.30f * Wash(v, 0.34f, 0.18f) * Wash(x, 0.24f, 0.18f);
-        return {edge * (0.83f + 0.17f * stain), edge * stain, edge * sheen, 0};
+            ? Wash(ridge,0,0.21f) * (0.39f*Wash(u,0.43f,0.17f) + 0.28f*Wash(u,0.62f,0.13f)) +
+              Wash(ridge,0,0.071f) * (0.49f*Wash(u,0.414f,0.048f) + 0.27f*Wash(u,0.495f,0.019f)
+                                    + 0.37f*Wash(u,0.586f,0.049f))
+            : 0.42f * Wash(v,0.27f,0.12f) * Wash(x,0.24f,0.15f);
+        const float body = (kind == LowerLip ? 0.74f : 0.81f) + 0.19f*stain;
+        return {edge*body, edge*stain, edge*sheen, 0};
     }
     case Teeth:
         return {0, 0, 0, Ramp(0, 0.14f, v) * Ramp(1, 0.86f, v) *
                          Ramp(0, 0.16f, u) * Ramp(1, 0.84f, u)};
     case Brow: {
-        // Soft powder at the root, denser through the arch, narrow tail.
-        const float arch = Ramp(0.48f, 0.97f, u);
-        const float width = 0.30f - 0.15f * arch;
-        const float y = 0.53f - 0.055f * Wash(u, 0.69f, 0.22f) + 0.06f * arch;
-        const float density = Ramp(0, 0.24f, u) * Ramp(1, 0.78f, u) *
-                              (0.65f + 0.35f * Ramp(0.12f, 0.60f, u));
-        return {0, 0, density * Wash(v, y, width) * Ramp(0, 0.21f, v) * Ramp(1, 0.80f, v), 0};
+        // Only where the real brow is. The shader tints the hairs it finds in
+        // the video; this mask paints no strokes of its own.
+        const float density = Ramp(0,0.16f,u)*Ramp(1,0.86f,u)*(0.62f+0.38f*Ramp(0.05f,0.40f,u));
+        return {0, 0, density*Wash(v,0.50f,0.34f)*Ramp(0,0.16f,v)*Ramp(1,0.84f,v), 0};
     }
     case Shadow: {
-        // Upper lash -> orbital crease. The outer wash rises and fans out,
-        // while the inner corner and centre lid stay translucent.
-        const float outside = Wash(u, 0.76f, 0.21f);
-        const float wash = (0.54f + 0.42f * outside) *
-            Wash(v, 0.08f + 0.16f * outside, 0.45f + 0.11f * outside);
-        const float fade = Ramp(0, 0.27f, u) * Ramp(1, 0.79f, u) *
-                           Ramp(0, 0.12f, v) * Ramp(1, 0.68f, v);
-        return {0, fade * wash, 0, 0};
+        const float x = u*1.125f;
+        const float across = Ramp(0.01f,0.32f,x)*Ramp(1.125f,0.91f,x);
+        const float outer = Wash(x,0.88f-0.18f*v,0.27f);
+        const float veil = Wash(v,0.135f,0.55f+0.12f*outer)*Ramp(1,0.60f,v);
+        const float body = (0.66f+0.68f*look.corner*outer)*veil;
+        // A broken satin catch at the mobile lid, not a second line.
+        const float glint = Wash(x,0.41f,0.060f)+0.52f*Wash(x,0.535f,0.033f);
+        const float pearl = look.pearl*Wash(x,look.pearlU,0.115f)*Wash(v,0.21f,0.10f);
+        return {0, across*body, 0, across*(0.52f*veil*pearl+0.64f*glint*Wash(v,0.126f,0.049f))};
     }
     case Liner: {
-        const float width = 0.12f + 0.17f * Ramp(0.06f, 0.81f, u);
-        return {Wash(v, 0.52f, width) * Ramp(0.02f, 0.44f, u) *
-                Ramp(1, 0.83f, u) * Ramp(0, 0.16f, v) * Ramp(1, 0.84f, v), 0, 0, 0};
+        // A narrow waterline and a broad translucent bed. Individual tips
+        // are painted into the swatch once, not stamped on camera pixels.
+        const float x = u*1.125f;
+        const float outer = Ramp(0.56f,0.93f,x);
+        const float fade = Ramp(0.025f,0.36f,x)*Ramp(1.125f,0.991f,x);
+        const float seam = 0.22f+0.025f*outer;
+        const float core = Wash(v,seam,0.106f+0.095f*outer);
+        const float smoke = Wash(v,seam+0.082f,0.27f+0.175f*outer);
+        const float ink = (0.65f+0.073f*outer)*core+(0.31f+0.11f*outer)*smoke;
+        const float edge = fade*Ramp(0,0.15f,v)*Ramp(1,0.70f,v);
+        // B is the thin liner alone. PaintLashes only adds fibres to R.
+        return {edge*std::min(1.0f,ink),0,edge*core,0};
+    }
+    case LowerLid: {
+        const float edge = Ramp(0.0f,0.20f,u)*Ramp(1,0.88f,u);
+        const float outer = Ramp(0.28f,0.94f,u);
+        const float seam = 0.26f-0.057f*outer;
+        const float root = (0.13f+0.12f*outer)*Wash(v,seam,0.135f+0.065f*outer);
+        const float smoke = Wash(v,seam+0.11f,0.34f+0.19f*outer);
+        const float fade = edge*Ramp(0,0.135f,v)*Ramp(1,0.68f,v);
+        return {fade*(root+(0.125f+0.215f*outer)*smoke),(0.16f+0.18f*outer)*fade*smoke,0,0};
     }
     case Puff: {
-        // No drawn lower line. A short convex highlight merges gradually
-        // into a wider, weaker occlusion shadow and then bare skin.
-        const float arc = Wash(u, 0.48f, 0.34f);
-        const float fade = Ramp(0.03f, 0.30f, u) * Ramp(0.95f, 0.67f, u) *
-                           Ramp(0, 0.14f, v) * Ramp(1, 0.76f, v);
-        const float puff = Wash(v, 0.21f + 0.09f * arc, 0.20f) * arc;
-        const float shade = Wash(v, 0.46f + 0.17f * arc, 0.22f) * Wash(u, 0.51f, 0.31f);
-        return {0, 0, 0, fade * (puff - 0.72f * shade)};
+        const float arc = Wash(u,0.46f,0.34f);
+        const float fade = Ramp(0.015f,0.24f,u)*Ramp(0.985f,0.72f,u)*
+                           Ramp(0,0.12f,v)*Ramp(1,0.78f,v);
+        const float crest = 0.17f + 0.14f*arc;
+        const float puff = 0.72f*Wash(v,crest,0.19f)*arc +
+                           0.28f*Wash(v,crest-0.04f,0.075f)*Wash(u,0.39f,0.16f);
+        const float shade = Wash(v,0.42f+0.22f*arc,0.17f)*Wash(u,0.51f,0.31f);
+        return {0, 0, 0, fade*(puff-0.82f*shade)};
     }
     case Aperture:
         return {0, 0, -Ramp(0, 0.20f, v) * Ramp(1, 0.80f, v) *
@@ -84,10 +122,11 @@ Ink PaintAt(Paint kind, float u, float v) {
         // Mirrored half-bridge. Soft, interrupted light, never a white stripe.
         const float side = 0.43f + 0.11f * Wash(v, 0.82f, 0.18f);
         const float mask = Ramp(0, 0.17f, v) * Ramp(1, 0.80f, v) * Ramp(1, 0.72f, u);
-        const float depth = Wash(u, side, 0.28f) *
-                           (0.64f * Wash(v, 0.27f, 0.31f) + 0.45f * Wash(v, 0.80f, 0.20f));
-        const float light = Wash(u, 0, 0.22f) *
-                           (0.70f * Wash(v, 0.39f, 0.25f) + 0.59f * Wash(v, 0.78f, 0.11f));
+        const float depth = Wash(u,side,0.25f) *
+                           (0.74f*Wash(v,0.24f,0.26f) + 0.52f*Wash(v,0.78f,0.18f)) +
+                            0.29f*Wash(u,0.31f,0.15f)*Wash(v,0.87f,0.085f);
+        const float light = Wash(u,0,0.19f)*0.68f*Wash(v,0.37f,0.21f) +
+                            Wash(u,0,0.25f)*0.76f*Wash(v,0.755f,0.083f);
         return {0, depth * mask, light * mask, mask * Wash(v, 0.68f, 0.28f)};
     }
     default: {
@@ -101,34 +140,112 @@ Ink PaintAt(Paint kind, float u, float v) {
         const float veil2 = Wash(u, 0.72f, 0.28f) * Wash(v, y - 0.08f, 0.26f);
         const float edge = Ramp(0, 0.30f, u) * Ramp(1, 0.75f, u) *
                            Ramp(0, 0.22f, v) * Ramp(1, 0.70f, v);
-        const float hollow = Wash(u, 0.79f, 0.24f) * Wash(v, 0.65f - 0.57f*(u-0.65f), 0.25f);
-        return {edge * (0.76f * veil + 0.25f * veil2), edge * hollow, 0, 0};
+        const float apple = Wash(u,centre-0.04f,0.18f)*Wash(v,y+0.02f,0.155f);
+        const float hollow = Wash(u,0.79f,0.23f)*Wash(v,0.65f-0.61f*(u-0.65f),0.19f);
+        const float rim = Wash(u,0.86f,0.13f)*Wash(v,0.55f,0.50f);
+        const float crest = Wash(u,0.64f,0.20f)*Wash(v,0.32f-0.36f*(u-0.54f),0.125f);
+        return {edge*(0.55f*veil + 0.23f*veil2 + 0.30f*apple),
+                edge*(0.70f*hollow + 0.39f*rim), edge*0.52f*crest, 0};
     }
     }
 }
 
-// Bilinear UV sampling in a small, immutable coverage library. The brow and
-// aperture can share one signed channel; the liner must not erase the aperture.
 struct Swatch {
-    static constexpr int W = 96, H = 48;
-    std::array<Ink, W * H> data;
-    void PaintMap(Paint kind) {
-        for (int y = 0; y < H; ++y)
-            for (int x = 0; x < W; ++x)
-                data[y * W + x] = PaintAt(kind, float(x) / (W-1), float(y) / (H-1));
+    int width = 96, height = 48;
+    std::vector<Ink> data;
+
+    // Bundles taper along curved paths in eye-width units. A soft shoulder
+    // under each shaft survives minification at webcam resolution. Merge by
+    // remaining transparency so crossing fibres cannot form solid black dots.
+    void PaintLashes(bool lower) {
+        struct Fan { float x, curl, tip, opacity; };
+        static constexpr Fan upperFans[] = {
+            {0.20f,-0.028f,0.55f,0.14f}, {0.28f,-0.019f,0.72f,0.21f},
+            {0.38f,-0.009f,0.68f,0.24f}, {0.45f,0.005f,0.85f,0.34f},
+            {0.53f,0.033f,0.73f,0.29f}, {0.59f,0.064f,0.96f,0.43f},
+            {0.68f,0.080f,0.87f,0.47f}, {0.73f,0.125f,0.99f,0.51f},
+            {0.81f,0.130f,0.91f,0.50f}, {0.88f,0.155f,0.85f,0.43f},
+            {0.94f,0.142f,0.74f,0.36f}
+        };
+        static constexpr Fan lowerFans[] = {
+            {0.19f,-0.032f,0.60f,0.08f}, {0.284f,-0.026f,0.71f,0.12f},
+            {0.338f,-0.017f,0.82f,0.16f}, {0.424f,-0.008f,0.74f,0.17f},
+            {0.476f,0.004f,0.88f,0.21f}, {0.558f,0.019f,0.78f,0.19f},
+            {0.603f,0.028f,0.94f,0.24f}, {0.686f,0.041f,0.82f,0.23f},
+            {0.746f,0.059f,0.96f,0.26f}, {0.806f,0.071f,0.84f,0.24f},
+            {0.88f,0.070f,0.70f,0.20f}
+        };
+        const float scale = (width-1)/(lower ? 1.0f : 1.125f);
+        auto stroke = [&](float base, float curl, float tip, float alpha) {
+            const float root = lower ? 0.26f-0.057f*Ramp(0.28f,0.94f,base) : 0.22f;
+            for (int y = 0; y < height; ++y) {
+                const float t = (float(y)/(height-1)-root)/(tip-root);
+                if (t <= 0 || t >= 1) continue;
+                const float centre = scale*(base+curl*t*(0.46f+0.54f*t));
+                const float radius = scale*(lower ? 0.012f : 0.016f)*(1-0.34f*t);
+                const float opacity = alpha*Ramp(0,0.19f,t)*Ramp(1,0.25f,t);
+                const int span = int(3*radius+1);
+                for (int x = std::max(0,int(centre)-span); x <= std::min(width-1,int(centre)+span); ++x) {
+                    const float d = (x-centre)/radius;
+                    const float coverage = 0.53f*Wash(d,0,0.88f)+0.47f*Wash(d,0,1.70f);
+                    float& ink = data[y*width+x][0];
+                    ink += (1-ink)*coverage*opacity;
+                }
+            }
+        };
+        auto paint = [&](const auto& fans) {
+            for (const Fan& f : fans) {
+                const float length = f.tip*(lower ? 0.99f : 0.96f);
+                const float density = f.opacity*(lower ? 1.05f : 0.81f);
+                stroke(f.x,f.curl,length,density);
+                stroke(f.x-0.023f,f.curl-0.012f,length*0.82f,density*0.75f);
+                stroke(f.x+0.020f,f.curl+0.015f,length*0.91f,density*0.55f);
+            }
+        };
+        if (lower) paint(lowerFans);
+        else paint(upperFans);
+    }
+
+    void PaintMap(Paint kind, int style = 0) {
+        if (kind == Brow) width = 256;
+        if (kind == Shadow || kind == Puff || kind == Liner || kind == LowerLid) {
+            width = 256;
+            height = 96;
+        }
+        data.resize(width*height);
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x)
+                data[y*width+x] = PaintAt(kind,float(x)/(width-1),float(y)/(height-1),style);
+        if (kind == Liner || kind == LowerLid) PaintLashes(kind == LowerLid);
     }
     Ink Sample(Point uv) const {
-        const float x = std::clamp(uv.x, 0.0f, 1.0f) * (W-1);
-        const float y = std::clamp(uv.y, 0.0f, 1.0f) * (H-1);
-        const int ix = std::min(int(x), W-2), iy = std::min(int(y), H-2);
-        const Ink* q = data.data() + iy * W + ix;
+        const float x = std::clamp(uv.x,0.0f,1.0f)*(width-1);
+        const float y = std::clamp(uv.y,0.0f,1.0f)*(height-1);
+        const int ix = std::min(int(x),width-2), iy = std::min(int(y),height-2);
+        const Ink* q = data.data()+iy*width+ix;
         Ink result;
         for (int k = 0; k < 4; ++k) {
             const float lo = q[0][k] + (q[1][k] - q[0][k]) * (x-ix);
-            const float hi = q[W][k] + (q[W+1][k] - q[W][k]) * (x-ix);
+            const float hi = q[width][k] + (q[width+1][k] - q[width][k]) * (x-ix);
             result[k] = lo + (hi-lo) * (y-iy);
         }
         return result;
+    }
+};
+
+// Prepaint every look once. Switching swatches never runs the texture brushes
+// on the video path, and the shared 384x288 upload stays the same size.
+struct Swatches {
+    std::array<Swatch,PaintCount> common;
+    std::array<Swatch,kEyeshadowShadeCount> upper;
+    void PaintAll() {
+        for (int i = 0; i < PaintCount; ++i)
+            if (i != Shadow) common[i].PaintMap(Paint(i));
+        for (int i = 0; i < kEyeshadowShadeCount; ++i) upper[i].PaintMap(Shadow,i);
+    }
+    const Swatch& Get(Paint kind, int style) const {
+        if (kind == Shadow) return upper[style];
+        return common[kind];
     }
 };
 
@@ -139,6 +256,14 @@ struct Vertex { Point p, uv; };
 struct Triangle { Vertex a, b, c; Paint kind; };
 struct Tile {
     Point lo, hi;
+    // The upper and lower lid share A. Apply independent gains before
+    // packing so a lid catch never drives the under-eye control or vice versa.
+    int style = 0;
+    float lashes = 0, liner = 0;
+    float openGap = 0, lastGap = 0;  // survives Clear() while tracking the same eye
+    bool blinking = false;
+    void ResetBlink() { openGap = lastGap = 0; blinking = false; }
+    float pearl = 0, relief = 0, aperture = 0, lowerLid = 0, pigment = 0, root = 0;
     std::vector<Triangle> triangles;
     void Clear() {
         lo = {1e6f, 1e6f};
@@ -158,7 +283,7 @@ struct Tile {
 
     // Resample one patch in a tight screen-space tile, with two transparent
     // texels of padding so GPU bilinear filtering never reads its neighbour.
-    void Bake(Pixel* dst, bool eye, const Swatch* maps) {
+    void Bake(Pixel* dst, bool eye, const Swatches& maps) {
         if (triangles.empty()) { lo = {-2,-2}; hi = {-1,-1}; return; }
         const Point span = hi - lo;
         const Point pad{std::max(span.x/(kTileW-4)*2, 0.0001f),
@@ -183,23 +308,43 @@ struct Tile {
             const int x1 = std::min(kTileW-1, int(std::max({a.x,b.x,c.x})));
             const int y1 = std::min(kTileH-1, int(std::max({a.y,b.y,c.y})));
             const Point dx{ac.y/area, -ab.y/area}, dy{-ac.x/area, ab.x/area};
+            const Swatch& map = maps.Get(t.kind,style);
+            const float light = t.kind == Shadow ? pearl : relief;
             for (int y = y0; y <= y1; ++y) {
                 Point w = dx * (x0 - a.x) + dy * (y - a.y);
                 for (int x = x0; x <= x1; ++x, w = w+dx) {
                     if (w.x < -0.0001f || w.y < -0.0001f || w.x+w.y > 1.0001f) continue;
                     const Point uv = t.a.uv + (t.b.uv-t.a.uv)*w.x + (t.c.uv-t.a.uv)*w.y;
-                    const Ink ink = maps[t.kind].Sample(uv);
+                    const Ink ink = map.Sample(uv);
                     Pixel& pixel = dst[y*kAtlasW+x];
                     // Max, not additive accumulation: shared triangle edges
                     // and compressed corners must not darken twice.
-                    for (int k = 0; k < 4; ++k) {
-                        if (eye && k >= 2) {
-                            const int value = int(128.5f + ink[k]*127.0f);
-                            if (std::abs(value-128) > std::abs(int(pixel[k])-128))
-                                pixel[k] = uint8_t(value);
-                        } else {
-                            pixel[k] = std::max(pixel[k], uint8_t(255.0f*ink[k]+0.5f));
-                        }
+                    if (!eye) {
+                        for (int k = 0; k < 4; ++k)
+                            pixel[k] = std::max(pixel[k],uint8_t(255.0f*ink[k]+0.5f));
+                    } else if (t.kind == Liner || t.kind == LowerLid) {
+                        const float gain = t.kind == Liner ? root : lowerLid;
+                        // The liner and the lash bed coincide at the seam. Do
+                        // not double their opacity when importing a coupled look.
+                        const float fibres = ink[0]*lashes;
+                        const float line = ink[2]*liner;
+                        const float solid = std::max(fibres,line);
+                        const float coverage = solid+0.12f*std::min(fibres,line)*(1.0f-solid);
+                        pixel[0] = std::max(pixel[0],uint8_t(255.0f*coverage*gain+0.5f));
+                        // Keep the diffuse lower powder separate from lash ink. The
+                        // existing shadow slider tints it, even with liner off.
+                        if (t.kind == LowerLid && pigment > 0)
+                            pixel[1] = std::max(pixel[1],uint8_t(255.0f*ink[1]*gain+0.5f));
+                    } else if (t.kind == Brow || t.kind == Aperture) {
+                        const float gain = t.kind == Aperture ? aperture : 1.0f;
+                        const int value = int(128.5f + ink[2]*127.0f*gain);
+                        if (std::abs(value-128) > std::abs(int(pixel[2])-128))
+                            pixel[2] = uint8_t(value);
+                    } else {
+                        pixel[1] = std::max(pixel[1],uint8_t(255.0f*ink[1]*pigment+0.5f));
+                        const int value = int(128.5f + ink[3]*127.0f*light);
+                        if (std::abs(value-128) > std::abs(int(pixel[3])-128))
+                            pixel[3] = uint8_t(value);
                     }
                 }
             }
@@ -213,14 +358,17 @@ struct Tile {
 // A subdivided ribbon between two landmark rails. Hermite midpoints soften
 // the joins at Cupid's bow, the outer canthus and the eyebrow arch.
 template<size_t N>
-void Ribbon(Tile& tile, Paint kind, const std::array<Point,N>& a, const std::array<Point,N>& b) {
+void Ribbon(Tile& tile, Paint kind, const std::array<Point,N>& a, const std::array<Point,N>& b,
+            const std::array<float,N>* stations = nullptr) {
     auto mid = [](const std::array<Point,N>& rail, size_t i) {
         const Point before = rail[i ? i-1 : 0], after = rail[std::min(i+2,N-1)];
         return (rail[i] + rail[i+1]) * 0.5625f - (before + after) * 0.0625f;
     };
     for (size_t i = 0; i+1 < N; ++i) {
         const Point am = mid(a,i), bm = mid(b,i);
-        const float u = float(i)/(N-1), next = float(i+1)/(N-1), halfU = (u+next)*0.5f;
+        const float u = stations ? (*stations)[i] : float(i)/(N-1);
+        const float next = stations ? (*stations)[i+1] : float(i+1)/(N-1);
+        const float halfU = (u+next)*0.5f;
         tile.Quad(kind, a[i], am, b[i], bm, u, halfU);
         tile.Quad(kind, am, a[i+1], bm, b[i+1], halfU, next);
     }
@@ -265,47 +413,172 @@ constexpr EyeIds kEyes[] = {
     {{362,398,384,385,386,387,388,466,263}, {362,382,381,380,374,373,390,249,263},
      {336,296,334,293,300}, {285,295,282,283,276}}
 };
-void BuildEye(Tile& tile, const Face& f, const EyeIds& ids, const NaturalMakeupParams& p) {
+void BuildBrow(Tile& tile, const Face& f, const EyeIds& ids, int style, Point axis, Point down) {
+    const float width2 = Dot(axis,axis);
+    std::array<Point,5> high, low;
+    const Point head = Mix(f[ids.browTop[0]],f[ids.browBottom[0]],0.52f);
+    // Offsets from the brow head in eye-width units, positive towards the
+    // eyelid. Limit changes so the drawn silhouette stays on the real hairs.
+    constexpr float profiles[kBrowStyleCount][5] = {
+        {}, {0,-0.021f,-0.027f,-0.020f,0.017f},
+        {0,-0.064f,-0.113f,-0.085f,0.051f},
+        {0,-0.035f,-0.076f,-0.133f,-0.117f}
+    };
+    if (style < 0 || style >= kBrowStyleCount) style = 0;
+    for (int i = 0; i < 5; ++i) {
+        const Point a = f[ids.browTop[i]], b = f[ids.browBottom[i]];
+        Point centre = Mix(a,b,0.52f);
+        if (style != 0) {
+            const float change = profiles[style][i] - Dot(centre-head,down)/width2;
+            centre = centre + down*std::clamp(0.74f*change,-0.085f,0.085f);
+        }
+        if (i == 0) centre = centre - axis*0.040f;
+        if (i == 4) centre = centre + axis*(style == 3 ? 0.105f : 0.068f);
+        const float height = std::clamp(Dot(b-a,down)/width2,0.075f,0.245f);
+        const float shape = style == 1 ? 1.10f : (style == 2 ? 0.91f : 1.0f);
+        const Point radius = down*((height*0.72f+0.033f)*shape);
+        high[i] = centre-radius;
+        low[i] = centre+radius;
+    }
+    Ribbon(tile,Brow,high,low);
+}
+
+void BuildEye(Tile& tile, const Face& f, const EyeIds& ids, const NaturalMakeupParams& p,
+              Point offset, float blink) {
+    const bool shadow = p.eyeshadow > 0.001f;
+    const bool eyeMakeup = shadow || p.eyeliner > 0.001f || p.eyelashes > 0.001f;
+    const bool iris = p.contactLens > 0.001f || p.brightEye > 0.001f;
     const Point axis = f[ids.upper[8]] - f[ids.upper[0]];
-    const float width = Length(axis);
-    if (width < 0.002f) return;
+    const float width2 = Dot(axis,axis);
+    if (width2 < 0.002f*0.002f) { tile.ResetBlink(); return; }
     Point down{-axis.y,axis.x};   // length = eye width, in square image space
     if (Dot(down, f[1]-f[168]) < 0) down = down * -1;
-    if (p.eyebrow > 0.001f) {
-        std::array<Point,5> high, low;
-        for (int i = 0; i < 5; ++i) {
-            const Point a = f[ids.browTop[i]], b = f[ids.browBottom[i]];
-            const Point centre = Mix(a,b,0.52f);
-            const Point radius = (b-a)*0.73f + down*0.023f;
-            high[i] = centre-radius;
-            low[i] = centre+radius;
+    if (p.eyebrow > 0.001f) BuildBrow(tile,f,ids,p.browStyle,axis,down);
+    if (!eyeMakeup && !iris && p.aegyoSal <= 0.001f) return;
+    // Apply the raw motion in the post-sculpt eye basis (including mirror and roll).
+    const Point shift = axis*offset.x + down*offset.y;
+
+    // Each eye moves independently. Project three gaps onto the lid normal
+    // to ignore head roll and reduce noise from the centre landmark alone.
+    float gap = 0;
+    for (int i = 3; i <= 5; ++i) gap += Dot(f[ids.lower[i]]-f[ids.upper[i]],down);
+    gap /= 3*width2;
+    const float open = Ramp(0.058f,0.25f,gap);
+    tile.aperture = Ramp(0.048f,0.15f,gap);
+    // On a fast blink the tracked aperture can stay well above zero. Use a
+    // decaying per-eye reference, not a fixed eye size, to follow that drop.
+    // Only move the makeup rails, never the landmarks used for sculpting.
+    const float current = std::clamp(gap,0.0f,0.46f);
+    tile.openGap = std::max(current,tile.openGap-0.003f);
+    // Compensate for one frame of landmark smoothing on the closing stroke.
+    const float drop = std::clamp(tile.lastGap-current,0.0f,0.035f);
+    tile.lastGap = current;
+    // A slight change in perspective should not yank the lash bed down.
+    // Once a blink is confirmed, keep following it through the reopening
+    // frames without accepting the closed lid as a new tracking reference.
+    const float loss = tile.openGap-current;
+    const float evidence = blink*Ramp(0.005f,0.022f,loss+drop);
+    if (loss < 0.013f && evidence < 0.2f) tile.blinking = false;
+    if (evidence > 0.55f || loss > 0.048f || (drop > 0.015f && loss > 0.022f)) tile.blinking = true;
+    const float closing = tile.blinking ? std::max(Ramp(0.016f,0.045f,loss+drop),evidence) : 0.0f;
+    const float visible = Ramp(0.040f,0.17f,gap)*(1.0f-0.88f*closing);
+    tile.lashes = std::clamp(p.eyelashes,0.0f,1.0f);
+    tile.liner = std::clamp(p.eyeliner,0.0f,1.0f);
+    tile.style = EyeStyle(p.eyeshadowShade);
+    const EyeLook& look = kEyeLooks[tile.style];
+    tile.pigment = shadow ? 0.36f+0.64f*visible : 0;
+    tile.pearl = std::clamp(p.eyeshadow,0.0f,1.0f)*visible;
+    tile.relief = std::clamp(p.aegyoSal,0.0f,1.0f)*(0.40f+0.60f*open);
+    tile.root = 0.22f+0.78f*visible;
+    tile.lowerLid = visible;
+
+    // Intersect the lid normal with the actual lower brow polyline. Matching
+    // by landmark index instead would sample the temple above the outer lid.
+    auto browGap = [&](Point lid) {
+        Point brow = f[ids.browBottom[0]];
+        for (int j = 1; j < 5; ++j) {
+            const Point next = f[ids.browBottom[j]];
+            const float span = Dot(next-brow,axis);
+            if (span > 0.001f*width2 && Dot(lid-next,axis) <= 0) {
+                brow = Mix(brow,next,std::clamp(Dot(lid-brow,axis)/span,0.0f,1.0f));
+                break;
+            }
+            brow = next;
         }
-        Ribbon(tile, Brow, high, low);
-    }
-    std::array<Point,9> upper, lower, orbital, below;
-    std::array<Point,10> linerTop, linerBottom;
+        return std::clamp(Dot(lid-brow,down)/width2,0.0f,0.66f);
+    };
+    std::array<Point,9> upper, lower, below;
+    std::array<Point,10> lashEdge, orbital, linerTop, linerBottom;
     for (int i = 0; i < 9; ++i) {
-        upper[i] = f[ids.upper[i]];
-        lower[i] = f[ids.lower[i]];
-        const Point brow = f[ids.browBottom[i/2]];
-        const Point limit = i%2 ? Mix(brow,f[ids.browBottom[i/2+1]],0.5f) : brow;
-        const float room = std::clamp(Dot(upper[i]-limit,down)/(width*width),0.19f,0.53f);
-        orbital[i] = upper[i] - down*(0.04f+0.81f*room) + axis*(0.13f*Ramp(5,8,float(i)));
-        below[i] = lower[i] + down*0.28f;
-        linerTop[i] = upper[i] - down*0.064f;
-        linerBottom[i] = upper[i] + down*0.035f;
+        const Point a = f[ids.upper[i]]+shift, b = f[ids.lower[i]]+shift;
+        // Collapse crossed rails at a blink rather than drawing an inverted eye.
+        const float split = Ramp(0,0.042f,Dot(b-a,down)/width2);
+        upper[i] = Mix(a,b,0.5f*(1-split));
+        lower[i] = Mix(b,a,0.5f*(1-split));
+        const float outer = Ramp(5,8,float(i));
+        below[i] = lower[i] + down*(0.21f+0.065f*open) + axis*(0.055f*outer);
+        if (!eyeMakeup) continue;
+        const float room = browGap(upper[i]);
+        const float fraction = look.arch + (look.outer-look.arch)*outer;
+        const float height = std::min(room*(fraction+0.30f),0.16f+0.26f*visible);
+        // Keep the same lash seat while open, then follow the blink towards the seam.
+        const Point seat = Mix(upper[i],lower[i],0.56f*closing) + down*(0.020f*visible);
+        lashEdge[i] = seat;
+        orbital[i] = Mix(upper[i],seat,closing) - down*height;
     }
-    if (p.eyeshadow > 0.001f) Ribbon(tile, Shadow, upper, orbital);
-    if (p.aegyoSal > 0.001f) Ribbon(tile, Puff, lower, below);
-    if (p.eyeliner > 0.001f) {
-        const Point wing = upper[8] + axis*0.095f - down*0.033f;
-        linerTop[9] = wing - down*0.026f;
-        linerBottom[9] = wing + down*0.016f;
-        Ribbon(tile, Liner, linerTop, linerBottom);
+    if (p.aegyoSal > 0.001f) Ribbon(tile,Puff,lower,below);
+    if (eyeMakeup) {
+        // Blend into a shallow sweep before the canthus. Keep the lash bed
+        // tangent to the lid, then taper both rails towards the same tip.
+        const float wing = (look.wing+0.081f)*visible;
+        const Point end = upper[8] + axis*wing;
+        const float rise = std::min(browGap(end)*look.outer,(look.lift+0.009f)*visible);
+        lashEdge[9] = end - down*rise;
+        orbital[9] = lashEdge[9] - down*(0.045f*visible);
+        const Point start = lashEdge[5];
+        const float span = std::max(0.05f,Dot(lashEdge[9]-start,axis)/width2);
+        const Point control = upper[8] - down*(0.009f*visible);
+        for (int i = 6; i <= 8; ++i) {
+            const float t = std::clamp(Dot(lashEdge[i]-start,axis)/width2/span,0.0f,1.0f);
+            const Point curve = Mix(Mix(start,control,t),Mix(control,lashEdge[9],t),t);
+            lashEdge[i] = Mix(lashEdge[i],curve,visible*Ramp(5,7,float(i)));
+        }
+        // Map the fans by distance along the eye, not landmark index. The
+        // last landmarks are tightly packed and otherwise clump at the tip.
+        std::array<float,10> station{};
+        for (int i = 0; i < 9; ++i) {
+            const float x = std::clamp(Dot(upper[i]-upper[0],axis)/width2,0.0f,1.0f);
+            station[i] = x/1.125f;
+            const float room = std::max(0.0f,Dot(lashEdge[i]-orbital[i],down)/width2);
+            const float shape = (0.41f+0.59f*Ramp(0.06f,0.55f,x))*(1.0f-0.19f*Ramp(0.85f,1,x));
+            const float spread = std::min(room, (0.075f+0.231f*visible)*shape);
+            linerTop[i] = lashEdge[i] - down*(0.78f*spread);
+            linerBottom[i] = lashEdge[i] + down*(0.22f*spread);
+        }
+        station[9] = 1;
+        linerTop[9] = lashEdge[9] - down*(0.037f*visible);
+        linerBottom[9] = lashEdge[9] + down*(0.015f*visible);
+        if (shadow) Ribbon(tile,Shadow,lashEdge,orbital,&station);
+        if (tile.lashes > 0 || tile.liner > 0) Ribbon(tile,Liner,linerBottom,linerTop,&station);
+
+        // Follow the lower lid independently of the upper wing and puff.
+        // Taper into the inner canthus, with a softer overlap at the outer one.
+        std::array<Point,9> rim, fringe;
+        std::array<float,9> lowerU;
+        for (int i = 0; i < 9; ++i) {
+            const float x = std::clamp(Dot(lower[i]-lower[0],axis)/width2,0.0f,1.0f);
+            lowerU[i] = x;
+            const float width = 0.42f+0.58f*Ramp(0,0.40f,x);
+            const float outer = Ramp(0.73f,1.0f,x)*visible;
+            // Join the lower fringe to the wing without pulling it across
+            // the sclera when the eye looks up or the lid compresses.
+            const Point contact = Mix(lower[i],lashEdge[i],0.53f*outer*outer);
+            rim[i] = contact - down*(0.087f*visible*width);
+            fringe[i] = contact + down*((0.125f+0.025f*outer)*width) + axis*(0.033f*outer);
+        }
+        if (shadow || tile.lashes > 0) Ribbon(tile,LowerLid,rim,fringe,&lowerU);
     }
-    if ((p.contactLens > 0.001f || p.brightEye > 0.001f) &&
-        Dot(lower[4]-upper[4],down) > 0.038f*width*width)
-        Ribbon(tile, Aperture, upper, lower);
+    if (iris && tile.aperture > 0) Ribbon(tile,Aperture,upper,lower);
 }
 
 void BuildCheeks(Tile& tile, const Face& f, const NaturalMakeupParams& p) {

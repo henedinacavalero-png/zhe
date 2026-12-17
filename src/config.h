@@ -44,7 +44,8 @@ const char* PresetLabelZh(Preset p);   // "自然课堂" ... (UI)
 Preset PresetFromKey(const std::string& key);  // unknown -> Custom
 // Writes smooth/white/brightness/sharpen. Mirror is left untouched.
 void ApplyPreset(Preset p, BeautyParams& params);
-// Restrained, unisex everyday light-beauty baseline (used on initial 场景1 & "恢复推荐" button).
+// Only newly seeded 场景1 uses half strength; explicit recommendations retain their full range.
+void ApplyFirstSceneBeauty(BeautyParams& params);
 void ApplyRecommendedBeauty(BeautyParams& params);
 void ApplyNaturalPortrait(BeautyParams& params);
 // Reverse lookup: which preset do these values correspond to (Custom if none)?
@@ -94,6 +95,7 @@ struct AppConfig {
     bool push = true;
     bool minimized = false;
     bool portraitOutput = false;  // global orientation, independent of the scene
+    bool fluentMode = false;  // Global GPU skin path, never switched by a scene.
     HotkeyConfig hotkeys;
 
     // key = "<device name>.<CameraProps::Key>", e.g. "HP FHD Camera.brightness"

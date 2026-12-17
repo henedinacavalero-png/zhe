@@ -1747,7 +1747,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                              std::fabs(p.chin) > 0.01f || p.smile > 0.01f ||
                              std::fabs(p.forehead) > 0.01f || p.sculpt.AnyActive();
         const bool hasMakeup = p.lipstick > 0.01f || p.blusher > 0.01f || p.contour > 0.01f ||
-                               p.eyeshadow > 0.01f || p.aegyoSal > 0.01f ||
+                               p.eyeshadow > 0.01f || p.eyelashes > 0.01f || p.eyeliner > 0.01f || p.aegyoSal > 0.01f ||
                                p.eyebrow > 0.01f ||
                                p.brightEye > 0.01f || p.whitenTeeth > 0.01f;
         const bool hasFilter = p.toneStyle > 0 ||
@@ -2222,6 +2222,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     } else if (ui.sculptTab == 1) {
                         ui.params.slimFace = ui.params.chin = ui.params.forehead = 0.0f;
                         sc.slimFace = sc.chin = sc.forehead = 0.0f;
+                        sc.smallFace = sc.carveFace = 0.0f;
                         sc.vFace = sc.narrowFace = sc.cheekbone = sc.cheekboneL = sc.cheekboneR =
                             sc.jawbone = sc.jawboneL = sc.jawboneR = 0.0f;
                     } else if (ui.sculptTab == 2) {
@@ -2246,7 +2247,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     } else {
                         ui.params.brightEye = ui.params.whitenTeeth = 0.0f;
                     }
-                    ui.params.muteWarp = false;
+                    if (ui.sculptTab != 6) ui.params.muteWarp = false;
                 } else if (ui.drawer == 2) {
                     ApplyMakeupPreset(0, ui.params);
                 } else if (ui.drawer == 3 && ui.colorSubTab == 0) {
@@ -2368,6 +2369,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         auto slider = [&](const char* id, const char* label, float* v, float lo, float hi,
                           const char* fmt, bool dimHint, float defaultVal = 0.0f) {
             const float rowH = 44.0f * S;
+            const float before = *v;
             const float defClamped = bwclamp(defaultVal, lo, hi);
             const bool isMod = !dimHint && std::fabs(*v - defClamped) > 0.004f;
             char val[32];
@@ -2425,6 +2427,10 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     *v = bwclamp(*v - (hi - lo) * 0.01f, lo, hi);
                 if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, true))
                     *v = bwclamp(*v + (hi - lo) * 0.01f, lo, hi);
+            }
+            if (*v != before && !ui.allEffectsHidden) {
+                if (ui.drawer == 2) ui.params.muteMakeup = false;
+                if (ui.drawer == 1 && ui.beautySubTab == 0) ui.params.muteSkin = false;
             }
             const float t = bwclamp((*v - lo) / (hi - lo), 0.0f, 1.0f);
             cdl->AddRectFilled(ImVec2(trackX0, trackY - 1.6f * S),
@@ -2566,7 +2572,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 nz(sc.headShrink) || nz(sc.crownHeight) || nz(sc.crownWidth) ||
                     nz(sc.crownWidthL) || nz(sc.crownWidthR) || nz(sc.midFace) ||
                     nz(sc.philtrum) || nz(sc.lowerFace),
-                nz(ui.params.slimFace) || nz(sc.vFace) || nz(sc.narrowFace) || nz(sc.cheekbone) ||
+                nz(sc.smallFace) || nz(sc.carveFace) ||
+                    nz(ui.params.slimFace) || nz(sc.vFace) || nz(sc.narrowFace) || nz(sc.cheekbone) ||
                     nz(sc.cheekboneL) || nz(sc.cheekboneR) || nz(sc.jawbone) || nz(sc.jawboneL) ||
                     nz(sc.jawboneR) || nz(ui.params.chin) || nz(ui.params.forehead),
                 nz(ui.params.bigEye) || nz(sc.bigEyeL) || nz(sc.bigEyeR) || nz(sc.eyeHeight) ||
@@ -2695,6 +2702,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 const ImGuiID curId = ImGui::GetItemID();
                 const bool sHov = ImGui::IsItemHovered();
                 const bool sAct = ImGui::IsItemActive();
+                const float before = *v;
                 if (sHov && ImGui::IsMouseClicked(1)) {
                     *v = 0.0f;
                 } else if (sHov && ImGui::IsMouseDoubleClicked(0)) {
@@ -2703,12 +2711,16 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 } else if (sHov && ImGui::GetIO().KeyCtrl &&
                            std::fabs(ImGui::GetIO().MouseWheel) > 0.01f) {
                     *v = bwclamp(*v + (hi - lo) * 0.02f * ImGui::GetIO().MouseWheel, lo, hi);
-                    ui.params.muteWarp = false;
                 } else if (sAct && sliderResetHoldId != curId) {
                     const float t = bwclamp((ImGui::GetIO().MousePos.x - tx0) / bwmax(1.0f, tx1 - tx0),
                                             0.0f, 1.0f);
                     *v = lo + (hi - lo) * t;
-                    ui.params.muteWarp = false;
+                }
+                if (before != *v && !ui.allEffectsHidden) {
+                    if (v == &ui.params.brightEye || v == &ui.params.whitenTeeth)
+                        ui.params.muteMakeup = false;
+                    else
+                        ui.params.muteWarp = false;
                 }
                 const float t = bwclamp((*v - lo) / (hi - lo), 0.0f, 1.0f);
                 cdl->AddRectFilled(ImVec2(tx0, trackY - 1.5f * S), ImVec2(tx1, trackY + 1.5f * S),
@@ -2778,6 +2790,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             } else if (ui.sculptTab == 1) {
                 // 1: 脸型
                 yySliderRow("##sc_sl", "自然瘦脸", &ui.params.slimFace, 0.0f, 10.0f, 10.0f, false);
+                yySliderRow("##sc_small", "小脸", &sc.smallFace, 0.0f, 1.0f, 100.0f, false);
+                yySliderRow("##sc_carve", "削脸", &sc.carveFace, 0.0f, 1.0f, 100.0f, false);
                 yySliderRow("##sc_vf", "V 脸塑形", &sc.vFace, 0.0f, 1.0f, 100.0f, false);
                 yyUnilateral("##sc_ck", "瘦颧骨", &sc.cheekbone, -1.0f, 1.0f, 50.0f, &expCheek,
                              "瘦颧骨 - 左边", &sc.cheekboneL, "瘦颧骨 - 右边", &sc.cheekboneR);
@@ -2887,6 +2901,27 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             faceStatusPill("拖动滑块自动启用人脸追踪",
                            "468 点贴合已锁定 · 质感彩妆渲染中");
 
+            auto makeupOptions = [&](const char* id, const char* const* labels, int count,
+                                     int& selected, float& intensity, float initial) {
+                const float gap = 6.0f * S, width = (cdw - gap) * 0.5f;
+                for (int i = 0; i < count; ++i) {
+                    const ImVec2 mn(cdx + (i % 2) * (width + gap), cy + (i / 2) * 34.0f * S);
+                    const ImVec2 mx(mn.x + width, mn.y + 28.0f * S);
+                    char key[32];
+                    std::snprintf(key, sizeof(key), "##%s%d", id, i);
+                    auto hit = cprobe(key, mn, mx);
+                    const bool on = i == selected;
+                    cdl->AddRectFilled(mn, mx, on ? colSelBg : colWhite, 6.0f * S);
+                    cdl->AddRect(mn, mx, on ? colSelBorder : (hit.first ? colInkDim : colLine), 6.0f * S);
+                    drawCentered(cdl, fontSmall_, 12.0f * S, mn, mx, on ? colInk : colInkDim, labels[i]);
+                    if (hit.second) {
+                        selected = i;
+                        if (intensity < 0.01f) intensity = initial;
+                        if (!ui.allEffectsHidden) ui.params.muteMakeup = false;
+                    }
+                }
+                cy += (((count + 1) / 2) * 34.0f + 6.0f) * S;
+            };
             const bool lipOn = ui.params.lipstick > 0.01f;
             if (accordion("##acc_mklip", "① 唇妆", &accMkLipCheek, lipOn)) {
                 slider("##s_lip", "口红浓度", &ui.params.lipstick, 0.0f, 10.0f, "%.1f", false);
@@ -2908,6 +2943,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     drawCentered(cdl, fontSmall_, 11.2f * S, mn, mx, sel ? colInk : colInkDim,
                                  LipFinishNameZh(f));
                     if (hit.second) {
+                        if (!ui.allEffectsHidden) ui.params.muteMakeup = false;
                         ui.params.lipFinish = f;
                         if (ui.params.lipstick < 0.5f) ui.params.lipstick = 4.0f;
                     }
@@ -2935,6 +2971,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     drawLeftMid(cdl, fontBody_, 12.0f * S, mn.x + 24.0f * S, mn, mx,
                                 sel ? colInk : colInkDim, sh.nameZh);
                     if (hit.second) {
+                        if (!ui.allEffectsHidden) ui.params.muteMakeup = false;
                         ui.params.lipstickColor = i;
                         if (ui.params.lipstick < 0.5f) ui.params.lipstick = 4.0f;
                     }
@@ -2942,11 +2979,13 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cy += ((kLipShadeCount + 1) / 2) * (cH + gGap) + 6.0f * S;
             }
 
-            const bool eyeOn = ui.params.eyeshadow > 0.01f || ui.params.aegyoSal > 0.01f ||
+            const bool eyeOn = ui.params.eyeshadow > 0.01f || ui.params.eyelashes > 0.01f ||
+                               ui.params.eyeliner > 0.01f ||
+                               ui.params.aegyoSal > 0.01f ||
                                ui.params.brightEye > 0.01f;
             if (accordion("##acc_mkeye", "② 立体眼妆", &accMkEyeTeeth,
                           eyeOn)) {
-                slider("##s_eshadow", "双层渐变眼影", &ui.params.eyeshadow, 0.0f, 10.0f, "%.1f",
+                slider("##s_eshadow", "眼影", &ui.params.eyeshadow, 0.0f, 10.0f, "%.1f",
                        false);
                 const float eGap = 7.0f * S;
                 const float eW = (cdw - eGap) * 0.5f;
@@ -2969,12 +3008,17 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     drawLeftMid(cdl, fontSmall_, 12.0f * S, mn.x + 24.0f * S, mn, mx,
                                 sel ? colInk : colInkDim, sh.nameZh);
                     if (hit.second) {
+                        if (!ui.allEffectsHidden) ui.params.muteMakeup = false;
                         ui.params.eyeshadowColor = i;
                         if (ui.params.eyeshadow < 0.5f) ui.params.eyeshadow = 3.5f;
                     }
                 }
                 cy += ((kEyeshadowShadeCount + 1) / 2) * (eH + eGap) + 8.0f * S;
 
+                slider("##s_lashes", "睫毛", &ui.params.eyelashes, 0.0f, 10.0f, "%.1f", false);
+                slider("##s_liner", "眼线加深", &ui.params.eyeliner, 0.0f, 10.0f, "%.1f", false);
+                static const char* const linerColors[] = {"自然黑", "柔雾棕"};
+                makeupOptions("liner_color", linerColors, 2, ui.params.eyelinerColor, ui.params.eyeliner, 2.0f);
                 slider("##s_aegyo", "自然卧蚕", &ui.params.aegyoSal, 0.0f, 10.0f,
                        "%.1f", false);
 
@@ -3002,6 +3046,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     drawCentered(cdl, fontSmall_, 11.8f * S, mn, mx, sel ? colInk : colInkDim,
                                  BlushStyleNameZh(i));
                     if (hit.second) {
+                        if (!ui.allEffectsHidden) ui.params.muteMakeup = false;
                         ui.params.blusherStyle = i;
                         if (ui.params.blusher < 0.5f) ui.params.blusher = 3.8f;
                     }
@@ -3011,7 +3056,11 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 slider("##s_contour", "立体修容与鼻梁高光", &ui.params.contour, 0.0f, 10.0f, "%.1f",
                        false);
 
-                slider("##s_brow", "自然雾眉", &ui.params.eyebrow, 0.0f, 10.0f, "%.1f", false);
+                slider("##s_brow", "眉妆浓度", &ui.params.eyebrow, 0.0f, 10.0f, "%.1f", false);
+                static const char* const browStyles[kBrowStyleCount] = {"自然毛流", "平眉", "弯眉", "剑眉"};
+                makeupOptions("brow_style", browStyles, kBrowStyleCount, ui.params.browStyle,
+                              ui.params.eyebrow, 2.5f);
+                sectionHdr("眉色");
                 for (int i = 0; i < kBrowColorCount; ++i) {
                     const int col = i % 2, row = i / 2;
                     const ImVec2 mn(cdx + col * (bW + bGap), cy + row * (bH + bGap));
@@ -3030,6 +3079,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     drawLeftMid(cdl, fontSmall_, 11.8f * S, mn.x + 24.0f * S, mn, mx,
                                 sel ? colInk : colInkDim, sh.nameZh);
                     if (hit.second) {
+                        if (!ui.allEffectsHidden) ui.params.muteMakeup = false;
                         ui.params.browColor = i;
                         if (ui.params.eyebrow < 0.5f) ui.params.eyebrow = 3.5f;
                     }
@@ -3828,6 +3878,23 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cy += 18.0f * S;
             }
 
+            cy += 10.0f * S;
+            {
+                const ImVec2 mn(cdx, cy), mx(cdx + cdw, cy + 54.0f * S);
+                auto hit = cprobe("##fluent_mode", mn, mx);
+                if (hit.second) ui.fluentMode = !ui.fluentMode;
+                const bool on = ui.fluentMode;
+                cdl->AddRectFilled(mn, mx, on ? colSelBg : colWhite, 8.0f * S);
+                cdl->AddRect(mn, mx, on ? colSelBorder : (hit.first ? colInkDim : colLine), 8.0f * S);
+                cdl->AddText(fontBody_, 13.0f * S, ImVec2(mn.x + 11*S, mn.y + 8*S), colInk, "流畅模式");
+                cdl->AddText(fontSmall_, 11.0f * S, ImVec2(mn.x + 11*S, mn.y + 30*S), colInkDim,
+                             "仅用 GPU 磨皮，保留塑形与美妆");
+                cdl->AddRectFilled(ImVec2(mx.x - 46*S, mn.y + 8*S), ImVec2(mx.x - 12*S, mn.y + 26*S),
+                                   on ? colSelBorder : colLine, 9*S);
+                cdl->AddCircleFilled(ImVec2(mx.x - (on ? 21 : 37)*S, mn.y + 17*S), 7*S, colWhite, 20);
+                if (hit.first) ImGui::SetTooltip("立即生效，切换场景时保留。仅关闭 AI 匀肤，不影响人脸追踪和抠图。");
+                cy += 62.0f * S;
+            }
             // Boot-restore Softcam driver check + 1-click repair
             cy += 8.0f * S;
             cdl->AddLine(ImVec2(cdx, cy), ImVec2(cdx + cdw, cy), colLine, 1.0f);

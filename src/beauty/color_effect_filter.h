@@ -6,12 +6,12 @@
 //   slot 1: 2D-unwrapped 3D .cube LUT strip (cached SourceImage, zero per-frame upload)
 //
 // Carries all geometry-free portrait lighting & grading controls:
-//   ruddy         - skin-only warming (offloaded from CPU copy loop)
-//   toneStyle     - 10 built-in portrait grades (0..9) + toneStrength (0..1)
+//   ruddy         - skin-weighted warming (legacy fallback without FreqSkinFilter)
+//   toneStyle     - original + 10 built-in portrait grades (0..10) + toneStrength (0..1)
 //   custom .cube  - arbitrary 17^3/33^3/64^3 3D LUT + lutStrength (0..1)
 //   shadowLift    - open backlit shadows while protecting deep blacks
 //   highlightRoll - roll off harsh whiteboard / ceiling-light highlights
-//   faceLight     - soft elliptical virtual ring-light fill over portrait centre
+//   faceLight     - skin-weighted fill (legacy fallback without FreqSkinFilter)
 //   softGlow      - 4-tap black-mist highlight scatter
 //   contrast      - smooth mid-pivot contrast (-1..1)
 //   vibrance      - skin-safe natural saturation (-1..1)
@@ -29,7 +29,7 @@ class Filter;
 class SourceImage;
 }  // namespace gpupixel
 
-// 10 built-in portrait tone styles (index 0..9).
+// Original plus 10 built-in portrait tone styles (index 0..10).
 constexpr int kToneStyleCount = 11;
 const char* ToneStyleNameZh(int index);
 
