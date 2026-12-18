@@ -1,18 +1,9 @@
-// ------------------------------------------------------------------
-// softcam_sink.h - publish processed frames to the DirectShow Softcam
-//
-// A dedicated sender thread owns the camera handle; the render loop only
-// drops the newest frame into a depth-1 slot, so a slow or absent consumer
-// can never block rendering.
-//
-// Frame contract (verified against softcam source):
-//   scSendFrame expects packed, TOP-DOWN, 3 bytes/pixel, BGR order,
-//   exactly 3*width*height bytes (no row padding).
-// ------------------------------------------------------------------
+// One pending RGBA frame, swapped into a sender-owned buffer on wake.
+// Softcam expects packed TOP-DOWN BGR, exactly 3*width*height bytes.
 #pragma once
 
 #include <atomic>
-#include <condition_variable>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -20,9 +11,17 @@
 #include <vector>
 
 struct SoftcamStats {
-    uint64_t pushed = 0;    // frames handed to the slot
-    uint64_t sent = 0;      // frames actually sent to softcam
-    uint64_t dropped = 0;   // frames replaced before being sent
+    uint64_t pushed = 0, sent = 0, dropped = 0;  // dropped = overwritten in slot
+    uint64_t fresh = 0, repeated = 0, cancelled = 0;  // cancelled = pending at Stop
+    uint64_t lastSeq = 0;  // source sequence, or push ordinal if not supplied
+    // Latest fresh frame: queue includes conversion, ends at scSendFrame entry.
+    // captureToSend uses GetTickCount64 (coarser than steady_clock); -1 if absent.
+    double queueMs = 0, convertMs = 0, captureToSendMs = -1;
+    // Every completed call, including repeats. No receiver acknowledgement implied.
+    double sendMs = 0, gapMs = 0, maxGapMs = 0;
+    // Stats(true) only: nearest ranks over the last 4096 fresh frames.
+    double queueP50Ms = -1, queueP95Ms = -1, captureP50Ms = -1, captureP95Ms = -1;
+    double convertP50Ms = -1, convertP95Ms = -1, sendP50Ms = -1, sendP95Ms = -1;
 };
 
 class SoftcamSink {
@@ -32,34 +31,53 @@ public:
 
     bool Start(int width, int height, int targetFps, std::string& error);
     void Stop();
-
-    // Queues a top-down RGBA frame. Input geometry can vary without restarting the stream.
-    void Push(const uint8_t* rgba, int width, int height);
+    // Queues a top-down RGBA frame. Input geometry may change between pushes.
+    void Push(const uint8_t* rgba, int width, int height, int64_t captureTickMs = 0,
+              uint64_t frameSeq = 0);
 
     bool IsConnected() const;
-    const SoftcamStats& Stats() const { return stats_; }
+    // Coherent snapshot, reset on successful Start. Request percentiles infrequently.
+    SoftcamStats Stats(bool percentiles = false) const;
     bool Running() const { return running_.load(); }
-    int Width() const { return width_; }
-    int Height() const { return height_; }
+    int Width() const { return width_.load(); }
+    int Height() const { return height_.load(); }
+
+    // Diagnostic sink: use the same worker and conversion without opening Softcam.
+    using ProbeSend = void (*)(void* context, const uint8_t* bgr);
+    SoftcamSink(ProbeSend send, void* context) : probeSend_(send), context_(context) {}
 
 private:
     void ThreadMain();
+    void CloseHandles();
 
-    void* camera_ = nullptr;  // scCamera
+    using Clock = std::chrono::steady_clock;
+    struct FrameInfo {
+        int width, height;
+        int64_t captureTickMs;
+        uint64_t seq;
+        Clock::time_point queued;
+    };
+    struct Timing { double queue, convert, capture, send; };
+    static constexpr size_t kHistory = 4096;
+
+    // Serialize camera lifetime separately. Never hold mutex_ during a join or
+    // a Softcam call; Stop joins the worker before destroying either handle.
+    mutable std::mutex lifecycle_;
+    void* camera_ = nullptr;
+    void* wake_ = nullptr;  // auto-reset event shared by Push, Stop and the worker
+    void* timer_ = nullptr;
+    ProbeSend probeSend_ = nullptr;
+    void* context_ = nullptr;
     std::thread thread_;
-    std::mutex mutex_;
-    std::condition_variable cv_;
-
-    std::vector<uint8_t> slot_;      // producer side, RGBA (written by Push)
-    std::vector<uint8_t> sendRgba_;  // consumer side, RGBA (read by sender thread)
-    std::vector<uint8_t> sendBuf_;   // BGR staging handed to scSendFrame
-    int slotW_ = 0, slotH_ = 0;  // dimensions travel with the queued pixels
-    bool hasNew_ = false;
-    int width_ = 0;
-    int height_ = 0;
-    int intervalMs_ = 33;
-    int targetFps_ = 30;
-
     std::atomic<bool> running_{false};
+    std::atomic<int> width_{0}, height_{0};
+    int targetFps_ = 30;
+    std::vector<uint8_t> sendRgba_, sendBuf_;
+
+    mutable std::mutex mutex_;
+    std::vector<uint8_t> slot_;
+    FrameInfo slotInfo_{};
+    bool hasNew_ = false;
     SoftcamStats stats_;
+    std::vector<Timing> history_;
 };

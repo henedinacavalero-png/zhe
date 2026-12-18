@@ -39,7 +39,8 @@ struct UiState {
     bool deviceRefreshRequested = false; // user clicked refresh inside camera picker
     bool saveRequested = false;   // "保存为默认配置"
     bool nativePropsRequested = false;  // "画面调整…" -> open the driver property sheet
-    bool fluentMode = false;
+    bool fluentMode = false;         // Persisted manual preference only.
+    bool autoFluentActive = false;   // Session only; Pump clears it on manual return to standard.
     bool portraitOutput = false;  // Global final-output 90° CCW rotation, independent of scene crop.
     bool pushEnabled = true;
     bool pushConnected = false;
@@ -60,10 +61,13 @@ struct UiState {
     int segState = 0;        // 0=未加载 1=加载中 2=已就绪 3=失败 (AI 前景抠图)
     bool hasRvmModel = false;    // models/rvm_mobilenetv3_fp32.onnx available on disk
     float segAvgMs = 0.0f;       // smoothed AI matting inference ms
+    bool chromaProtectActive = false;     // A valid person mask is actually applied to the key.
+    bool chromaProtectThrottled = false;  // Auto load reduction slows mask refresh.
     ExpressionLiveState liveExpr;
     std::vector<StickerEntry> stickers;
     bool stickerRefreshRequested = false;
     bool stickerImportRequested = false;
+    bool stickerResetRequested = false;  // Restore recommended placement for the current sticker.
     bool popupOpen = false;
     bool popupToggleRequested = false;
     bool showHotkeysModal = false;
@@ -79,10 +83,13 @@ struct UiState {
     bool cropMode = false;       // true while the crop handles are active
     int  cropDrag = 0;           // 0=none 1=move canvas 2..5 = corner 6..9 = crop edge
     bool chromaPicking = false;          // canvas eyedropper mode active
-    bool chromaPickCommit = false;       // user clicked canvas at (chromaPickU, chromaPickV)
+    bool chromaPickCommit = false;       // Sample the preview at (chromaPickU, chromaPickV).
+    // Final output UV, origin at top left. Main undoes portrait, 4:3 and the displayed transform.
     float chromaPickU = 0.5f;
     float chromaPickV = 0.5f;
-    bool chromaAutoSampleRequested = false;  // sample backdrop from top corners
+    bool chromaAutoSampleRequested = false;  // Sample the visible green/blue backdrop.
+    bool chromaRestoreAvailable = false;     // Main has a previous sample for this scene.
+    bool chromaRestoreRequested = false;
     std::vector<BgEntry> backgrounds;
     bool bgRefreshRequested = false;
     bool bgImportRequested = false;

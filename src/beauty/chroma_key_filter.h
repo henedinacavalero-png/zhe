@@ -1,13 +1,13 @@
 // ------------------------------------------------------------------
-// chroma_key_filter.h - Unified 3-input GPU Smart Matting Filter
+// chroma_key_filter.h - Unified 4-input GPU Smart Matting Filter
 //
 // Supports BOTH:
-//   - keyMode == 0: AI Portrait Matting (no green screen) using a 256x144
+//   - keyMode == 0: AI Portrait Matting (no green screen) using an RVM
 //     PersonSegmenter alpha matte on slot 2 + GPU Joint Bilateral Upsample
 //     aligned to the 1080p RGB frame + inward foreground color pull to strip
 //     whiteboard/bright-wall halos around dark hair.
-//   - keyMode == 1: Pure GPU YCbCr Chroma Key (green/blue screen) with
-//     adaptive low-saturation luma guard and despill.
+//   - keyMode == 1: GPU green/blue screen key with optional high-confidence
+//     portrait protection, shadow-adaptive hue matching and edge despill.
 //
 // Supports 3 background modes:
 //   - bgMode == 0: Solid studio backdrop (5 presets incl. YY dark studio gray)
@@ -17,7 +17,7 @@
 // Built via GPUPixel's factory (never subclasses gpupixel::Filter).
 // Input slot 0: live transformed 1080p camera frame (RGBA)
 // Input slot 1: cached background image SourceImage (or 1x1 dummy)
-// Input slot 2: 256x144 AI portrait alpha matte SourceImage (or 1x1 dummy)
+// Input slot 2: AI matte. Slot 3: previous camera texture (or dummy).
 // ------------------------------------------------------------------
 #pragma once
 
@@ -32,6 +32,8 @@ namespace gpupixel {
 class Filter;
 class SourceImage;
 }  // namespace gpupixel
+
+struct FaceLandmarks;
 
 struct BgEntry {
     std::string name;      // display stem (UTF-8)
@@ -60,6 +62,7 @@ struct ChromaKeyParams {
     float bgBlur = 0.60f;      // 0..1 (mapped from slider 0..10; Bokeh blur radius when bgMode == 2)
     int bgMode = 0;            // 0 = solid studio colour, 1 = custom image, 2 = background blur
     int solidIndex = 0;        // 0..4 (GetSolidBgPreset)
+    bool protectPerson = false; // chroma only; ignored without a valid portrait mask
 };
 
 class ChromaKeyFilter {
@@ -79,11 +82,15 @@ public:
     bool SetBackgroundFile(const std::string& utf8Path);
     bool HasLoadedBackground() const { return bgLoaded_; }
 
-    // Uploads a new 256x144 AI portrait matte to slot 2 when mask.seq advances.
+    // Cache by texture revision, not the original frame number of a rewarped mask.
     void SetPortraitMask(const PortraitMask& mask);
     bool HasValidMask() const { return maskValid_; }
 
     void SetParams(const ChromaKeyParams& p);
+    void ResetHistory();
+    void PrepareEdges(const std::shared_ptr<gpupixel::SourceImage>& source,
+                      const TransformParams& framing, const FaceLandmarks& face,
+                      int64_t captureMs, bool bypass);
 
     // Fires slot 1 (background) and slot 2 (AI mask) before slot 0 renders.
     void RenderBackgroundInput();
@@ -97,14 +104,18 @@ private:
     std::shared_ptr<gpupixel::SourceImage> maskSource_;
     std::shared_ptr<gpupixel::SourceImage> dummyMaskSource_;
 
-    int width_ = 1920;
-    int height_ = 1080;
+    std::shared_ptr<gpupixel::SourceImage> previous_;
+    int64_t previousMs_ = 0;
+    bool previousBgra_ = false;
+    int width_ = 0;
+    int height_ = 0;
     int bgWidth_ = 1;
     int bgHeight_ = 1;
     std::string loadedPath_;
     bool bgLoaded_ = false;
     bool maskValid_ = false;
-    uint64_t lastMaskSeq_ = 0;
+    uint64_t lastMaskRevision_ = 0;
+    uint64_t lastMaskGeneration_ = 0;
     bool uploaded_ = false;
     ChromaKeyParams params_;
 };

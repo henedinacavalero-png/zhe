@@ -130,13 +130,19 @@ void SampleRawPlanarRgb(const uint8_t* bgra, int w, int h, int stride, const Fra
 // canvas uv -> cropped source uv -> zoom / mirror / flip / rotation -> raw uv
 // -> mask texel. Exact CPU counterpart of TransformFilter's inverse UV mapping,
 // so the matte stays locked to the person under any crop / scale / offset.
-// Outside the placed picture (and outside the 4:3 bars) alpha is 0, so the
-// virtual background shows through instead of a stale silhouette.
+// Only the placed picture limits coverage. A true 4:3 crop happens later in
+// BeautyEngine, at a potentially off-centre x0, after portrait compositing.
 void WarpMaskToCanvas(const uint8_t* maskRgba, int mw, int mh, const FrameFit& fit,
                       float srcAspect, const TransformParams& xf, int outW, int outH,
                       std::vector<uint8_t>& rgbaOut) {
+    // Match SampleRawPlanarRgb's half-open fit rectangle, including fractional
+    // padding. Edge samples must clamp to image texels, not interpolate a bar.
+    const float minX = std::ceil(fit.x0 * mw - 0.5f);
+    const float minY = std::ceil(fit.y0 * mh - 0.5f);
+    const float maxX = std::min(float(mw), std::ceil((fit.x0 + fit.w) * mw - 0.5f)) - 1;
+    const float maxY = std::min(float(mh), std::ceil((fit.y0 + fit.h) * mh - 0.5f)) - 1;
+    if (minX > maxX || minY > maxY) return;
     rgbaOut.assign((size_t)outW * outH * 4, 0);
-    if (!maskRgba || mw <= 0 || mh <= 0) return;
 
     const float aspect = std::max(0.01f, srcAspect);
     const float z = std::max(xf.zoom, 1.0f);
@@ -174,8 +180,6 @@ void WarpMaskToCanvas(const uint8_t* maskRgba, int mw, int mh, const FrameFit& f
                     v = xf.cropT + (outV - dstMinY) / dstHn * cropSrcH;
                 }
             }
-            if (visible && frameIdentity && xf.crop43 && (outU < 0.125f || outU > 0.875f))
-                visible = false;
 
             if (visible && !identity) {
                 if (hasZoom) {
@@ -204,10 +208,10 @@ void WarpMaskToCanvas(const uint8_t* maskRgba, int mw, int mh, const FrameFit& f
             if (!visible) continue;  // pre-zeroed -> alpha 0 -> background shows
 
             // raw uv -> model mask grid (the fit rect is exactly what the model saw)
-            const float fx = ((u - fit.x0) / fit.w) * (float)mw - 0.5f;
-            const float fy = ((v - fit.y0) / fit.h) * (float)mh - 0.5f;
-            const float sx = std::max(0.0f, std::min((float)(mw - 1), fx));
-            const float sy = std::max(0.0f, std::min((float)(mh - 1), fy));
+            const float fx = (fit.x0 + u * fit.w) * (float)mw - 0.5f;
+            const float fy = (fit.y0 + v * fit.h) * (float)mh - 0.5f;
+            const float sx = std::clamp(fx, minX, maxX);
+            const float sy = std::clamp(fy, minY, maxY);
             const int x0 = (int)sx;
             const int y0 = (int)sy;
             const int x1 = std::min(mw - 1, x0 + 1);
@@ -230,8 +234,6 @@ void WarpMaskToCanvas(const uint8_t* maskRgba, int mw, int mh, const FrameFit& f
     }
 }
 
-constexpr int kCanvasMaskWidth = 512;  // canvas-space matte resolution
-
 }  // namespace
 
 void WarpPortraitMaskToCanvas(const PortraitMask& raw, const TransformParams& xf, int outW,
@@ -239,6 +241,9 @@ void WarpPortraitMaskToCanvas(const PortraitMask& raw, const TransformParams& xf
     out = PortraitMask{};
     if (!raw.valid || raw.width <= 0 || raw.height <= 0 || outW <= 0 || outH <= 0) return;
     if (raw.rgba.size() < (size_t)raw.width * raw.height * 4) return;
+    if (!(raw.fitX0 >= 0 && raw.fitY0 >= 0 && raw.fitW > 0 && raw.fitH > 0 &&
+          raw.fitX0 + raw.fitW <= 1.00001f && raw.fitY0 + raw.fitH <= 1.00001f &&
+          xf.cropL + xf.cropR < 1.0f && xf.cropT + xf.cropB < 1.0f)) return;
 
     FrameFit fit;
     fit.x0 = raw.fitX0;
@@ -248,10 +253,14 @@ void WarpPortraitMaskToCanvas(const PortraitMask& raw, const TransformParams& xf
 
     WarpMaskToCanvas(raw.rgba.data(), raw.width, raw.height, fit, raw.srcAspect, xf, outW, outH,
                      out.rgba);
+    if (out.rgba.empty()) return;
     out.width = outW;
     out.height = outH;
     out.valid = true;
     out.seq = raw.seq;
+    out.sourceMs = raw.sourceMs;
+    out.generation = raw.generation;
+    out.engine = raw.engine;
     out.srcAspect = raw.srcAspect;
 }
 
@@ -267,7 +276,7 @@ struct PersonSegmenter::Impl {
     int fastW = PortraitMask::kDefaultWidth;
     int fastH = PortraitMask::kDefaultHeight;
 
-    // RVM HD Hair session (512x288, lazy-loaded when selected)
+    // RVM HD Hair session (448x252, lazy-loaded when selected)
     std::unique_ptr<Ort::Session> rvmSess;
     bool rvmAvailableOnDisk = false;
     bool rvmLoadAttempted = false;
@@ -277,26 +286,36 @@ struct PersonSegmenter::Impl {
     std::atomic<int> requestedEngine{0};  // 0 = FastMediaPipe, 1 = RvmHairHd
     std::atomic<float> recentMs{0.0f};
 
-    // Pending single-slot submission
-    mutable std::mutex inMu;
-    std::condition_variable inCv;
+    // One lock orders reset, enqueue and publication, never inference or scaling.
+    std::mutex mu;
+    std::condition_variable cv;
+    uint64_t generation = 1;
+    int sourceW = 0, sourceH = 0;
     std::vector<float> pendingInput;
-    int pendingW = 0;
-    int pendingH = 0;
-    int pendingEngine = 0;
     uint64_t pendingSeq = 0;
-    bool hasPending = false;
-    // Everything needed to map the raw-space matte back to the model grid.
+    double pendingSourceMs = 0;
     FrameFit pendingFit;
-    float pendingSrcAspect = 1.0f;
+    bool hasPending = false;
     bool busy = false;
     bool stop = false;
-    bool resetTemporalReq = false;
-
-    // Latest published output
-    mutable std::mutex outMu;
-    mutable std::condition_variable outCv;
     PortraitMask latest;
+    bool hasCompleted = false;
+
+    void ResetLocked() {
+        ++generation;
+        hasPending = hasCompleted = false;
+        latest = {};
+        sourceW = sourceH = 0;
+        recentMs.store(0.0f);
+        cv.notify_all();
+    }
+
+    PortraitMask LatestLocked(int maxAgeMs) const {
+        if (!latest.valid || stop) return {};
+        const double age = NowMs() - latest.sourceMs;
+        if (age < 0 || (maxAgeMs > 0 && age >= maxAgeMs)) return {};
+        return latest;
+    }
 
     // Worker-owned temporal EMA buffer (used for MediaPipe; RVM has native r1..r4)
     std::vector<float> emaAlpha;
@@ -348,7 +367,8 @@ struct PersonSegmenter::Impl {
         std::vector<float> rawMask;
         std::vector<float> nhwcScratch;
         std::vector<uint8_t> rgbaOut;
-        int lastEngineUsed = -1;
+        uint64_t historyGeneration = 0;
+        bool loggedErr = false;
 
         const char* fastInNames[1] = {fastInName.c_str()};
         const char* fastOutNames[1] = {fastOutName.c_str()};
@@ -361,36 +381,34 @@ struct PersonSegmenter::Impl {
         const int64_t dsDims[1] = {1};
 
         for (;;) {
-            uint64_t seq = 0;
-            int w = 0, h = 0, eng = 0;
+            uint64_t seq, epoch;
+            double sourceMs;
+            MatteEngine engine;
             FrameFit fit;
-            float srcAspect = 1.0f;
-            bool doReset = false;
+            float srcAspect;
             {
-                std::unique_lock<std::mutex> lk(inMu);
-                inCv.wait(lk, [&] { return stop || hasPending; });
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return stop || hasPending; });
                 if (stop) break;
                 localIn.swap(pendingInput);
-                w = pendingW;
-                h = pendingH;
-                eng = pendingEngine;
+                engine = (MatteEngine)requestedEngine.load();
+                epoch = generation;
                 seq = pendingSeq;
+                sourceMs = pendingSourceMs;
                 fit = pendingFit;
-                srcAspect = pendingSrcAspect;
+                srcAspect = (float)sourceW / (float)sourceH;
                 hasPending = false;
-                doReset = resetTemporalReq;
-                resetTemporalReq = false;
                 busy = true;
             }
 
-            if (doReset || eng != lastEngineUsed) {
+            if (epoch != historyGeneration) {
                 emaPrimed = false;
                 ResetRvmRecurrent();
             }
-            lastEngineUsed = eng;
-
-            const bool useRvm = (eng == (int)MatteEngine::RvmHairHd && w == kRvmWidth &&
-                                 h == kRvmHeight && EnsureRvmLoaded());
+            const bool wantsRvm = engine == MatteEngine::RvmHairHd;
+            const int w = wantsRvm ? kRvmWidth : fastW;
+            const int h = wantsRvm ? kRvmHeight : fastH;
+            const bool useRvm = wantsRvm && EnsureRvmLoaded();
 
             const double t0 = NowMs();
             bool ok = false;
@@ -440,7 +458,7 @@ struct PersonSegmenter::Impl {
                         fgRatio = fgAccum / (double)pixCount;
                         ok = true;
                     }
-                } else if (fastSess && w == fastW && h == fastH) {
+                } else if (!wantsRvm && fastSess) {
                     float* tensorPtr = localIn.data();
                     const std::vector<int64_t>* dimsPtr = &fastNchwDims;
                     if (!fastInputNchw) {
@@ -498,7 +516,6 @@ struct PersonSegmenter::Impl {
                     }
                 }
             } catch (const std::exception& e) {
-                static bool loggedErr = false;
                 if (!loggedErr) {
                     loggedErr = true;
                     Logf("[SEG] inference error: %s", e.what());
@@ -506,8 +523,8 @@ struct PersonSegmenter::Impl {
             }
 
             const double dt = NowMs() - t0;
-            const float prevMs = recentMs.load();
-            recentMs.store(prevMs <= 0.01f ? (float)dt : (prevMs * 0.8f + (float)dt * 0.2f));
+            ok = ok && std::isfinite(fgRatio);
+            historyGeneration = ok ? epoch : 0;  // discard partially written recurrence on error
 
             if (ok) {
                 // Publish the RAW-space matte. Warping it onto the canvas happens
@@ -520,33 +537,40 @@ struct PersonSegmenter::Impl {
                     uint8_t* p = rgbaOut.data() + i * 4;
                     p[0] = p[1] = p[2] = q;
                 }
-                {
-                    std::lock_guard<std::mutex> lk(outMu);
-                    latest.width = w;
-                    latest.height = h;
-                    latest.rgba = rgbaOut;
-                    latest.valid = true;
-                    latest.seq = seq;
-                    latest.rawSpace = true;
-                    latest.fitX0 = fit.x0;
-                    latest.fitY0 = fit.y0;
-                    latest.fitW = fit.w;
-                    latest.fitH = fit.h;
-                    latest.srcAspect = srcAspect;
-                }
-                outCv.notify_all();
-
-                std::lock_guard<std::mutex> lk(statsMu);
-                ++frames;
-                fgSum += fgRatio;
-                if (timesMs.size() < 4096) timesMs.push_back(dt);
             }
 
             {
-                std::lock_guard<std::mutex> lk(inMu);
+                std::lock_guard<std::mutex> lk(mu);
+                if (!stop && generation == epoch) {
+                    // A failed attempt completes the wait too, but must not leave
+                    // the previous silhouette active or refresh its timestamp.
+                    hasCompleted = true;
+                    latest.valid = ok;
+                    latest.seq = seq;
+                    latest.sourceMs = sourceMs;
+                    latest.generation = epoch;
+                    latest.engine = engine;
+                    if (ok) {
+                        latest.width = w;
+                        latest.height = h;
+                        latest.rgba.swap(rgbaOut);
+                        latest.rawSpace = true;
+                        latest.fitX0 = fit.x0;
+                        latest.fitY0 = fit.y0;
+                        latest.fitW = fit.w;
+                        latest.fitH = fit.h;
+                        latest.srcAspect = srcAspect;
+                        const float prevMs = recentMs.load();
+                        recentMs.store(prevMs <= 0.01f ? (float)dt : prevMs * 0.8f + (float)dt * 0.2f);
+                        std::lock_guard<std::mutex> statsLock(statsMu);
+                        ++frames;
+                        fgSum += fgRatio;
+                        if (timesMs.size() < 4096) timesMs.push_back(dt);
+                    }
+                }
                 busy = false;
             }
-            inCv.notify_all();
+            cv.notify_all();
         }
     }
 };
@@ -613,10 +637,10 @@ void PersonSegmenter::Shutdown() {
     if (!impl_) return;
     impl_->ready.store(false);
     {
-        std::lock_guard<std::mutex> lk(impl_->inMu);
+        std::lock_guard<std::mutex> lk(impl_->mu);
         impl_->stop = true;
+        impl_->ResetLocked();
     }
-    impl_->inCv.notify_all();
     if (impl_->worker.joinable()) impl_->worker.join();
     impl_.reset();
 }
@@ -631,13 +655,8 @@ bool PersonSegmenter::HasRvmModel() const {
 
 void PersonSegmenter::SetEngine(MatteEngine engine) {
     if (!impl_) return;
-    const int target = (engine == MatteEngine::RvmHairHd && impl_->rvmAvailableOnDisk)
-                           ? (int)MatteEngine::RvmHairHd
-                           : (int)MatteEngine::FastMediaPipe;
-    if (impl_->requestedEngine.exchange(target) != target) {
-        impl_->recentMs.store(0.0f);
-        ResetTemporal();
-    }
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (impl_->requestedEngine.exchange((int)engine) != (int)engine) impl_->ResetLocked();
 }
 
 MatteEngine PersonSegmenter::Engine() const {
@@ -651,21 +670,30 @@ float PersonSegmenter::RecentMs() const {
 
 void PersonSegmenter::ResetTemporal() {
     if (!impl_) return;
-    std::lock_guard<std::mutex> lk(impl_->inMu);
-    impl_->resetTemporalReq = true;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->ResetLocked();
 }
 
 void PersonSegmenter::Submit(const uint8_t* bgra, int width, int height, int stride, uint64_t seq,
-                             const TransformParams& xf) {
-    if (!impl_ || !bgra || width <= 0 || height <= 0 || stride <= 0) return;
-
-    const int eng = impl_->requestedEngine.load();
-    const int dstW = (eng == (int)MatteEngine::RvmHairHd && impl_->rvmAvailableOnDisk)
-                         ? kRvmWidth
-                         : impl_->fastW;
-    const int dstH = (eng == (int)MatteEngine::RvmHairHd && impl_->rvmAvailableOnDisk)
-                         ? kRvmHeight
-                         : impl_->fastH;
+                             const TransformParams& xf, double sourceMs) {
+    if (!impl_ || !bgra || width <= 0 || height <= 0 || stride / 4 < width) return;
+    if (sourceMs == 0) sourceMs = NowMs();
+    if (!std::isfinite(sourceMs)) return;
+    uint64_t epoch;
+    bool rvm;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        if (impl_->stop) return;
+        if (impl_->sourceW && (width != impl_->sourceW || height != impl_->sourceH))
+            impl_->ResetLocked();
+        impl_->sourceW = width;
+        impl_->sourceH = height;
+        epoch = impl_->generation;
+        rvm = Engine() == MatteEngine::RvmHairHd;
+        if (rvm && !impl_->rvmAvailableOnDisk) return;
+    }
+    const int dstW = rvm ? kRvmWidth : impl_->fastW;
+    const int dstH = rvm ? kRvmHeight : impl_->fastH;
 
     const FrameFit fit = ComputeFit(width, height, dstW, dstH);
     std::vector<float> buf;
@@ -676,39 +704,44 @@ void PersonSegmenter::Submit(const uint8_t* bgra, int width, int height, int str
     (void)xf;
 
     {
-        std::lock_guard<std::mutex> lk(impl_->inMu);
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        if (impl_->stop || epoch != impl_->generation) return;
         impl_->pendingInput.swap(buf);
-        impl_->pendingW = dstW;
-        impl_->pendingH = dstH;
-        impl_->pendingEngine = eng;
         impl_->pendingSeq = seq;
+        impl_->pendingSourceMs = sourceMs;
         impl_->pendingFit = fit;
-        impl_->pendingSrcAspect = (float)width / (float)std::max(1, height);
         impl_->hasPending = true;
     }
-    impl_->inCv.notify_one();
+    impl_->cv.notify_all();
 }
 
 PortraitMask PersonSegmenter::Latest() const {
-    if (!impl_) return {};
-    std::lock_guard<std::mutex> lk(impl_->outMu);
-    return impl_->latest;
+    return WaitLatest(0, 0);
 }
 
-PortraitMask PersonSegmenter::WaitLatest(uint64_t targetSeq, int maxWaitMs) const {
+PortraitMask PersonSegmenter::LatestFresh(int maxAgeMs) const {
+    return maxAgeMs > 0 ? WaitLatest(0, 0, maxAgeMs) : PortraitMask{};
+}
+
+PortraitMask PersonSegmenter::WaitLatest(uint64_t targetSeq, int maxWaitMs, int maxAgeMs) const {
     if (!impl_) return {};
-    std::unique_lock<std::mutex> lk(impl_->outMu);
-    if (impl_->latest.seq < targetSeq && maxWaitMs > 0) {
-        impl_->outCv.wait_for(lk, std::chrono::milliseconds(maxWaitMs),
-                              [&] { return impl_->latest.seq >= targetSeq; });
+    std::unique_lock<std::mutex> lk(impl_->mu);
+    if (maxWaitMs > 0) {
+        const uint64_t epoch = impl_->generation;
+        impl_->cv.wait_for(lk, std::chrono::milliseconds(maxWaitMs), [&] {
+            return impl_->stop || epoch != impl_->generation ||
+                   (impl_->hasCompleted && impl_->latest.seq >= targetSeq) ||
+                   (!impl_->busy && !impl_->hasPending);
+        });
+        if (epoch != impl_->generation) return {};
     }
-    return impl_->latest;
+    return impl_->LatestLocked(maxAgeMs);
 }
 
 void PersonSegmenter::WaitIdle() {
     if (!impl_) return;
-    std::unique_lock<std::mutex> lk(impl_->inMu);
-    impl_->inCv.wait(lk, [&] { return !impl_->hasPending && !impl_->busy; });
+    std::unique_lock<std::mutex> lk(impl_->mu);
+    impl_->cv.wait(lk, [&] { return !impl_->hasPending && !impl_->busy; });
 }
 
 PersonSegmenter::Stats PersonSegmenter::TakeStats() {

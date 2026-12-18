@@ -250,6 +250,32 @@ void BeautyEngine::RotateRgba90Ccw(const uint8_t* src, int width, int height, ui
     }
 }
 
+TransformParams BeautyEngine::Framing(const BeautyParams& params) {
+    TransformParams tp;
+    tp.zoom = params.zoom < 1.0f ? 1.0f : (params.zoom > 2.0f ? 2.0f : params.zoom);
+    tp.panX = params.panX < -1.0f ? -1.0f : (params.panX > 1.0f ? 1.0f : params.panX);
+    tp.panY = params.panY < -1.0f ? -1.0f : (params.panY > 1.0f ? 1.0f : params.panY);
+    tp.mirror = params.mirror;
+    tp.flipV = params.flipV;
+    tp.rotation = params.rotation & 3;
+
+    // Free crop + canvas placement (v5.5, replaces the removed 9:16 portrait).
+    auto clampf = [](float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); };
+    tp.cropL = clampf(params.cropL, 0.0f, 0.45f);
+    tp.cropR = clampf(params.cropR, 0.0f, 0.45f);
+    tp.cropT = clampf(params.cropT, 0.0f, 0.45f);
+    tp.cropB = clampf(params.cropB, 0.0f, 0.45f);
+    if (tp.cropL + tp.cropR > 0.85f) tp.cropR = 0.85f - tp.cropL;
+    if (tp.cropT + tp.cropB > 0.85f) tp.cropB = 0.85f - tp.cropT;
+    tp.canvasScale = clampf(params.canvasScale, 0.15f, 2.0f);
+    tp.canvasOffX = clampf(params.canvasOffX, -1.0f, 1.0f);
+    tp.canvasOffY = clampf(params.canvasOffY, -1.0f, 1.0f);
+
+    // 4:3 pillarbox and the free crop are mutually exclusive framings.
+    tp.crop43 = params.crop43 && tp.FrameIdentity();
+    return tp;
+}
+
 bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     if (!inited_) {
         lastError_ = "engine not initialised";
@@ -278,7 +304,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     float eyebrowV = params.muteMakeup ? 0.0f : params.eyebrow;
     float lipV = params.muteMakeup ? 0.0f : params.lipstick;
     float blushV = params.muteMakeup ? 0.0f : params.blusher;
-    float eyeshadowV = params.muteMakeup ? 0.0f : params.eyeshadow;
+    float eyeMakeupV = params.muteMakeup ? 0.0f : params.eyeMakeup;
     float brightV = params.muteMakeup ? 0.0f : params.brightEye;
     float teethV = params.muteMakeup ? 0.0f : params.whitenTeeth;
     float shadowLiftV = params.muteFilter ? 0.0f : params.shadowLift;
@@ -299,7 +325,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         sharpen = 0.0f;
         ruddy = 0.0f;
         slimFaceV = bigEyeV = chinV = noseV = smileV = foreheadV = 0.0f;
-        darkCircleV = nasolabialV = eyebrowV = lipV = blushV = eyeshadowV = brightV = teethV = 0.0f;
+        darkCircleV = nasolabialV = eyebrowV = lipV = blushV = eyeMakeupV = brightV = teethV = 0.0f;
         shadowLiftV = highlightRollV = faceLightV = softGlowV = 0.0f;
         contrastV = vibranceV = warmthV = tintV = 0.0f;
         toneStrengthV = lutStrengthV = 0.0f;
@@ -421,28 +447,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     // Front framing pass (zoom / pan / mirror / flip / rotation / 4:3 / free crop).
     // Kept active during `bypass` so "hold to compare" compares beauty ON vs OFF
     // at the exact same framing without violently jumping zoom/mirror.
-    TransformParams tp;
-    tp.zoom = params.zoom < 1.0f ? 1.0f : (params.zoom > 2.0f ? 2.0f : params.zoom);
-    tp.panX = params.panX < -1.0f ? -1.0f : (params.panX > 1.0f ? 1.0f : params.panX);
-    tp.panY = params.panY < -1.0f ? -1.0f : (params.panY > 1.0f ? 1.0f : params.panY);
-    tp.mirror = params.mirror;
-    tp.flipV = params.flipV;
-    tp.rotation = params.rotation & 3;
-
-    // Free crop + canvas placement (v5.5, replaces the removed 9:16 portrait).
-    auto clampf = [](float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); };
-    tp.cropL = clampf(params.cropL, 0.0f, 0.45f);
-    tp.cropR = clampf(params.cropR, 0.0f, 0.45f);
-    tp.cropT = clampf(params.cropT, 0.0f, 0.45f);
-    tp.cropB = clampf(params.cropB, 0.0f, 0.45f);
-    if (tp.cropL + tp.cropR > 0.85f) tp.cropR = 0.85f - tp.cropL;
-    if (tp.cropT + tp.cropB > 0.85f) tp.cropB = 0.85f - tp.cropT;
-    tp.canvasScale = clampf(params.canvasScale, 0.15f, 2.0f);
-    tp.canvasOffX = clampf(params.canvasOffX, -1.0f, 1.0f);
-    tp.canvasOffY = clampf(params.canvasOffY, -1.0f, 1.0f);
-
-    // 4:3 pillarbox and the free crop are mutually exclusive framings.
-    tp.crop43 = params.crop43 && tp.FrameIdentity();
+    TransformParams tp = Framing(params);
     tp.swapRB = useGpuSwizzle;
     if (transform_.Ready()) {
         transform_.SetImageSize(in.width, in.height);
@@ -457,18 +462,24 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         const bool bgOk = chroma_.SetBackgroundFile(params.chromaBgPath);
         const bool aiMode = (params.chromaKeyMode == 0);
         const bool chromaActive = params.chromaEnabled && !params.bypass && !params.muteChroma;
-        if (chromaActive && aiMode) {
-            chroma_.SetPortraitMask(portraitMask_);
+        // Do not clear the live texture on the extra split-preview bypass pass.
+        const bool protect = !aiMode && params.chromaProtectPerson;
+        if (!params.bypass) {
+            if (chromaActive && (aiMode || protect)) chroma_.SetPortraitMask(portraitMask_);
+            else chroma_.SetPortraitMask({});
         }
         ChromaKeyParams cp;
         cp.enabled = chromaActive;
         cp.keyMode = aiMode ? 0 : 1;
+        cp.protectPerson = chromaActive && protect;
         cp.keyR = Clamp01(params.chromaKeyR);
         cp.keyG = Clamp01(params.chromaKeyG);
         cp.keyB = Clamp01(params.chromaKeyB);
-        cp.similarity = Clamp01(params.chromaSimilarity / 10.0f);
-        cp.smoothness = Clamp01(params.chromaSmoothness / 10.0f);
-        cp.spill = Clamp01(params.chromaSpill / 10.0f);
+        cp.similarity = Clamp01((aiMode ? params.chromaSimilarity : params.chromaKeySimilarity) / 10.0f);
+        // Screen edges use one tuned feather/despill pair; only the key
+        // range is exposed. Saved per-scene values remain for older builds.
+        cp.smoothness = aiMode ? Clamp01(params.chromaSmoothness / 10.0f) : kScreenEdgeSmoothness;
+        cp.spill = aiMode ? Clamp01(params.chromaSpill / 10.0f) : kScreenEdgeSpill;
         cp.bgBlur = Clamp01(params.chromaBgBlur / 10.0f);
         if (params.chromaBgMode == 2) {
             cp.bgMode = 2;
@@ -548,11 +559,9 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         mp.blusher = MapFace(blushV);
         mp.blushStyle = params.blusherStyle;
         mp.contour = mkOn ? MapFace(params.contour) : 0.0f;
-        mp.eyeshadow = MapFace(eyeshadowV);
-        mp.eyeshadowShade = params.eyeshadowColor;
-        mp.eyelashes = mkOn ? MapFace(params.eyelashes) : 0.0f;
-        mp.eyeliner = mkOn ? MapFace(params.eyeliner) : 0.0f;
-        mp.eyelinerColor = params.eyelinerColor;
+        // Linear: the look itself stages each layer along the strength.
+        mp.eyeMakeup = Clamp01(eyeMakeupV / 10.0f);
+        mp.eyeStyle = params.eyeStyle;
         mp.aegyoSal = mkOn ? MapFace(params.aegyoSal) : 0.0f;
         // Contact lenses removed from UI; keep zeroed for old preset compatibility.
         mp.contactLens = 0.0f;
@@ -645,6 +654,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
                 fp.exprWink = params.exprWink;
                 fp.exprBrow = params.exprBrow;
                 fp.stickerEnabled = stOk && !params.stickerPath.empty();
+                fp.legacyPlacement = params.stickerLegacyPlacement;
                 fp.stickerScale = params.stickerScale;
                 fp.stickerOffsetY = params.stickerOffsetY;
             }
@@ -789,7 +799,10 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         src->AddSink(beauty_);
     // Feed secondary texture slots (Background + LUT + Overlay) before firing
     // slot 0 so GPUPixel's multi-input sinks mark ready on this frame.
-    if (chroma_.Ready()) chroma_.RenderBackgroundInput();
+    if (chroma_.Ready()) {
+        chroma_.PrepareEdges(src, tp, landmarks_, in.captureTickMs, params.bypass);
+        chroma_.RenderBackgroundInput();
+    }
     if (color_.Ready()) color_.RenderLutInput();
     if (warp_.Ready()) warp_.RenderDispInput();
     if (freqSkinActive_) freqSkin_.RenderMapInput();

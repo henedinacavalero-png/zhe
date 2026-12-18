@@ -78,7 +78,7 @@ struct InputFrame {
     std::vector<uint8_t> pixels;
     int w = 0, h = 0, left = 0, top = 0, cols = 0, rows = 0;
     uint64_t seq = 0;
-    double submittedMs = 0;
+    double sourceMs = 0;
 
     void Copy(const uint8_t* src, int width, int height, int stride, const MeshCrop& crop) {
         w = width;
@@ -108,11 +108,11 @@ struct InputFrame {
 struct Snapshot {
     FaceLandmarks face;
     int w = 0, h = 0;
-    double sourceMs = 0;
 
     bool Fresh(int width, int height, uint64_t seq, double now) const {
         return face.valid && w == width && h == height && seq >= face.seq &&
-               seq - face.seq <= kMaxLagFrames && now - sourceMs <= kMaxAgeMs;
+               seq - face.seq <= kMaxLagFrames && now >= face.sourceMs &&
+               now - face.sourceMs <= kMaxAgeMs;
     }
 };
 
@@ -191,10 +191,52 @@ struct FaceTracker::Impl {
     InputFrame frame;
     int submittedW = 0, submittedH = 0;
     uint64_t submittedSeq = 0;
+    uint64_t generation = 1;
+    double completedSourceMs = 0;  // timestamp of the actual attempt, even on a miss
     Snapshot published;          // protected by mu; never touched during inference
     MeshCrop nextCrop{};         // only usable while the worker is idle
     uint64_t completedSeq = 0;   // may be newer than the held landmarks
     bool hasCompleted = false;
+
+    // A 33 ms old mesh can already be a full eyelid away on a turn. Compare
+    // small patches at *the same pixel locations* in successive source frames.
+    // Only a matching, still predecessor can end the fluent wait early.
+    struct Patch { int x, y, luma; };
+    std::array<Patch, 12 * 25> patches{};
+    uint64_t patchSeq = 0, reusableSeq = 0;
+
+    void CheckMotion(const uint8_t* pixels, int w, int h, int stride, uint64_t seq) {
+        reusableSeq = 0;
+        const auto& face = published.face;
+        if (!face.valid || face.held || w < 4 || h < 4) { patchSeq = 0; return; }
+        auto sample = [&](int x, int y) {
+            const auto* q = pixels + size_t(y)*stride + 4*x;
+            return (q[0]+2*q[1]+q[2]+2)/4;
+        };
+        if (patchSeq && patchSeq == face.seq && seq == patchSeq+1) {
+            int worst = 0;
+            for (size_t i=0; i<patches.size(); i+=25) {
+                int change = 0;
+                for (size_t j=i; j<i+25; ++j) {
+                    const auto& q = patches[j];
+                    change += std::abs(sample(q.x,q.y)-q.luma);
+                }
+                worst = std::max(worst, change);
+            }
+            if (worst < 25*6) reusableSeq = patchSeq;
+        }
+        const int step = std::clamp(int(face.boxW*w/100), 1, 10);
+        size_t i = 0;
+        for (int id : {33, 133, 159, 145, 263, 362, 386, 374, 1, 61, 291, 10}) {
+            const int cx = int(face.pts[2*id]*w), cy = int(face.pts[2*id+1]*h);
+            for (int dy=-2; dy<=2; ++dy) for (int dx=-2; dx<=2; ++dx) {
+                const int x = std::clamp(cx+dx*step, 0, w-1);
+                const int y = std::clamp(cy+dy*step, 0, h-1);
+                patches[i++] = {x, y, sample(x,y)};
+            }
+        }
+        patchSeq = seq;
+    }
 
     // Worker-private tracking state, including all writable ORT buffers.
     Snapshot track;
@@ -207,7 +249,6 @@ struct FaceTracker::Impl {
     float lastMinX = 0.0f, lastMinY = 0.0f;  // previous raw mesh corner, for crop lead
     bool hasRoi = false;
     int framesSinceDetect = 0;
-    bool holding = false;
     float frameMaxScore = 0.0f;
     int frameBad = 0;
     bool diagDone = false;
@@ -257,14 +298,34 @@ struct FaceTracker::Impl {
 
     void Loop();
 
-    FaceLandmarks LatestLocked(uint64_t target) const {
-        if (quit || !published.Fresh(submittedW, submittedH, std::max(target, submittedSeq), NowMs()))
-            return {};
-        return published.face;
+    void ResetLocked() {
+        ++generation;
+        pending = hasCompleted = false;
+        published = {};
+        nextCrop = {};
+        submittedW = submittedH = 0;
+        submittedSeq = completedSeq = 0;
+        patchSeq = reusableSeq = 0;
+        completedSourceMs = 0;
+        cv.notify_all();
+    }
+
+    FaceLandmarks LatestLocked(uint64_t target, bool smooth = false) const {
+        const double now = NowMs();
+        const uint64_t newest = std::max(target, submittedSeq);
+        if (quit || !published.Fresh(submittedW, submittedH, newest, now)) return {};
+        const auto& face = published.face;
+        if (smooth && now - face.sourceMs >= 80.0) {
+            // Only a fresh, actual detection miss ON THIS FRAME can drive the
+            // existing occlusion fade. A stalled worker must never extend it.
+            if (!face.held || !hasCompleted || completedSeq != newest ||
+                now < completedSourceMs || now - completedSourceMs >= 80.0) return {};
+        }
+        return face;
     }
 
     bool CanReuseRoi() const {
-        return track.face.valid && hasRoi && !holding && framesSinceDetect < 30 &&
+        return track.face.valid && hasRoi && !track.face.held && framesSinceDetect < 30 &&
                roiW > 0.04f && roiH > 0.04f &&
                !getenv("YUNET_PROBE") && !getenv("DUMP_DET") && !getenv("DUMP_CLS") &&
                !getenv("YUNET_RAW");
@@ -272,7 +333,6 @@ struct FaceTracker::Impl {
 
     void ResetTrack() {
         track = {};
-        holding = false;
         hasRoi = false;
         roiX = roiY = roiW = roiH = 0.0f;
         framesSinceDetect = 0;
@@ -327,7 +387,7 @@ Letterbox FillLetterbox(const uint8_t* bgra, int w, int h, int stride, int dstW,
 bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
     const int w = input.w, h = input.h, stride = input.cols * 4;
     const uint8_t* bgra = input.pixels.data();
-    const double timestamp = input.submittedMs;
+    const double timestamp = input.sourceMs;
     bool usedRoiTrack = CanReuseRoi();
     if (!usedRoiTrack && (input.cols != w || input.rows != h)) return false;
     // One-shot diagnostic (YUNET_PROBE=1): the export does not document its input
@@ -754,7 +814,7 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
             std::sort(anchorDisp, anchorDisp + nVis);
             const float medDisp = anchorDisp[nVis / 2];
             if (medDisp > 0.45f * iod) {
-                if (!holding || usedRoiTrack) return false;
+                if (!face.held || usedRoiTrack) return false;
                 resetFiltersForRelock = true;
             } else {
                 const float coherent = std::sqrt(sumX * sumX + sumY * sumY) / ((float)nVis * iod);
@@ -773,7 +833,7 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
     const float dMax = std::max(dL, dR);
     const float sym = (dMax > 0.005f) ? (std::min(dL, dR) / dMax) : 0.0f;
     const float yawTarget = std::clamp((sym - 0.04f) / 0.14f, 0.0f, 1.0f);
-    const double dtMs = face.valid ? std::clamp(timestamp - track.sourceMs, 1.0, 250.0) : 33.0;
+    const double dtMs = face.valid ? std::clamp(timestamp - track.face.sourceMs, 1.0, 250.0) : 33.0;
     const float kYaw = face.valid ? (1.0f - std::exp(-(float)dtMs / 160.0f)) : 1.0f;
     face.yawFactor = face.valid ? (face.yawFactor + (yawTarget - face.yawFactor) * kYaw) : yawTarget;
 
@@ -791,13 +851,14 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
     const float target = std::clamp((faceScore - 0.18f) / 0.30f, 0.85f, 1.0f);
     // After a miss, dtMs includes the entire time off camera. Do not apply
     // that elapsed time as a single jump in brightness on the re-lock frame.
-    const float blendMs = holding || !face.valid ? 16.0f : std::min(50.0f, (float)dtMs);
+    const float blendMs = face.held || !face.valid ? 16.0f : std::min(50.0f, (float)dtMs);
     const float kW = (input.seq <= 1 && !face.valid)
                          ? 1.0f
                          : (1.0f - std::exp(-blendMs / 150.0f));
     face.weight += (target - face.weight) * kW;
     face.valid = true;
     face.seq = input.seq;
+    face.held = false;
     face.boxX = std::max(0.0f, minX);
     face.boxY = std::max(0.0f, minY);
     face.boxW = visibleW;
@@ -838,8 +899,7 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
 
     track.w = w;
     track.h = h;
-    track.sourceMs = timestamp;
-    holding = false;
+    track.face.sourceMs = timestamp;
     prevRawPts = cand;
     if (resetFiltersForRelock) {
         for (auto& f : fx) f.Reset();
@@ -884,23 +944,32 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
 
 void FaceTracker::Impl::Loop() {
     InputFrame local;
+    uint64_t historyGeneration = 0;
     for (;;) {
+        uint64_t epoch;
         {
             std::unique_lock<std::mutex> lk(mu);
             cv.wait(lk, [this] { return quit || pending; });
             if (quit) return;
             std::swap(local, frame);
+            epoch = generation;
             pending = false;
             busy = true;
         }
         const double t0 = NowMs();
         frameMaxScore = 0.0f;
         frameBad = 0;
-        if (track.face.valid && !track.Fresh(local.w, local.h, local.seq, local.submittedMs))
+        if (epoch != historyGeneration ||
+            (track.face.valid && !track.Fresh(local.w, local.h, local.seq, local.sourceMs)))
             ResetTrack();
+        historyGeneration = epoch;
         bool hit = false;
+        bool attempted = false;
         try {
-            hit = t0 - local.submittedMs <= 150.0 && RunOnce(local);
+            if (t0 >= local.sourceMs && t0 - local.sourceMs <= 150.0) {
+                hit = RunOnce(local);
+                attempted = true;
+            }
         } catch (const Ort::Exception& e) {
             Logf("[face] inference failed: %s", e.what());
         }
@@ -908,9 +977,9 @@ void FaceTracker::Impl::Loop() {
             // Graceful hold + smooth fade-out: bridge brief half-face / occlusion
             // misses cleanly without 1-frame strobe drops. Never reuse ROI while holding
             // so every missed frame runs full-frame YuNet to re-lock immediately.
-            const double missMs = local.submittedMs - track.sourceMs;
-            if (track.face.valid && missMs <= 480.0 && track.face.weight > 0.03f) {
-                holding = true;
+            const double missMs = local.sourceMs - track.face.sourceMs;
+            if (attempted && track.face.valid && missMs <= 480.0 && track.face.weight > 0.03f) {
+                track.face.held = true;
                 if (missMs <= 200.0) {
                     // Grace hold: practically steady across 1..6 frame detector flickers.
                     track.face.weight *= 0.985f;
@@ -928,8 +997,14 @@ void FaceTracker::Impl::Loop() {
                                                       local.w, local.h) : MeshCrop{};
         {
             std::lock_guard<std::mutex> lk(mu);
+            if (epoch != generation || quit) {
+                busy = false;
+                cv.notify_all();
+                continue;
+            }
             published = track;
             nextCrop = crop;
+            completedSourceMs = local.sourceMs;
             completedSeq = local.seq;
             hasCompleted = true;
             statFrames++;
@@ -1025,19 +1100,29 @@ void FaceTracker::Shutdown() {
     impl_->worker.join();
 }
 
-void FaceTracker::Submit(const uint8_t* bgra, int width, int height, int stride, uint64_t seq) {
+void FaceTracker::ResetTemporal() {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->ResetLocked();
+}
+
+void FaceTracker::Submit(const uint8_t* bgra, int width, int height, int stride, uint64_t seq,
+                         double sourceMs) {
     if (!impl_ || !bgra || width <= 0 || height <= 0 || stride / 4 < width) return;
+    const double timestamp = sourceMs == 0 ? NowMs() : sourceMs;
+    if (!std::isfinite(timestamp)) return;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         if (impl_->quit || !impl_->worker.joinable()) return;
-        const double timestamp = NowMs();
+        if (impl_->submittedW && (width != impl_->submittedW || height != impl_->submittedH))
+            impl_->ResetLocked();
         // While busy, the next crop is not yet known: keep the full source so
         // the worker can also re-detect. Always replace an older pending frame.
         MeshCrop crop{};
         if (!impl_->busy && impl_->published.Fresh(width, height, seq, timestamp))
             crop = impl_->nextCrop;
+        impl_->CheckMotion(bgra, width, height, stride, seq);
         impl_->frame.Copy(bgra, width, height, stride, crop);
-        impl_->frame.submittedMs = timestamp;
+        impl_->frame.sourceMs = timestamp;
         impl_->frame.seq = seq;
         impl_->submittedW = width;
         impl_->submittedH = height;
@@ -1055,11 +1140,38 @@ FaceLandmarks FaceTracker::Latest() const {
 FaceLandmarks FaceTracker::WaitLatest(uint64_t targetSeq, int maxWaitMs) const {
     std::unique_lock<std::mutex> lk(impl_->mu);
     if (maxWaitMs > 0) {
-        impl_->cv.wait_for(lk, std::chrono::milliseconds(maxWaitMs), [this, targetSeq] {
-            return impl_->quit || (impl_->hasCompleted && impl_->completedSeq >= targetSeq);
+        const uint64_t epoch = impl_->generation;
+        impl_->cv.wait_for(lk, std::chrono::milliseconds(maxWaitMs), [&] {
+            return impl_->quit || epoch != impl_->generation ||
+                   (impl_->hasCompleted && impl_->completedSeq >= targetSeq);
         });
+        if (epoch != impl_->generation) return {};
     }
     return impl_->LatestLocked(targetSeq);
+}
+
+FaceLandmarks FaceTracker::WaitLatestSmooth(uint64_t targetSeq, int firstWaitMs,
+                                           int totalWaitMs) const {
+    using namespace std::chrono;
+    const auto start = steady_clock::now();
+    totalWaitMs = std::max(0, totalWaitMs);
+    firstWaitMs = std::clamp(firstWaitMs, 0, totalWaitMs);
+    std::unique_lock<std::mutex> lk(impl_->mu);
+    const uint64_t epoch = impl_->generation;
+    auto done = [&] {
+        return impl_->quit || epoch != impl_->generation ||
+               (impl_->hasCompleted && impl_->completedSeq >= targetSeq);
+    };
+    if (firstWaitMs > 0) impl_->cv.wait_until(lk, start + milliseconds(firstWaitMs), done);
+    if (epoch != impl_->generation) return {};
+    const auto candidate = impl_->LatestLocked(targetSeq, true);
+    if (done() || firstWaitMs == totalWaitMs ||
+        (candidate.valid && !candidate.held && candidate.seq == impl_->reusableSeq)) return candidate;
+
+    // Motion or a skipped frame: spend the remaining budget on the target.
+    impl_->cv.wait_until(lk, start + milliseconds(totalWaitMs), done);
+    if (epoch != impl_->generation) return {};
+    return impl_->LatestLocked(targetSeq, true);
 }
 
 void FaceTracker::WaitIdle() {

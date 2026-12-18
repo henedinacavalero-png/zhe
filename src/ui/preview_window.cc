@@ -19,6 +19,7 @@
 #include <cstring>
 #include <initializer_list>
 
+#include "beauty/sticker_fit.h"
 #include "config.h"
 #include "imgui.h"
 #include "ui/jelly_widgets.h"
@@ -177,17 +178,6 @@ bool IsVirtualCameraName(const std::string& name) {
         return true;
     if (name.find("清颜相机") != std::string::npos) return true;
     return false;
-}
-
-const char* StickerAnchorHintZh(const std::string& name) {
-    if (name.find("墨镜") != std::string::npos || name.find("眼镜") != std::string::npos ||
-        name.find("眼角") != std::string::npos) {
-        return "眼部自动贴合";
-    }
-    if (name.find("腮红") != std::string::npos || name.find("脸颊") != std::string::npos) {
-        return "脸颊自动贴合";
-    }
-    return "头顶自动贴合";
 }
 
 // Returns true when the given hotkey binding was just pressed this frame
@@ -999,7 +989,9 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
     };
 
     // ---- video, fitted inside the canvas and centred -------------------
-    if (ui.cameraAdded && frameSrv_ && imgWidth > 0 && imgHeight > 0) {
+    const bool hasPreview = ui.cameraAdded && frameSrv_ && imgWidth > 0 && imgHeight > 0;
+    if (!hasPreview || ui.params.chromaKeyMode != 1) ui.chromaPicking = false;
+    if (hasPreview) {
         const float pad = 12.0f * S;
         const float availW = bwmax(1.0f, canvasX1 - canvasX0 - pad * 2);
         const float availH = bwmax(1.0f, canvasY1 - canvasY0 - pad * 2);
@@ -1012,8 +1004,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         }
         const float offX = canvasX0 + (canvasX1 - canvasX0 - drawW) * 0.5f;
         const float offY = canvasY0 + (canvasY1 - canvasY0 - drawH) * 0.5f;
-        // main supplies already-oriented frames. Only interactions need to undo
-        // the global CCW turn: display (u,v) corresponds to canvas (1-v,u).
+        // Frames are already oriented. Crop handles work in canvas axes;
+        // the eyedropper forwards output UV unchanged, even in crop mode.
         const bool ccw = ui.portraitOutput;
         auto displayUv = [&](ImVec2 mouse) {
             return ImVec2(bwclamp((mouse.x - offX) / drawW, 0.0f, 1.0f),
@@ -1293,10 +1285,10 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                             IM_COL32(255, 255, 255, 220), 1.2f);
                 dl->AddLine(ImVec2(mp.x, mp.y - 18.0f * S), ImVec2(mp.x, mp.y + 18.0f * S),
                             IM_COL32(255, 255, 255, 220), 1.2f);
-                if (ImGui::IsMouseClicked(0)) {
+                if (ImGui::IsItemClicked()) {
                     const ImVec2 uv = displayUv(mp);
-                    ui.chromaPickU = ccw ? 1.0f - uv.y : uv.x;
-                    ui.chromaPickV = ccw ? uv.x : uv.y;
+                    ui.chromaPickU = uv.x;
+                    ui.chromaPickV = uv.y;
                     ui.chromaPickCommit = true;
                     ui.chromaPicking = false;
                 }
@@ -1304,13 +1296,18 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             if (ImGui::IsMouseClicked(1) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
                 ui.chromaPicking = false;
             }
-            const char* hint = "吸管取色中：点击绿幕背景任意区域（右键或 Esc 取消）";
-            const float hw = fontSmall_ ? fontSmall_->CalcTextSizeA(12.5f * S, 10000.0f, 0.0f, hint).x : 260.0f;
-            const ImVec2 bMin(offX + (drawW - hw) * 0.5f - 14.0f * S, offY + 14.0f * S);
-            const ImVec2 bMax(offX + (drawW + hw) * 0.5f + 14.0f * S, offY + 40.0f * S);
-            dl->AddRectFilled(bMin, bMax, IM_COL32(20, 24, 31, 205), 13.0f * S);
-            dl->AddText(fontSmall_, 12.5f * S, ImVec2(bMin.x + 14.0f * S, bMin.y + 6.0f * S),
-                        IM_COL32(255, 255, 255, 245), hint);
+            const char* hint = "点击绿幕或蓝幕取色（右键或 Esc 取消）";
+            if (measureSize(fontSmall_, 12.5f * S, hint).x + 28.0f * S > availW)
+                hint = "点绿/蓝幕 · Esc 取消";
+            const float hw = measureSize(fontSmall_, 12.5f * S, hint).x + 28.0f * S;
+            if (ui.chromaPicking && hw <= availW && drawH >= 80.0f * S) {
+                const bool nearTop = hov && ImGui::GetIO().MousePos.y < offY + 60.0f * S;
+                const float y = nearTop ? offY + drawH - 40.0f * S : offY + 14.0f * S;
+                const ImVec2 bMin(offX + (drawW - hw) * 0.5f, y);
+                const ImVec2 bMax(bMin.x + hw, y + 26.0f * S);
+                dl->AddRectFilled(bMin, bMax, IM_COL32(20, 24, 31, 205), 13.0f * S);
+                drawCentered(dl, fontSmall_, 12.5f * S, bMin, bMax, IM_COL32(255, 255, 255, 245), hint);
+            }
         }
     } else {
         // Standby canvas: camera is NOT auto-invoked on startup or in new default scenes.
@@ -1390,6 +1387,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         }
     }
 
+    const char* fluentHint = "手动流畅模式暂停绿/蓝幕 AI 人像保护；自动降载只降低已开启的保护刷新率。\n"
+                             "两种模式都保留 AI 前景抠图、塑形和美妆。";
     // ---- top bar -------------------------------------------------------
     {
         const float ty = (topH - 20.0f * S) * 0.5f;
@@ -1429,6 +1428,32 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         dl->AddRectFilled(pMin, pMax, JellyU32(theme_.pillBg), 13.0f * S);
         dl->AddCircleFilled(ImVec2(pMin.x + 13.0f * S, (pMin.y + pMax.y) * 0.5f), 3.5f * S, dotCol);
         drawLeftMid(dl, fontBody_, 13.0f * S, pMin.x + 22.0f * S, pMin, pMax, txtCol, pill);
+
+        if (ui.fluentMode || ui.autoFluentActive) {
+            const bool automatic = ui.autoFluentActive && !ui.fluentMode;
+            const char* label = automatic ? "自动降载 · 不关闭绿/蓝幕保护 · 切回标准"
+                                          : "手动流畅 · 绿/蓝幕保护暂停";
+            if (automatic && ui.params.chromaEnabled && ui.params.chromaKeyMode == 1 &&
+                !ui.params.muteChroma && hasPreview) {
+                if (!ui.params.chromaProtectPerson) label = "自动降载 · 保护已手动关闭 · 切回标准";
+                else if (!ui.chromaProtectActive) label = "自动降载 · 保护暂未生效 · 切回标准";
+                else if (ui.chromaProtectThrottled) label = "自动降载 · 人像保护已降频 · 切回标准";
+            }
+            const float available = pMin.x - tagMax.x - 20.0f * S;
+            if (measureSize(fontSmall_, 12.0f * S, label).x + 20.0f * S > available)
+                label = automatic ? "自动降载 · 切回标准" : "手动流畅";
+            const float width = measureSize(fontSmall_, 12.0f * S, label).x + 20.0f * S;
+            if (width <= available) {
+                const ImVec2 mn(tagMax.x + 10.0f * S, pMin.y);
+                const ImVec2 mx(mn.x + width, pMax.y);
+                auto hit = probe("##fluent_status", mn, mx);
+                dl->AddRectFilled(mn, mx, automatic && hit.first ? colAccent : colSelBg, 8.0f * S);
+                if (automatic) dl->AddRect(mn, mx, colSelBorder, 8.0f * S);
+                drawCentered(dl, fontSmall_, 12.0f * S, mn, mx, colInk, label);
+                if (hit.first) ImGui::SetTooltip("%s", fluentHint);
+                if (automatic && hit.second) ui.autoFluentActive = false;
+            }
+        }
     }
 
     // ---- left column: Scene Switcher + Live Effect Layer Tree + Save ---
@@ -1747,7 +1772,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                              std::fabs(p.chin) > 0.01f || p.smile > 0.01f ||
                              std::fabs(p.forehead) > 0.01f || p.sculpt.AnyActive();
         const bool hasMakeup = p.lipstick > 0.01f || p.blusher > 0.01f || p.contour > 0.01f ||
-                               p.eyeshadow > 0.01f || p.eyelashes > 0.01f || p.eyeliner > 0.01f || p.aegyoSal > 0.01f ||
+                               p.eyeMakeup > 0.01f || p.aegyoSal > 0.01f ||
                                p.eyebrow > 0.01f ||
                                p.brightEye > 0.01f || p.whitenTeeth > 0.01f;
         const bool hasFilter = p.toneStyle > 0 ||
@@ -2207,6 +2232,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             drawCentered(dl, fontSmall_, 11.5f * S, rMin, rMax, colInkDim, rstLbl);
             if (isSculptPage && rhit.first) {
                 ImGui::SetTooltip("仅重置当前分类，不影响其他分类的精修参数");
+            } else if (ui.drawer == 4 && rhit.first) {
+                ImGui::SetTooltip("关闭抠图，重置 AI 前景、绿/蓝幕和背景设置，保留 AI 模型选择");
             }
             if (rhit.second) {
                 if (ui.drawer == 1 && ui.beautySubTab == 0) {
@@ -2268,6 +2295,11 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     ui.params.chromaSimilarity = 4.0f;
                     ui.params.chromaSmoothness = 2.5f;
                     ui.params.chromaSpill = 5.0f;
+                    ui.params.chromaKeySimilarity = 4.0f;
+                    ui.params.chromaKeySmoothness = 2.5f;
+                    ui.params.chromaKeySpill = 5.0f;
+                    ui.params.chromaProtectPerson = true;
+                    ui.chromaRestoreAvailable = ui.chromaRestoreRequested = false;
                     ui.params.chromaBgBlur = 6.0f;
                     ui.params.chromaBgMode = 0;
                     ui.params.chromaSolidIndex = 4;
@@ -2280,6 +2312,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     ui.params.stickerPath.clear();
                     ui.params.stickerScale = 1.0f;
                     ui.params.stickerOffsetY = 0.0f;
+                    ui.params.stickerLegacyPlacement = false;
                     ui.params.muteExpr = false;
                 } else if (ui.drawer == 6) {
                     ui.params.animStyle = 0;
@@ -2461,6 +2494,14 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         auto sectionHdr = [&](const char* title) {
             cdl->AddText(fontSmall_, 11.5f * S, ImVec2(cdx, cy), colInkDim, title);
             cy += 20.0f * S;
+        };
+
+        auto drawSwitch = [&](ImVec2 mx, bool on, bool disabled) {
+            const ImU32 track = on && !disabled ? colSelBorder : colLine;
+            cdl->AddRectFilled(ImVec2(mx.x - 46*S, mx.y - 9*S), ImVec2(mx.x - 12*S, mx.y + 9*S),
+                               track, 9*S);
+            cdl->AddCircleFilled(ImVec2(mx.x - (on ? 21 : 37)*S, mx.y), 7*S,
+                                 disabled ? colInkDim : colWhite, 20);
         };
 
         // Level-3 collapsible accordion group header (step-by-step drill-down)
@@ -2979,46 +3020,54 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cy += ((kLipShadeCount + 1) / 2) * (cH + gGap) + 6.0f * S;
             }
 
-            const bool eyeOn = ui.params.eyeshadow > 0.01f || ui.params.eyelashes > 0.01f ||
-                               ui.params.eyeliner > 0.01f ||
+            const bool eyeOn = ui.params.eyeMakeup > 0.01f ||
                                ui.params.aegyoSal > 0.01f ||
                                ui.params.brightEye > 0.01f;
             if (accordion("##acc_mkeye", "② 立体眼妆", &accMkEyeTeeth,
                           eyeOn)) {
-                slider("##s_eshadow", "眼影", &ui.params.eyeshadow, 0.0f, 10.0f, "%.1f",
-                       false);
+                // One look card bundles shadow, liner and lashes; one strength
+                // builds them up together, the same way across every look.
                 const float eGap = 7.0f * S;
                 const float eW = (cdw - eGap) * 0.5f;
                 const float eH = 28.0f * S;
-                for (int i = 0; i < kEyeshadowShadeCount; ++i) {
-                    const int col = i % 2, row = i / 2;
+                const bool eyeNone = ui.params.eyeMakeup <= 0.01f;
+                for (int i = -1; i < kEyeStyleCount; ++i) {
+                    const int slot = i + 1;
+                    const int col = slot % 2, row = slot / 2;
                     const ImVec2 mn(cdx + col * (eW + eGap), cy + row * (eH + eGap));
                     const ImVec2 mx(mn.x + eW, mn.y + eH);
                     char id[24];
-                    std::snprintf(id, sizeof(id), "##eshc%d", i);
+                    std::snprintf(id, sizeof(id), "##eyestyle%d", slot);
                     auto hit = cprobe(id, mn, mx);
-                    const bool sel = (ui.params.eyeshadowColor == i);
+                    const bool sel = i < 0 ? eyeNone : (!eyeNone && ui.params.eyeStyle == i);
                     cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
                     cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
                                  6.0f * S, 0, sel ? 1.5f : 1.0f);
-                    const LipShade& sh = GetEyeshadowShade(i);
-                    cdl->AddCircleFilled(ImVec2(mn.x + 13.0f * S, (mn.y + mx.y) * 0.5f), 4.8f * S,
-                                         IM_COL32((int)(sh.r * 255), (int)(sh.g * 255),
-                                                  (int)(sh.b * 255), 255));
+                    const ImVec2 dot(mn.x + 13.0f * S, (mn.y + mx.y) * 0.5f);
+                    if (i < 0) {
+                        cdl->AddCircle(dot, 4.8f * S, colInkDim, 0, 1.2f * S);
+                        cdl->AddLine(ImVec2(dot.x - 3.2f * S, dot.y + 3.2f * S),
+                                     ImVec2(dot.x + 3.2f * S, dot.y - 3.2f * S), colInkDim, 1.2f * S);
+                    } else {
+                        const LipShade& sh = GetEyeStyle(i);
+                        cdl->AddCircleFilled(dot, 4.8f * S,
+                                             IM_COL32((int)(sh.r * 255), (int)(sh.g * 255),
+                                                      (int)(sh.b * 255), 255));
+                    }
                     drawLeftMid(cdl, fontSmall_, 12.0f * S, mn.x + 24.0f * S, mn, mx,
-                                sel ? colInk : colInkDim, sh.nameZh);
+                                sel ? colInk : colInkDim, i < 0 ? "无" : GetEyeStyle(i).nameZh);
                     if (hit.second) {
                         if (!ui.allEffectsHidden) ui.params.muteMakeup = false;
-                        ui.params.eyeshadowColor = i;
-                        if (ui.params.eyeshadow < 0.5f) ui.params.eyeshadow = 3.5f;
+                        if (i < 0) {
+                            ui.params.eyeMakeup = 0.0f;
+                        } else {
+                            ui.params.eyeStyle = i;
+                            if (ui.params.eyeMakeup < 0.5f) ui.params.eyeMakeup = 6.0f;
+                        }
                     }
                 }
-                cy += ((kEyeshadowShadeCount + 1) / 2) * (eH + eGap) + 8.0f * S;
-
-                slider("##s_lashes", "睫毛", &ui.params.eyelashes, 0.0f, 10.0f, "%.1f", false);
-                slider("##s_liner", "眼线加深", &ui.params.eyeliner, 0.0f, 10.0f, "%.1f", false);
-                static const char* const linerColors[] = {"自然黑", "柔雾棕"};
-                makeupOptions("liner_color", linerColors, 2, ui.params.eyelinerColor, ui.params.eyeliner, 2.0f);
+                cy += ((kEyeStyleCount + 2) / 2) * (eH + eGap) + 8.0f * S;
+                slider("##s_eyemk", "强度", &ui.params.eyeMakeup, 0.0f, 10.0f, "%.1f", false);
                 slider("##s_aegyo", "自然卧蚕", &ui.params.aegyoSal, 0.0f, 10.0f,
                        "%.1f", false);
 
@@ -3299,7 +3348,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                              8.0f * S, 0, on ? 1.5f : 1.0f);
                 cdl->AddCircleFilled(ImVec2(mn.x + 15.0f * S, (mn.y + mx.y) * 0.5f), 4.5f * S,
                                      on ? JellyU32(theme_.mintB) : colLine);
-                const char* tLbl = on ? (ui.params.chromaKeyMode == 0 ? "AI 前景抠图已开启"
+                const char* tLbl = on ? (ui.params.chromaKeyMode == 0 ? "前景抠图已开启"
                                                                       : "绿/蓝幕抠图已开启")
                                       : "开启智能抠图";
                 cdl->AddText(fontBody_, 13.5f * S, ImVec2(mn.x + 28.0f * S, mn.y + 9.0f * S),
@@ -3313,7 +3362,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
 
             // Mode switch: AI 前景抠图 (no green screen) vs 绿/蓝幕抠图
             {
-                const char* kmLbls[2] = {"AI 前景抠图", "绿/蓝幕抠图"};
+                const char* kmLbls[2] = {"前景抠图", "绿/蓝幕抠图"};
                 const float kmGap = 6.0f * S;
                 const float kmW = (cdw - kmGap) * 0.5f;
                 const float kmH = 30.0f * S;
@@ -3331,87 +3380,29 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                                  kmLbls[km]);
                     if (hit.second) {
                         ui.params.chromaKeyMode = km;
-                        if (km == 0) ui.chromaPicking = false;
+                        ui.chromaPicking = false;
+                        if (km == 0) {
+                            ui.params.chromaEnabled = true;
+                            ui.params.muteChroma = false;
+                        }
                     }
                 }
                 cy += kmH + 10.0f * S;
             }
 
             if (ui.params.chromaKeyMode == 0) {
-                // --- AI Engine selector: Fast MediaPipe (256p) vs RVM HD Hair (512p temporal) ---
-                sectionHdr("AI 分割引擎");
-                {
-                    const char* engLbls[2] = {"流畅模式", "发丝高清 RVM"};
-                    const float egGap = 6.0f * S;
-                    const float egW = (cdw - egGap) * 0.5f;
-                    const float egH = 30.0f * S;
-                    for (int eg = 0; eg < 2; ++eg) {
-                        const ImVec2 mn(cdx + eg * (egW + egGap), cy);
-                        const ImVec2 mx(mn.x + egW, mn.y + egH);
-                        char egid[24];
-                        std::snprintf(egid, sizeof(egid), "##ck_eng%d", eg);
-                        auto hit = cprobe(egid, mn, mx);
-                        const bool disabled = (eg == 1 && !ui.hasRvmModel);
-                        const bool sel = (ui.params.chromaAiModel == eg) && !disabled;
-                        cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
-                        cdl->AddRect(mn, mx,
-                                     sel ? colSelBorder : (hit.first && !disabled ? colInkDim : colLine),
-                                     6.0f * S, 0, sel ? 1.5f : 1.0f);
-                        drawCentered(cdl, fontSmall_, 11.0f * S, mn, mx,
-                                     disabled ? colLine : (sel ? colInk : colInkDim), engLbls[eg]);
-                        if (hit.first && disabled)
-                            ImGui::SetTooltip("缺少 models\\rvm_mobilenetv3_fp32.onnx");
-                        else if (hit.first && eg == 1)
-                            ImGui::SetTooltip("带帧间时序记忆的高清发丝抠图，碎发与细镜框更稳");
-                        if (hit.second && !disabled) ui.params.chromaAiModel = eg;
-                    }
-                    cy += egH + 8.0f * S;
-                }
-
-                // --- AI Portrait Matting status badge + controls ---
-                if (ui.params.chromaEnabled) {
-                    const ImVec2 sMin(cdx, cy);
-                    const ImVec2 sMax(cdx + cdw, cy + 26.0f * S);
-                    ImU32 bgC = JellyU32(theme_.tagBg);
-                    ImU32 txC = colInkDim;
-                    char sBuf[128] = "AI 人像分割待命";
-                    if (ui.segState == 1) {
-                        bgC = IM_COL32(254, 243, 199, 255);
-                        txC = IM_COL32(146, 64, 14, 255);
-                        std::snprintf(sBuf, sizeof(sBuf), "AI 抠图模型后台加载中…");
-                    } else if (ui.segState == 2) {
-                        const bool slowRvm = (ui.params.chromaAiModel == 1 && ui.segAvgMs > 42.0f);
-                        bgC = slowRvm ? IM_COL32(254, 243, 199, 255) : IM_COL32(220, 252, 231, 255);
-                        txC = slowRvm ? IM_COL32(146, 64, 14, 255) : IM_COL32(22, 101, 52, 255);
-                        if (ui.params.chromaAiModel == 1) {
-                            if (slowRvm)
-                                std::snprintf(sBuf, sizeof(sBuf),
-                                              "RVM 耗时 %.0fms", ui.segAvgMs);
-                            else if (ui.segAvgMs > 0.5f)
-                                std::snprintf(sBuf, sizeof(sBuf), "RVM 发丝高清运行中 · %.1fms",
-                                              ui.segAvgMs);
-                            else
-                                std::snprintf(sBuf, sizeof(sBuf), "RVM 发丝高清运行中 · 时序稳帧");
-                        } else if (ui.segAvgMs > 0.5f) {
-                            std::snprintf(sBuf, sizeof(sBuf), "AI 流畅抠图运行中 · %.1fms",
-                                          ui.segAvgMs);
-                        } else {
-                            std::snprintf(sBuf, sizeof(sBuf), "AI 前景抠图运行中 · 无需绿幕");
-                        }
-                    } else if (ui.segState == 3) {
-                        bgC = IM_COL32(254, 226, 226, 255);
-                        txC = IM_COL32(153, 27, 27, 255);
-                        std::snprintf(sBuf, sizeof(sBuf),
-                                      "缺少模型 models\\selfie_segmentation_landscape.onnx");
-                    }
-                    cdl->AddRectFilled(sMin, sMax, bgC, 6.0f * S);
-                    cdl->AddText(fontSmall_, 11.0f * S,
-                                 ImVec2(sMin.x + 8.0f * S, sMin.y + 6.5f * S), txC, sBuf);
-                    cy += 32.0f * S;
-                }
+                const bool unavailable = !ui.hasRvmModel || ui.segState == 3;
+                const char* status = !ui.params.chromaEnabled ? "发丝高清 · 无需绿幕"
+                    : unavailable ? "发丝高清不可用，暂时显示原画"
+                    : ui.params.muteChroma ? "发丝高清 · 图层已隐藏"
+                    : !hasPreview ? "发丝高清 · 等待摄像头画面"
+                    : ui.segState == 2 ? "发丝高清 · 自动识别人物" : "发丝高清 · 加载中…";
+                cdl->AddText(fontSmall_, 12*S, ImVec2(cdx, cy),
+                             unavailable ? IM_COL32(160, 60, 30, 255) : colInkDim, status);
+                cy += 24.0f * S;
 
                 if (accordion("##acc_ck_fine", "精细调节", &accChromaFine,
-                              ui.params.chromaEnabled)) {
+                              false)) {
                     slider("##s_cksim", "前景范围", &ui.params.chromaSimilarity, 0.0f,
                            10.0f, "%.1f", !ui.params.chromaEnabled, 4.0f);
                     slider("##s_cksmo", "边缘柔化", &ui.params.chromaSmoothness, 0.0f,
@@ -3420,8 +3411,19 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                            "%.1f", !ui.params.chromaEnabled, 5.0f);
                 }
             } else {
-                // --- Classic Green / Blue Screen Chroma Key ---
-                sectionHdr("幕布取色");
+                // --- Green / blue screen: only main commits validated samples. ---
+                if (ui.chromaRestoreAvailable) {
+                    const ImVec2 mn(cdx + cdw - 90.0f * S, cy - 4.0f * S);
+                    const ImVec2 mx(cdx + cdw, cy + 16.0f * S);
+                    auto hit = cprobe("##ck_restore", mn, mx);
+                    cdl->AddRectFilled(mn, mx, hit.first ? colSelBg : JellyU32(theme_.pillBg), 5.0f * S);
+                    drawCentered(cdl, fontSmall_, 11.5f * S, mn, mx, colInk, "恢复上次取色");
+                    if (hit.second) {
+                        ui.chromaPicking = false;
+                        ui.chromaRestoreRequested = true;
+                    }
+                }
+                sectionHdr("绿/蓝幕取色");
                 {
                     const ImU32 keyCol = IM_COL32((int)(ui.params.chromaKeyR * 255.0f),
                                                   (int)(ui.params.chromaKeyG * 255.0f),
@@ -3444,9 +3446,11 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                                  ui.chromaPicking ? colSelBorder
                                                   : (phit.first ? colInkDim : colLine),
                                  7.0f * S, 0, ui.chromaPicking ? 1.5f : 1.0f);
-                    const char* pLbl = ui.chromaPicking ? "点击画面中…" : "吸管取色";
-                    drawCentered(cdl, fontBody_, 12.5f * S, pMin, pMax, colInk, pLbl);
-                    if (phit.second) ui.chromaPicking = !ui.chromaPicking;
+                    const char* pLbl = ui.chromaPicking ? "取消取色" : "手动取色";
+                    drawCentered(cdl, fontBody_, 12.5f * S, pMin, pMax, hasPreview ? colInk : colLine, pLbl);
+                    if (phit.first) ImGui::SetTooltip("%s", hasPreview ? "用吸管点击画面中的绿幕或蓝幕"
+                                                                           : "请先打开摄像头，等待预览出现");
+                    if (phit.second && hasPreview) ui.chromaPicking = !ui.chromaPicking;
 
                     const ImVec2 aMin(pMax.x + gap, cy);
                     const ImVec2 aMax(cdx + cdw, cy + btnH);
@@ -3454,7 +3458,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     cdl->AddRectFilled(aMin, aMax, ahit.first ? JellyU32(theme_.tagBg) : colWhite,
                                        7.0f * S);
                     cdl->AddRect(aMin, aMax, ahit.first ? colInkDim : colLine, 7.0f * S, 0, 1.0f);
-                    drawCentered(cdl, fontBody_, 12.5f * S, aMin, aMax, colInk, "自动采样");
+                    drawCentered(cdl, fontBody_, 12.5f * S, aMin, aMax, colInk, "自动取色");
+                    if (ahit.first) ImGui::SetTooltip("从画面四周识别绿幕或蓝幕，未识别时保留原色");
                     if (ahit.second) {
                         ui.chromaPicking = false;
                         ui.chromaAutoSampleRequested = true;
@@ -3486,6 +3491,8 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                                      ImVec2(mn.x + 25.0f * S, mn.y + 6.5f * S), colInkDim,
                                      qk[q].lbl);
                         if (qhit.second) {
+                            ui.chromaPicking = false;
+                            ui.chromaRestoreAvailable = ui.chromaRestoreRequested = false;
                             ui.params.chromaKeyR = qk[q].r;
                             ui.params.chromaKeyG = qk[q].g;
                             ui.params.chromaKeyB = qk[q].b;
@@ -3496,33 +3503,43 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 }
 
                 {
-                    const float kMax = bwmax(ui.params.chromaKeyR,
-                                             bwmax(ui.params.chromaKeyG, ui.params.chromaKeyB));
-                    const float kMin =
-                        ui.params.chromaKeyR < ui.params.chromaKeyG
-                            ? (ui.params.chromaKeyR < ui.params.chromaKeyB ? ui.params.chromaKeyR
-                                                                           : ui.params.chromaKeyB)
-                            : (ui.params.chromaKeyG < ui.params.chromaKeyB ? ui.params.chromaKeyG
-                                                                           : ui.params.chromaKeyB);
-                    if (ui.params.chromaEnabled && (kMax - kMin) < 0.14f) {
-                        const ImVec2 wMin(cdx, cy);
-                        const ImVec2 wMax(cdx + cdw, cy + 28.0f * S);
-                        cdl->AddRectFilled(wMin, wMax, IM_COL32(254, 243, 199, 255), 6.0f * S);
-                        cdl->AddText(fontSmall_, 11.0f * S,
-                                     ImVec2(wMin.x + 8.0f * S, wMin.y + 7.5f * S),
-                                     IM_COL32(146, 64, 14, 255),
-                                     "无绿幕建议切换左侧「AI 前景抠图」");
-                        cy += 34.0f * S;
-                    }
+                    // Keep the preference while manual fluent mode temporarily bypasses AI.
+                    // Only a current mask, not model readiness, means protection is active.
+                    const ImVec2 mn(cdx, cy), mx(cdx + cdw, cy + 68.0f * S);
+                    auto hit = cprobe("##ck_protect", mn, mx);
+                    const bool paused = ui.fluentMode;
+                    if (hit.second && !paused) ui.params.chromaProtectPerson = !ui.params.chromaProtectPerson;
+                    const bool on = ui.params.chromaProtectPerson && !paused;
+                    const bool running = ui.params.chromaEnabled && !ui.params.muteChroma && hasPreview;
+                    const bool active = on && running && ui.chromaProtectActive;
+                    const char* status = "开启抠图并显示画面后生效";
+                    if (paused) status = "手动流畅模式 · 仅用 GPU 抠图";
+                    else if (!on) status = "已关闭保护 · 仅用 GPU 抠图";
+                    else if (active) status = ui.chromaProtectThrottled ? "自动降载 · 人像保护已降频"
+                                                                        : "AI 人像保护已生效";
+                    else if (running) status = ui.segState == 3 ? "AI 模型不可用 · 暂用纯 GPU"
+                                                                 : "等待人像保护生效 · 暂用纯 GPU";
+                    const bool warn = !on || (running && !active);
+                    cdl->AddRectFilled(mn, mx, paused ? JellyU32(theme_.pillBg) : (on ? colSelBg : colWhite), 8*S);
+                    cdl->AddRect(mn, mx, hit.first && !paused ? colInkDim : (on ? colSelBorder : colLine), 8*S);
+                    cdl->AddText(fontBody_, 13*S, ImVec2(mn.x + 11*S, mn.y + 8*S),
+                                 paused ? colInkDim : colInk, "人像防误抠保护");
+                    drawSwitch(ImVec2(mx.x, mn.y + 17*S), on, paused);
+                    cdl->AddText(fontSmall_, 11*S, ImVec2(mn.x + 11*S, mn.y + 29*S), colInkDim, status);
+                    cdl->AddText(fontSmall_, 11*S, ImVec2(mn.x + 11*S, mn.y + 46*S),
+                                 warn ? IM_COL32(146, 64, 14, 255) : colInkDim,
+                                 warn ? "纯 GPU 可能误抠与幕布同色的衣物"
+                                      : "自动降载仅降低保护刷新率，不关闭保护");
+                    if (hit.first) ImGui::SetTooltip("%s", fluentHint);
+                    cy += 78.0f * S;
                 }
 
-                sectionHdr("抠图精细调节");
-                slider("##s_cksim", "相似度", &ui.params.chromaSimilarity, 0.0f, 10.0f,
-                       "%.1f", !ui.params.chromaEnabled);
-                slider("##s_cksmo", "边缘平滑", &ui.params.chromaSmoothness, 0.0f, 10.0f,
-                       "%.1f", !ui.params.chromaEnabled);
-                slider("##s_ckspl", "去绿边", &ui.params.chromaSpill, 0.0f, 10.0f,
-                       "%.1f", !ui.params.chromaEnabled);
+                sectionHdr("绿/蓝幕调节");
+                slider("##s_keysim", "抠图范围", &ui.params.chromaKeySimilarity, 0.0f, 10.0f,
+                       "%.1f", !ui.params.chromaEnabled, 4.0f);
+                cdl->AddText(fontSmall_, 11.0f * S, ImVec2(cdx, cy), colInkDim,
+                             "向左保留更多人物细节，向右抠得更干净；边缘已自动柔化去色");
+                cy += 20.0f * S;
             }
 
             cdl->AddLine(ImVec2(cdx, cy), ImVec2(cdx + cdw, cy), colLine, 1.0f);
@@ -3681,6 +3698,25 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             faceStatusPill("选择贴纸自动跟随 468 点头部位置与倾角",
                            "人脸追踪已锁定 · 贴纸实时跟随中");
 
+            // Keep the grid stationary when changing from no sticker to a built-in one.
+            const bool builtin = IsBuiltinSticker(ui.params.stickerPath);
+            const bool legacy = !ui.params.stickerPath.empty() && ui.params.stickerLegacyPlacement;
+            const char* fitLabel = ui.params.stickerPath.empty() ? "内置贴纸按款自动佩戴"
+                                   : legacy ? "已保留旧版佩戴位置"
+                                            : StickerFitHintZh(ui.params.stickerPath);
+            const ImVec2 fitMin(cdx, cy), fitMax(cdx + cdw, cy + 26.0f * S);
+            drawLeftMid(cdl, fontSmall_, 11.5f * S, cdx, fitMin, fitMax, colInkDim, fitLabel);
+            if (builtin) {
+                const ImVec2 mn(fitMax.x - 100.0f * S, cy);
+                auto hit = cprobe("##st_reset_fit", mn, fitMax);
+                cdl->AddRectFilled(mn, fitMax, hit.first || legacy ? colSelBg : colWhite, 6*S);
+                cdl->AddRect(mn, fitMax, hit.first || legacy ? colSelBorder : colLine, 6*S);
+                drawCentered(cdl, fontSmall_, 11.5f*S, mn, fitMax, colInk, "恢复推荐佩戴");
+                if (hit.first) ImGui::SetTooltip("%s · 仅重置当前贴纸的大小和位置",
+                                                 StickerFitHintZh(ui.params.stickerPath));
+                if (hit.second) ui.stickerResetRequested = true;
+            }
+            cy += 34.0f * S;
             slider("##s_stsc", "贴纸大小", &ui.params.stickerScale, 0.4f, 2.2f, "%.2fx",
                    ui.params.stickerPath.empty(), 1.0f);
             slider("##s_stoy", "上下高度偏移", &ui.params.stickerOffsetY, -0.5f, 0.5f, "%+.2f",
@@ -3799,9 +3835,17 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 cdl->PopClipRect();
 
                 if (hit.first) {
-                    ImGui::SetTooltip("%s · %s", e.name.c_str(), StickerAnchorHintZh(e.name));
+                    ImGui::SetTooltip("%s · %s", e.name.c_str(),
+                                      sel && legacy ? "沿用旧版佩戴位置" : StickerFitHintZh(e.fullPath));
                 }
                 if (hit.second) {
+                    if (!sel) {
+                        ui.params.stickerLegacyPlacement = false;
+                        if (IsBuiltinSticker(e.fullPath)) {
+                            ui.params.stickerScale = 1.0f;
+                            ui.params.stickerOffsetY = 0.0f;
+                        }
+                    }
                     ui.params.stickerPath = e.fullPath;
                     ui.params.muteExpr = false;
                 }
@@ -3880,20 +3924,26 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
 
             cy += 10.0f * S;
             {
-                const ImVec2 mn(cdx, cy), mx(cdx + cdw, cy + 54.0f * S);
+                const ImVec2 mn(cdx, cy), mx(cdx + cdw, cy + 86.0f * S);
                 auto hit = cprobe("##fluent_mode", mn, mx);
-                if (hit.second) ui.fluentMode = !ui.fluentMode;
-                const bool on = ui.fluentMode;
+                if (hit.second) {
+                    if (ui.autoFluentActive) ui.autoFluentActive = false;
+                    else ui.fluentMode = !ui.fluentMode;
+                }
+                const bool on = ui.fluentMode || ui.autoFluentActive;
                 cdl->AddRectFilled(mn, mx, on ? colSelBg : colWhite, 8.0f * S);
                 cdl->AddRect(mn, mx, on ? colSelBorder : (hit.first ? colInkDim : colLine), 8.0f * S);
-                cdl->AddText(fontBody_, 13.0f * S, ImVec2(mn.x + 11*S, mn.y + 8*S), colInk, "流畅模式");
+                cdl->AddText(fontBody_, 13.0f * S, ImVec2(mn.x + 11*S, mn.y + 8*S), colInk,
+                             ui.autoFluentActive ? "自动降载中 · 点击切回标准" : "流畅模式");
+                drawSwitch(ImVec2(mx.x, mn.y + 17*S), on, false);
                 cdl->AddText(fontSmall_, 11.0f * S, ImVec2(mn.x + 11*S, mn.y + 30*S), colInkDim,
-                             "仅用 GPU 磨皮，保留塑形与美妆");
-                cdl->AddRectFilled(ImVec2(mx.x - 46*S, mn.y + 8*S), ImVec2(mx.x - 12*S, mn.y + 26*S),
-                                   on ? colSelBorder : colLine, 9*S);
-                cdl->AddCircleFilled(ImVec2(mx.x - (on ? 21 : 37)*S, mn.y + 17*S), 7*S, colWhite, 20);
-                if (hit.first) ImGui::SetTooltip("立即生效，切换场景时保留。仅关闭 AI 匀肤，不影响人脸追踪和抠图。");
-                cy += 62.0f * S;
+                             "手动开启：GPU 磨皮，暂停绿/蓝幕保护");
+                cdl->AddText(fontSmall_, 11.0f * S, ImVec2(mn.x + 11*S, mn.y + 47*S), colInkDim,
+                             "自动降载：已开启的保护仅降低刷新率");
+                cdl->AddText(fontSmall_, 11.0f * S, ImVec2(mn.x + 11*S, mn.y + 64*S), colInkDim,
+                             "两种模式都保留 AI 前景抠图");
+                if (hit.first) ImGui::SetTooltip("%s", fluentHint);
+                cy += 94.0f * S;
             }
             // Boot-restore Softcam driver check + 1-click repair
             cy += 8.0f * S;

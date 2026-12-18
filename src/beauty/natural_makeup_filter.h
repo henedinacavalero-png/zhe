@@ -19,7 +19,7 @@ class Filter;
 constexpr int kLipShadeCount = 8;
 constexpr int kLipFinishCount = 3;
 constexpr int kBlushStyleCount = 4;
-constexpr int kEyeshadowShadeCount = 6;
+constexpr int kEyeStyleCount = 6;
 constexpr int kBrowColorCount = 4;
 constexpr int kBrowStyleCount = 4;
 constexpr int kContactShadeCount = 4;
@@ -32,7 +32,8 @@ struct LipShade {
 const LipShade& GetLipShade(int index);
 const char* LipFinishNameZh(int index);
 const char* BlushStyleNameZh(int index);
-const LipShade& GetEyeshadowShade(int index);
+// Integrated eye looks: shadow, liner and lashes follow one strength.
+const LipShade& GetEyeStyle(int index);
 const LipShade& GetBrowColor(int index);
 const LipShade& GetContactShade(int index);
 
@@ -43,11 +44,8 @@ struct NaturalMakeupParams {
     float blusher = 0.0f;       // 0..1
     int blushStyle = 0;         // 0..3
     float contour = 0.0f;       // 0..1 立体修容与鼻影高光
-    float eyeshadow = 0.0f;     // 0..1 眼影晕染
-    int eyeshadowShade = 0;     // 0..5
-    float eyelashes = 0.0f;     // 0..1 上下睫毛
-    float eyeliner = 0.0f;      // 0..1 独立加深上眼线
-    int eyelinerColor = 0;      // 0=自然黑, 1=柔雾棕
+    float eyeMakeup = 0.0f;     // 0..1 眼妆强度，0 为关闭
+    int eyeStyle = 0;           // 0..5 (见 GetEyeStyle)
     float aegyoSal = 0.0f;      // 0..1 立体卧蚕
     float contactLens = 0.0f;   // 0..1 自然美瞳
     int contactShade = 0;       // 0..3

@@ -2,6 +2,8 @@
 // chroma_key_filter.cc
 // ------------------------------------------------------------------
 #include "beauty/chroma_key_filter.h"
+#include "beauty/chroma_preview.h"
+#include "face/face_tracker.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -122,11 +124,13 @@ const char* kPassthroughFrag = R"(
     }
 )";
 
-// 3-input GLSL 1.20 Smart Matting shader (NEVER write `precision` or `active`!).
+#include "chroma_edges.inc"
+
+// 4-input GLSL 1.20 Smart Matting shader (NEVER write `precision` or `active`!).
 // Slot 0 = inputImageTexture  (live 1080p transformed camera frame)
 // Slot 1 = inputImageTexture1 (cached virtual background image)
-// Slot 2 = inputImageTexture2 (256x144 AI portrait alpha matte)
-const char* kChromaKeyFragmentShader = R"(
+// Slot 2 = AI matte. Slot 3 = previous camera frame for stationary edges.
+const std::string kChromaKeyFragmentShader = std::string(R"(
     varying vec2 textureCoordinate;
     varying vec2 textureCoordinate1;
     varying vec2 textureCoordinate2;
@@ -137,6 +141,7 @@ const char* kChromaKeyFragmentShader = R"(
     uniform float keyOn;        // 1.0 = matting enabled, 0.0 = exact passthrough
     uniform float keyMode;      // 0.0 = AI portrait matting, 1.0 = green/blue chroma key
     uniform float maskReady;    // 1.0 = valid AI matte bound on slot 2
+    uniform float protectPerson; // use only the confident interior in chroma mode
     uniform float maskStepX;    // 1.0 / maskWidth (256 for MediaPipe, 512 for RVM HD)
     uniform float maskStepY;    // 1.0 / maskHeight (144 for MediaPipe, 288 for RVM HD)
     uniform float keyR;
@@ -159,6 +164,7 @@ const char* kChromaKeyFragmentShader = R"(
         return vec2(cb, cr);
     }
 
+)") + kScreenEdges + R"(
     vec2 coverUv(vec2 uv, float dstAsp, float srcAsp) {
         vec2 o = uv;
         if (srcAsp > dstAsp) {
@@ -219,21 +225,26 @@ const char* kChromaKeyFragmentShader = R"(
         vec3 cleanFg = fg.rgb;
         float alpha = 1.0;
 
+        if (keyMode < 0.5 && maskReady < 0.5) {
+            gl_FragColor = fg;
+            return;
+        }
+        // Same one-texel erosion for AI and opt-in chroma protection. Do not
+        // sample the white dummy texture or run the AI upsampler in GPU mode.
+        vec2 muv = textureCoordinate2;
+        vec2 mstep = vec2(maskStepX > 0.0001 ? maskStepX : (1.0 / 256.0),
+                          maskStepY > 0.0001 ? maskStepY : (1.0 / 144.0));
+        float mC = 0.0, mL = 0.0, mR = 0.0, mU = 0.0, mD = 0.0, mMin = 0.0;
+        if (maskReady > 0.5 && (keyMode < 0.5 || protectPerson > 0.5)) {
+            mC = texture2D(inputImageTexture2, muv).r;
+            mL = texture2D(inputImageTexture2, clamp(muv - vec2(mstep.x, 0.0), vec2(0.0), vec2(1.0))).r;
+            mR = texture2D(inputImageTexture2, clamp(muv + vec2(mstep.x, 0.0), vec2(0.0), vec2(1.0))).r;
+            mU = texture2D(inputImageTexture2, clamp(muv - vec2(0.0, mstep.y), vec2(0.0), vec2(1.0))).r;
+            mD = texture2D(inputImageTexture2, clamp(muv + vec2(0.0, mstep.y), vec2(0.0), vec2(1.0))).r;
+            mMin = min(mC, min(min(mL, mR), min(mU, mD)));
+        }
         if (keyMode < 0.5) {
             // --- Mode 0: AI Portrait Matting (No Green Screen) ---
-            if (maskReady < 0.5) {
-                gl_FragColor = fg;
-                return;
-            }
-            vec2 muv = textureCoordinate2;
-            vec2 mstep = vec2(maskStepX > 0.0001 ? maskStepX : (1.0 / 256.0),
-                              maskStepY > 0.0001 ? maskStepY : (1.0 / 144.0));
-            float mC = texture2D(inputImageTexture2, muv).r;
-            float mL = texture2D(inputImageTexture2, clamp(muv + vec2(-mstep.x, 0.0), vec2(0.0), vec2(1.0))).r;
-            float mR = texture2D(inputImageTexture2, clamp(muv + vec2( mstep.x, 0.0), vec2(0.0), vec2(1.0))).r;
-            float mU = texture2D(inputImageTexture2, clamp(muv + vec2(0.0, -mstep.y), vec2(0.0), vec2(1.0))).r;
-            float mD = texture2D(inputImageTexture2, clamp(muv + vec2(0.0,  mstep.y), vec2(0.0), vec2(1.0))).r;
-            float mMin = min(mC, min(min(mL, mR), min(mU, mD)));
             float mMax = max(mC, max(max(mL, mR), max(mU, mD)));
 
             float alphaRef = mC;
@@ -297,38 +308,39 @@ const char* kChromaKeyFragmentShader = R"(
                 }
             }
         } else {
-            // --- Mode 1: Pure GPU YCbCr Chroma Key (Green / Blue Screen) ---
+            // --- Mode 1: green/blue screen, optionally guarded by slot 2 ---
             vec3 rgb = fg.rgb;
             vec3 keyRgb = vec3(keyR, keyG, keyB);
             vec2 pixCC = rgbToCbCr(rgb);
             vec2 keyCC = rgbToCbCr(keyRgb);
-            // Adaptive luma weight: pure YCbCr on green/blue screens, blends Y
-            // automatically if a low-saturation backdrop (white wall/black) is picked.
-            float pixY = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-            float keyY = dot(keyRgb, vec3(0.2126, 0.7152, 0.0722));
+            vec3 weights = vec3(0.2126, 0.7152, 0.0722);
+            float pixY = dot(rgb, weights);
+            float keyY = dot(keyRgb, weights);
             float keySat = length(keyCC);
-            float lumaW = 0.85 * (1.0 - smoothstep(0.04, 0.16, keySat));
-            float chromaDist = length(vec3(pixCC - keyCC, (pixY - keyY) * lumaW));
-
-            float simDist = 0.02 + similarity * 0.34;
-            float smWidth = 0.008 + smoothness * 0.232;
-            float edge = max(smWidth, 0.006);
-            alpha = smoothstep(simDist, simDist + edge, chromaDist);
-
-            if (spill > 0.001) {
-                float spillBand = max(edge * 2.2, 0.08);
-                float spillFactor = 1.0 - smoothstep(simDist * 0.85, simDist + spillBand, chromaDist);
-                float luma = dot(cleanFg, vec3(0.2126, 0.7152, 0.0722));
-                cleanFg = mix(cleanFg, vec3(luma), spillFactor * spill * 0.72);
-                if (keyG >= keyR && keyG >= keyB) {
-                    float rbAvg = 0.5 * (cleanFg.r + cleanFg.b);
-                    float excessG = max(0.0, cleanFg.g - rbAvg);
-                    cleanFg.g -= excessG * spill * (0.55 + 0.45 * spillFactor);
-                } else if (keyB >= keyR && keyB >= keyG) {
-                    float rgAvg = 0.5 * (cleanFg.r + cleanFg.g);
-                    float excessB = max(0.0, cleanFg.b - rgAvg);
-                    cleanFg.b -= excessB * spill * (0.55 + 0.45 * spillFactor);
+            float guard = smoothstep(0.78, 0.94, mMin);
+            bool green = keyG > max(keyR, keyB) + 0.04;
+            bool blue = keyB > max(keyR, keyG) + 0.04;
+            if (green || blue) {
+                float interior = mMin;
+                if (mMin > 0.0) {
+                    vec2 diag = mstep*3.5;
+                    interior = min(interior,texture2D(inputImageTexture2,muv+diag).r);
+                    interior = min(interior,texture2D(inputImageTexture2,muv-diag).r);
+                    diag.x = -diag.x;
+                    interior = min(interior,texture2D(inputImageTexture2,muv+diag).r);
+                    interior = min(interior,texture2D(inputImageTexture2,muv-diag).r);
                 }
+                alpha = screenMatte(rgb, keyRgb, green, guard, mC, interior, cleanFg);
+            } else {
+                // Only legacy presets can still select non-screen keys. Keep
+                // their original YCbCr/luma distance and slider response.
+                float lumaW = 0.85 * (1.0 - smoothstep(0.04, 0.16, keySat));
+                float dist = length(vec3(pixCC - keyCC, (pixY - keyY) * lumaW));
+                float radius = 0.02 + similarity * 0.34;
+                float edge = 0.008 + smoothness * 0.232;
+                alpha = max(guard, smoothstep(radius, radius + edge, dist));
+                float fringe = 4.0 * alpha * (1.0 - alpha) * (1.0 - guard);
+                cleanFg = mix(rgb, vec3(pixY), fringe * spill * 0.72);
             }
         }
 
@@ -388,7 +400,7 @@ bool ChromaKeyFilter::Init(const std::string& name) {
     bool ok = false;
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
         filter_ = gpupixel::Filter::CreateWithFragmentShaderString(kPassthroughFrag);
-        if (filter_ && filter_->InitWithFragmentShaderString(kChromaKeyFragmentShader, 3)) {
+        if (filter_ && filter_->InitWithFragmentShaderString(kChromaKeyFragmentShader, 4)) {
             filter_->SetFilterClassName(name);
             ok = true;
         }
@@ -409,6 +421,7 @@ bool ChromaKeyFilter::Init(const std::string& name) {
 }
 
 void ChromaKeyFilter::Shutdown() {
+    ResetHistory();
     if (!filter_ && !bgSource_ && !dummySource_ && !maskSource_ && !dummyMaskSource_) return;
     auto f = filter_;
     auto bg = bgSource_;
@@ -420,9 +433,10 @@ void ChromaKeyFilter::Shutdown() {
     dummySource_.reset();
     maskSource_.reset();
     dummyMaskSource_.reset();
+    width_ = height_ = 0;
     bgLoaded_ = false;
     maskValid_ = false;
-    lastMaskSeq_ = 0;
+    lastMaskRevision_ = lastMaskGeneration_ = 0;
     loadedPath_.clear();
     uploaded_ = false;
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
@@ -437,12 +451,16 @@ void ChromaKeyFilter::Shutdown() {
 void ChromaKeyFilter::SetImageSize(int width, int height) {
     if (!filter_ || width <= 0 || height <= 0) return;
     if (width == width_ && height == height_) return;
+    ResetHistory();
     width_ = width;
     height_ = height;
     const float asp = (float)width_ / (float)height_;
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
         gpupixel::GPUPixelGLProgram* p = filter_->GetGlProgram();
-        if (p) p->SetUniformValue("frameAspect", asp);
+        if (p) {
+            p->SetUniformValue("frameAspect", asp);
+            p->SetUniformValue("pixelStep", gpupixel::Vector2(1.f/width, 1.f/height));
+        }
     });
 }
 
@@ -495,23 +513,28 @@ void ChromaKeyFilter::SetPortraitMask(const PortraitMask& mask) {
     const int mw = mask.width;
     const int mh = mask.height;
     const size_t expected = (mw > 0 && mh > 0) ? (size_t)mw * mh * 4 : 0;
-    if (!mask.valid || expected == 0 || mask.rgba.size() != expected) {
+    const uint64_t revision = mask.uploadSeq ? mask.uploadSeq : mask.seq;
+    if (mask.valid && expected && mask.rgba.size() == expected && maskValid_ && maskSource_ &&
+        revision == lastMaskRevision_ && mask.generation == lastMaskGeneration_) return;
+
+    std::shared_ptr<gpupixel::SourceImage> src;
+    if (mask.valid && expected && mask.rgba.size() == expected)
+        src = gpupixel::SourceImage::CreateFromBuffer(mw, mh, 4, mask.rgba.data());
+    // An upload failure must not silently keep a previous person's silhouette.
+    if (!src) {
         if (maskValid_) {
             maskValid_ = false;
-            lastMaskSeq_ = 0;
+            lastMaskRevision_ = lastMaskGeneration_ = 0;
             maskSource_.reset();
             if (dummyMaskSource_) dummyMaskSource_->AddSink(filter_, 2);
         }
         return;
     }
-    if (maskValid_ && mask.seq == lastMaskSeq_ && maskSource_) return;
-
-    auto src = gpupixel::SourceImage::CreateFromBuffer(mw, mh, 4, mask.rgba.data());
-    if (!src) return;
     src->AddSink(filter_, 2);
     maskSource_ = src;
     maskValid_ = true;
-    lastMaskSeq_ = mask.seq;
+    lastMaskRevision_ = revision;
+    lastMaskGeneration_ = mask.generation;
 
     const float sx = 1.0f / (float)mw;
     const float sy = 1.0f / (float)mh;
@@ -533,7 +556,7 @@ void ChromaKeyFilter::SetParams(const ChromaKeyParams& p) {
                          Diff(p.similarity, params_.similarity) ||
                          Diff(p.smoothness, params_.smoothness) || Diff(p.spill, params_.spill) ||
                          Diff(p.bgBlur, params_.bgBlur) || p.bgMode != params_.bgMode ||
-                         p.solidIndex != params_.solidIndex;
+                         p.solidIndex != params_.solidIndex || p.protectPerson != params_.protectPerson;
     if (!changed && uploaded_) {
         gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
             gpupixel::GPUPixelGLProgram* prog = filter_->GetGlProgram();
@@ -560,6 +583,7 @@ void ChromaKeyFilter::SetParams(const ChromaKeyParams& p) {
         gpupixel::GPUPixelGLProgram* prog = filter_->GetGlProgram();
         if (!prog) return;
         prog->SetUniformValue("keyOn", params_.enabled ? 1.0f : 0.0f);
+        prog->SetUniformValue("protectPerson", params_.protectPerson ? 1.0f : 0.0f);
         prog->SetUniformValue("keyMode", (float)(params_.keyMode == 1 ? 1 : 0));
         prog->SetUniformValue("maskReady", maskValid_ ? 1.0f : 0.0f);
         prog->SetUniformValue("keyR", params_.keyR);
@@ -576,6 +600,65 @@ void ChromaKeyFilter::SetParams(const ChromaKeyParams& p) {
         prog->SetUniformValue("frameAspect", fAsp);
         prog->SetUniformValue("bgAspect", bAsp);
     });
+}
+
+void ChromaKeyFilter::ResetHistory() {
+    previous_.reset();
+    previousMs_ = 0;
+}
+
+void ChromaKeyFilter::PrepareEdges(const std::shared_ptr<gpupixel::SourceImage>& source,
+                                   const TransformParams& framing, const FaceLandmarks& face,
+                                   int64_t captureMs, bool bypass) {
+    const bool key = params_.enabled && params_.keyMode == 1;
+    const bool history = key && previous_ && captureMs > previousMs_ && captureMs - previousMs_ <= 80;
+    // Do not Render() the old SourceImage: it also feeds the live transform.
+    // Bind its texture directly, before the background and mask arrive.
+    auto prior = history ? previous_ : dummySource_;
+    if (!bypass) {
+        previous_ = key && captureMs > 0 ? source : nullptr;
+        previousMs_ = captureMs;
+    }
+    const float aspect = float(width_)/height_;
+    float cx = 0, cy = 0, iw = 0, ih = 0, ax = 1, ay = 0;
+    if (key && params_.protectPerson && face.valid && !face.held && face.weight > 0.1f) {
+        auto point = [&](int id) {
+            float x = face.pts[2*id], y = face.pts[2*id+1];
+            TransformFilter::MapPointForward(framing, aspect, x, y);
+            return gpupixel::Vector2(x*aspect, y);
+        };
+        const auto left = point(234), right = point(454), top = point(10), chin = point(152);
+        const float w = std::hypot(right.x-left.x, right.y-left.y);
+        const float h = std::hypot(chin.x-top.x, chin.y-top.y);
+        if (w > 0.01f && h > 0.75f*w && h < 3.f*w) {
+            cx = (left.x+right.x+top.x+chin.x)*0.25f/aspect;
+            cy = (left.y+right.y+top.y+chin.y)*0.25f;
+            ax = (right.x-left.x)/w;
+            ay = (right.y-left.y)/w;
+            iw = 1.85f/w;
+            ih = 1.65f/h;
+        }
+    }
+    // Raw textures have no crop, rotation or mirror baked in. Invert the
+    // current canvas basis, so reframing doesn't cause a shifted double edge.
+    const chroma::Preview view(framing, width_, height_, 0, width_, false);
+    const float det = view.ax*view.by - view.ay*view.bx;
+    gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
+        filter_->SetInputFramebuffer(prior->GetFramebuffer(), gpupixel::NoRotation, 3);
+        auto* prog = filter_->GetGlProgram();
+        if (!prog || !key) return;
+        prog->SetUniformValue("faceOval", cx, cy, iw, ih);
+        prog->SetUniformValue("faceAxis", gpupixel::Vector2(ax,ay));
+        if (history && std::fabs(det) > 1e-8f) {
+            prog->SetUniformValue("prevX", view.by/det, -view.bx/det,
+                                  (view.y0*view.bx-view.x0*view.by)/det, 1.f);
+            prog->SetUniformValue("prevY", -view.ay/det, view.ax/det,
+                                  (view.x0*view.ay-view.y0*view.ax)/det, previousBgra_ ? 1.f : 0.f);
+        } else {
+            prog->SetUniformValue("prevX", 0.f, 0.f, 0.f, 0.f);
+        }
+    });
+    if (!bypass) previousBgra_ = framing.swapRB;
 }
 
 void ChromaKeyFilter::RenderBackgroundInput() {

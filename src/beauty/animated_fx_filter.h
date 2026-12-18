@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "beauty/sticker_fit.h"
 #include "beauty/transform_filter.h"
 #include "face/face_tracker.h"
 
@@ -64,8 +65,9 @@ struct AnimatedFxParams {
 
     // Face-anchored transparent PNG sticker
     float stickerScale = 1.0f;    // 0.4 .. 2.2
-    float stickerOffsetY = 0.0f;  // -0.5 .. +0.5 (in face heights)
+    float stickerOffsetY = 0.0f;  // -0.5 .. +0.5 (positive toward chin)
     bool stickerEnabled = false;
+    bool legacyPlacement = false; // existing scene adjusted on the original canvas
 };
 
 class AnimatedFxFilter {
@@ -95,6 +97,12 @@ public:
     void RenderStickerInput();
 
 private:
+    struct StickerPlacement {
+        float cx = 0, cy = 0, hx = 0, hy = 0, angle = 0;
+    };
+    bool PlaceSticker(const FaceLandmarks& lm, const TransformParams& xf,
+                      const AnimatedFxParams& p, StickerPlacement& out);
+
     std::shared_ptr<gpupixel::Filter> filter_;
     std::shared_ptr<gpupixel::SourceImage> stickerSource_;
     std::shared_ptr<gpupixel::SourceImage> dummySource_;
@@ -103,7 +111,10 @@ private:
     int height_ = 1080;
     int stickerW_ = 1;
     int stickerH_ = 1;
-    int stickerAnchorMode_ = 0;  // 0=HeadTop, 1=EyeBridge (墨镜/眼角), 2=Cheeks (腮红/脸颊)
+    int stickerTrimX_ = 0, stickerTrimY_ = 0;
+    const sticker_fit::Fit* stickerFit_ = nullptr;
+    sticker_fit::Anchor legacyAnchor_ = sticker_fit::Anchor::Band;
+    float lastSpan_ = 0.0f;  // only damp subpixel size noise; never delay the pivot
     std::string loadedPath_;
     bool stickerLoaded_ = false;
     bool wasActive_ = true;

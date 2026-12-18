@@ -26,7 +26,9 @@ struct FaceLandmarks {
     bool valid = false;     // landmarks from the most recent detection window
     float weight = 0.0f;    // smoothed 0..1 gate for all face-driven effects
     float yawFactor = 1.0f; // 1.0 = frontal, fades toward 0 on extreme side profile
-    uint64_t seq = 0;       // frame sequence the last result came from
+    uint64_t seq = 0;       // original frame sequence, unchanged through a detector miss
+    double sourceMs = 0;    // original steady_clock timestamp, not inference completion
+    bool held = false;      // confirmed detection miss, NOT a worker timeout
 };
 
 class FaceTracker {
@@ -40,7 +42,12 @@ public:
 
     // Copies a native-resolution BGRA crop when locked, otherwise the full frame.
     // The newest submission replaces any pending one; use increasing seq values.
-    void Submit(const uint8_t* bgra, int width, int height, int stride, uint64_t seq);
+    // sourceMs is the capture callback's steady_clock time in milliseconds (0 = now).
+    void Submit(const uint8_t* bgra, int width, int height, int stride, uint64_t seq,
+                double sourceMs = 0);
+
+    // On source changes, discard even same-size pending/in-flight crops and tracks.
+    void ResetTemporal();
 
     // Returns an invalid snapshot on expiry or a change in frame dimensions.
     FaceLandmarks Latest() const;
@@ -48,6 +55,12 @@ public:
     // Waits up to maxWaitMs for processing through targetSeq. A timeout or a
     // brief miss can return an older, still-fresh snapshot with its original seq.
     FaceLandmarks WaitLatest(uint64_t targetSeq, int maxWaitMs) const;
+
+    // Prefer current results; only reuse unconfirmed history younger than 80 ms.
+    // For older landmarks allow the existing fade only on a fresh, confirmed
+    // miss on the target frame. totalWaitMs includes firstWaitMs.
+    FaceLandmarks WaitLatestSmooth(uint64_t targetSeq, int firstWaitMs = 4,
+                                   int totalWaitMs = 14) const;
 
     // Blocks until the worker finished everything submitted so far (tests).
     void WaitIdle();

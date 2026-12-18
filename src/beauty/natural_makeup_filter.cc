@@ -49,17 +49,18 @@ const char* BlushStyleNameZh(int index) {
     return kNames[index];
 }
 
-const LipShade& GetEyeshadowShade(int index) {
-    static const LipShade kShades[kEyeshadowShadeCount] = {
-        {"大地奶咖", 0.52f, 0.45f, 0.415f},
-        {"纯欲蜜桃", 0.86f, 0.55f, 0.50f},
-        {"玫瑰碎金", 0.78f, 0.45f, 0.49f},
-        {"元气日常", 0.69f, 0.51f, 0.465f},
-        {"温柔芋紫", 0.64f, 0.48f, 0.66f},
-        {"轻甜烟熏", 0.40f, 0.33f, 0.38f},
+// Card name and lid powder colour. The rest of each look is in kEyeRecipes.
+const LipShade& GetEyeStyle(int index) {
+    static const LipShade kStyles[kEyeStyleCount] = {
+        {"清透浅棕", 0.52f, 0.37f, 0.31f},
+        {"星光深邃", 0.37f, 0.25f, 0.21f},
+        {"灵动猫眼", 0.48f, 0.43f, 0.42f},
+        {"暖阳元气", 0.93f, 0.55f, 0.44f},
+        {"柔雾丁香", 0.60f, 0.46f, 0.66f},
+        {"微醺红棕", 0.68f, 0.33f, 0.29f},
     };
-    if (index < 0 || index >= kEyeshadowShadeCount) return kShades[0];
-    return kShades[index];
+    if (index < 0 || index >= kEyeStyleCount) return kStyles[0];
+    return kStyles[index];
 }
 
 const LipShade& GetBrowColor(int index) {
@@ -467,7 +468,7 @@ struct NaturalMakeupFilter::Materials {
         for (int i = 0; i < 2; ++i) {
             Point offset{};
             float blink = 0;
-            if ((p.eyeshadow > 0.001f || p.eyelashes > 0.001f || p.eyeliner > 0.001f) && raw.valid && raw.yawFactor > 0.65f)
+            if (p.eyeMakeup > 0.001f && raw.valid && raw.yawFactor > 0.65f)
                 offset = motion[i].Follow(input,raw,kEyes[i],blink,tiles[2+i].blinking);
             else motion[i].Reset();
             BuildEye(tiles[2+i],f,kEyes[i],p,offset,blink);
@@ -547,7 +548,7 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
                                  const FaceLandmarks& raw, bool bypass) {
     if (!filter_) return;
     const bool want = p.lipstick > 0.001f || p.blusher > 0.001f || p.contour > 0.001f ||
-                      p.eyeshadow > 0.001f || p.eyelashes > 0.001f || p.eyeliner > 0.001f || p.aegyoSal > 0.001f ||
+                      p.eyeMakeup > 0.001f || p.aegyoSal > 0.001f ||
                       p.contactLens > 0.001f || p.brightEye > 0.001f || p.whitenTeeth > 0.001f ||
                       p.darkCircle > 0.001f || p.nasolabial > 0.001f || p.eyebrow > 0.001f;
     const float aspect = float(width_) / float(height_);
@@ -567,7 +568,7 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
         if (on) on = materials_->Prepare(face,p,open,input,raw);
     }
     // Split preview renders a second bypass pass for the same camera frame.
-    if (!bypass && (!on || (p.eyeshadow <= 0.001f && p.eyelashes <= 0.001f && p.eyeliner <= 0.001f))) ResetEyeMotion();
+    if (!bypass && (!on || p.eyeMakeup <= 0.001f)) ResetEyeMotion();
     if (!on && !wasActive_) return;
     wasActive_ = on;
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
@@ -593,14 +594,15 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
         pigment("lip",GetLipShade(p.lipShade),p.lipstick);
         pigment("blush",blushes[style],p.blusher);
         pigment("brow",GetBrowColor(p.browColor),p.eyebrow);
-        pigment("shadow",GetEyeshadowShade(p.eyeshadowShade),p.eyeshadow);
+        // Coverage already carries the staged strength of every eye layer.
+        pigment("shadow",GetEyeStyle(p.eyeStyle),p.eyeMakeup > 0.001f ? 1.0f : 0.0f);
         pigment("lens",GetContactShade(p.contactShade),p.contactLens);
         prog->SetUniformValue("lipFinish",p.lipFinish);
         prog->SetUniformValue("teeth",p.whitenTeeth*open);
         prog->SetUniformValue("contour",p.contour);
         prog->SetUniformValue("noseFlush",style == 1 ? 1.0f : 0.0f);
-        prog->SetUniformValue("inkScale",std::max(0.001f,std::max(p.eyelashes,p.eyeliner)));
-        prog->SetUniformValue("brownLiner",p.eyelinerColor == 1 ? 1.0f : 0.0f);
+        prog->SetUniformValue("inkScale",std::max(0.05f,p.eyeMakeup));
+        prog->SetUniformValue("brownLiner",EyeRecipeFor(p.eyeStyle).brown);
         prog->SetUniformValue("brightEye",p.brightEye);
         prog->SetUniformValue("darkCircle",p.darkCircle);
         prog->SetUniformValue("nasolabial",p.nasolabial);

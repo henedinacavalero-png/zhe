@@ -4,7 +4,7 @@
 // Supports two selectable local ONNX engines (zero internet):
 //   - FastMediaPipe (0): MediaPipe Selfie Segmentation Landscape (256x144,
 //     ~2.5 ms CPU) + motion-adaptive temporal EMA smoothing.
-//   - RvmHairHd (1): Robust Video Matting MobileNetV3 (512x288 Guided Filter
+//   - RvmHairHd (1): Robust Video Matting MobileNetV3 (448x252 Guided Filter
 //     output with 4-layer recurrent temporal states r1..r4) for razor-sharp
 //     hair strands, thin glasses rims & zero flicker during motion.
 // ------------------------------------------------------------------
@@ -29,7 +29,11 @@ struct PortraitMask {
     int height = 0;
     std::vector<uint8_t> rgba;  // width * height * 4 (R=G=B=alpha 0..255, A=255)
     bool valid = false;
-    uint64_t seq = 0;
+    uint64_t seq = 0;         // original input frame; NEVER increment for canvas rewarps
+    double sourceMs = 0;      // steady_clock milliseconds at capture (or submission)
+    uint64_t generation = 0;  // source / mode / model epoch
+    MatteEngine engine = MatteEngine::FastMediaPipe;
+    uint64_t uploadSeq = 0;   // optional independent texture revision set by the renderer
 
     // The model always sees the complete camera frame, so the published matte is
     // in RAW-frame space. fit* is the letterbox rect the model saw (uv) and
@@ -65,18 +69,22 @@ public:
     // Recent smoothed inference duration in milliseconds (for UI telemetry).
     float RecentMs() const;
 
-    // Resets temporal EMA & RVM recurrent states (camera switch / mode change).
+    // Invalidate published and in-flight work immediately on camera/mode changes.
+    // The worker resets EMA & recurrent states before the next inference.
     void ResetTemporal();
 
-    // Downscales one BGRA frame with TransformFilter UV parity and wakes worker.
+    // sourceMs is the capture callback's steady_clock time in milliseconds (0 = now).
     void Submit(const uint8_t* bgra, int width, int height, int stride, uint64_t seq,
-                const TransformParams& xf);
+                const TransformParams& xf, double sourceMs = 0);
 
-    // Non-blocking latest smoothed matte.
+    // Non-blocking snapshots. Use LatestFresh for live asynchronous protection;
+    // Latest does not expire so offline callers can inspect a completed inference.
     PortraitMask Latest() const;
+    PortraitMask LatestFresh(int maxAgeMs) const;
 
-    // Bounded wait for matte >= targetSeq.
-    PortraitMask WaitLatest(uint64_t targetSeq, int maxWaitMs) const;
+    // Wait up to maxWaitMs for targetSeq, then return only a fresh result if
+    // maxAgeMs > 0. A reused result always retains its actual seq/sourceMs.
+    PortraitMask WaitLatest(uint64_t targetSeq, int maxWaitMs, int maxAgeMs = 0) const;
 
     // Blocks until any pending submission is processed (for deterministic tests).
     void WaitIdle();

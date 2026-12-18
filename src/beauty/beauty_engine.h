@@ -76,11 +76,8 @@ struct BeautyParams {
     float blusher = 0.0f;     // 腮红 0..10
     int blusherStyle = 0;     // 腮红风格 0..3 (见 BlushStyleNameZh)
     float contour = 0.0f;     // 立体修容与鼻影高光 0..10
-    float eyeshadow = 0.0f;   // 双层渐变眼影 0..10
-    int eyeshadowColor = 0;   // 眼影色系 0..5 (见 GetEyeshadowShade)
-    float eyelashes = 0.0f;   // 上下睫毛 0..10
-    float eyeliner = 0.0f;    // 精准上眼线 0..10
-    int eyelinerColor = 0;    // 眼线色 0=自然黑 / 1=柔雾棕
+    float eyeMakeup = 0.0f;   // 一体眼妆强度 0..10（眼影、眼线、睫毛按风格同步递进）
+    int eyeStyle = 0;         // 眼妆风格 0..5 (见 GetEyeStyle)
     float aegyoSal = 0.0f;    // 立体卧蚕 0..10
     float contactLens = 0.0f; // 自然美瞳 0..10
     int contactShade = 0;     // 瞳色 0..3 (见 GetContactShade)
@@ -139,6 +136,7 @@ struct BeautyParams {
     bool exprWink = false;       // 眨眼触发眼角星芒
     bool exprBrow = false;       // 挑眉触发头顶星环
     std::string stickerPath;     // 面部跟随透明 PNG 贴纸路径
+    bool stickerLegacyPlacement = false; // 已经手调过的旧贴纸沿用原坐标
     float stickerScale = 1.0f;   // 贴纸缩放 0.4..2.2
     float stickerOffsetY = 0.0f; // 贴纸纵向偏移 -0.5..+0.5
 
@@ -163,11 +161,14 @@ struct BeautyParams {
     // Smart Matting pass (ChromaKeyFilter): AI Portrait Matting + Green/Blue Screen.
     bool chromaEnabled = false;
     int chromaKeyMode = 0;           // 0 = AI 前景抠图（无绿幕）, 1 = 绿/蓝幕抠图
-    int chromaAiModel = 0;           // 0 = 流畅模式(MediaPipe 256x144), 1 = 发丝高清(RVM 时序)
     float chromaKeyR = 0.13f;        // 0..1 幕布背景色（默认标准绿幕）
     float chromaKeyG = 0.70f;
     float chromaKeyB = 0.30f;
-    float chromaSimilarity = 4.0f;   // 相似度 / 前景阈值 0..10
+    bool chromaProtectPerson = true;  // 绿/蓝幕：用轻量分割保护人物内部
+    float chromaKeySimilarity = 4.0f;
+    float chromaKeySmoothness = 2.5f;
+    float chromaKeySpill = 5.0f;
+    float chromaSimilarity = 4.0f;   // AI 前景阈值（保留旧键名） 0..10
     float chromaSmoothness = 2.5f;   // 边缘平滑 / 羽化 0..10
     float chromaSpill = 5.0f;        // 去绿边 / 边缘去白边 0..10
     float chromaBgBlur = 6.0f;       // 背景虚化强度 0..10（背景虚化模式）
@@ -216,7 +217,14 @@ public:
     }
     float SculptShiftPx() const { return warp_.MaxShiftPx(); }
 
-    // Portrait alpha matte from PersonSegmenter (used when chromaKeyMode == 0).
+    // Fixed green/blue screen edge treatment (0..1), picked on real footage.
+    static constexpr float kScreenEdgeSmoothness = 0.6f;
+    static constexpr float kScreenEdgeSpill = 0.7f;
+    static TransformParams Framing(const BeautyParams& params);
+    // Actual 4:3 window used by the last frame, before output rotation.
+    int Crop43Origin() const { return lastCrop43X0_; }
+    // Full portrait matte or optional protection for chroma key.
+    void ResetChromaHistory() { chroma_.ResetHistory(); }
     void SetPortraitMask(const PortraitMask& mask) { portraitMask_ = mask; }
 
     struct FrameLightDiag {

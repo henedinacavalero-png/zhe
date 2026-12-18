@@ -6,7 +6,10 @@
 #include <softcam/softcam.h>
 
 #include "log.h"
-#include "precise_sleep.h"
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 #include <intrin.h>
 #include <tmmintrin.h>
@@ -14,7 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
-#include <cstdio>
+#include <exception>
 #include <cstdlib>
 #include <cstring>
 
@@ -32,7 +35,8 @@ bool CpuHasSsse3() {
 // RGBA (4 B/px) -> packed BGR (3 B/px).
 // Uses SSSE3 `_mm_shuffle_epi8` (16 bytes -> 12 packed BGR bytes in one
 // instruction) when available (~0.4 ms at 1080p), with a clean 32-bit fallback.
-void RgbaToBgr(const uint8_t* __restrict src, uint8_t* __restrict dst, int width, int height) {
+void RgbaToBgr(const uint8_t* __restrict src, uint8_t* __restrict dst, int width, int height,
+               int dstWidth) {
     const bool useSsse3 = CpuHasSsse3();
     // Shuffle mask: 4 RGBA pixels -> 12 packed BGR bytes in lanes 0..11.
     const __m128i kShuf =
@@ -40,7 +44,7 @@ void RgbaToBgr(const uint8_t* __restrict src, uint8_t* __restrict dst, int width
 
     for (int y = 0; y < height; ++y) {
         const uint8_t* s = src + (size_t)y * width * 4;
-        uint8_t* d = dst + (size_t)y * width * 3;
+        uint8_t* d = dst + (size_t)y * dstWidth * 3;
         int x = 0;
         if (useSsse3) {
             // Stop 4 pixels early so the 16-byte unaligned store never overruns row end.
@@ -104,8 +108,13 @@ struct StreamFit {
     std::vector<Tap> xs, ys;
 
     void Convert(const uint8_t* rgba, int w, int h, std::vector<uint8_t>& bgr, int dw, int dh) {
-        if (w == dw && h == dh) {
-            RgbaToBgr(rgba, bgr.data(), w, h);
+        // A 4:3 scene in a 16:9 stream often only needs padding (e.g.
+        // 1440x1080 in 1920x1080). Avoid identity bilinear interpolation.
+        if ((w == dw && h <= dh) || (h == dh && w <= dw)) {
+            if ((w != dw || h != dh) && (w != srcW || h != srcH))
+                std::fill(bgr.begin(), bgr.end(), uint8_t(0));
+            const size_t offset = size_t((dh - h) / 2) * dw + (dw - w) / 2;
+            RgbaToBgr(rgba, bgr.data() + offset * 3, w, h, dw);
             srcW = w; srcH = h;
             return;
         }
@@ -118,7 +127,7 @@ struct StreamFit {
             top = (dh - fh) / 2;
             BuildAxis(xs, w, fw);
             BuildAxis(ys, h, fh);
-            std::fill(bgr.begin(), bgr.end(), 0);  // clear newly exposed bars once
+            std::fill(bgr.begin(), bgr.end(), uint8_t(0));  // clear newly exposed bars once
         }
         for (size_t y = 0; y < ys.size(); ++y) {
             const Tap ty = ys[y];
@@ -138,7 +147,7 @@ struct StreamFit {
 };
 
 bool TraceEnabled() {
-    static const bool on = std::getenv("SOFTCAM_TRACE") != nullptr;
+    static const bool on = GetEnvironmentVariableW(L"SOFTCAM_TRACE", nullptr, 0) != 0;
     return on;
 }
 
@@ -149,138 +158,214 @@ SoftcamSink::~SoftcamSink() {
 }
 
 bool SoftcamSink::Start(int width, int height, int targetFps, std::string& error) {
-    if (running_.load()) return true;
-
-    if ((width % 4) != 0 || (height % 4) != 0) {
-        error = "softcam requires width/height to be multiples of 4";
+    std::lock_guard<std::mutex> lifetime(lifecycle_);
+    if (running_) return true;
+    if (width < 1 || height < 1 || width > 16384 || height > 16384 ||
+        width % 4 || height % 4) {
+        error = "softcam requires dimensions 4..16384, multiples of 4";
         return false;
     }
-
-    width_ = width;
-    height_ = height;
-    targetFps_ = (targetFps > 0) ? targetFps : 30;
-    intervalMs_ = 1000 / targetFps_;
-
-    // framerate 0 => softcam does no internal pacing; we throttle ourselves
-    camera_ = scCreateCamera(width_, height_, 0.0f);
-    if (!camera_) {
-        error = "scCreateCamera failed (another Softcam sender may already be running)";
+    wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!wake_) {
+        error = "cannot create softcam wake event";
         return false;
     }
-
-    // The producer slot holds RGBA (a plain memcpy from the engine output), the
-    // channel swap happens on the sender thread so it never lands on the render
-    // loop.
-    slot_.assign((size_t)width_ * height_ * 4, 0);
-    sendRgba_.assign((size_t)width_ * height_ * 4, 0);
-    sendBuf_.assign((size_t)width_ * height_ * 3, 0);
-    hasNew_ = false;
-    running_.store(true);
-    thread_ = std::thread(&SoftcamSink::ThreadMain, this);
+    timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                   TIMER_ALL_ACCESS);
+    if (!timer_) timer_ = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    // Zero disables library pacing. The worker imposes a deadline ONLY on repeats.
+    if (!probeSend_) {
+        camera_ = scCreateCamera(width, height, 0.0f);
+        if (!camera_) {
+            CloseHandles();
+            error = "scCreateCamera failed (another Softcam sender may already be running)";
+            return false;
+        }
+    }
+    try {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const size_t pixels = size_t(width) * height;
+        slot_.resize(pixels * 4);
+        sendRgba_.resize(pixels * 4);
+        sendBuf_.resize(pixels * 3);
+        history_.reserve(kHistory);
+        width_ = width;
+        height_ = height;
+        targetFps_ = targetFps > 0 ? targetFps : 30;
+        hasNew_ = false;
+        // Worker must acquire mutex_ before checking running_. Publish only after
+        // successful thread creation; concurrent Push cannot see partial setup.
+        thread_ = std::thread(&SoftcamSink::ThreadMain, this);
+        stats_ = {};
+        history_.clear();
+        running_ = true;
+    } catch (const std::exception& e) {
+        CloseHandles();
+        error = e.what();
+        return false;
+    }
     return true;
 }
 
-void SoftcamSink::Stop() {
-    if (!running_.exchange(false)) return;
-    cv_.notify_all();
-    if (thread_.joinable()) thread_.join();
-    if (camera_) {
-        scDeleteCamera(camera_);
-        camera_ = nullptr;
-    }
+void SoftcamSink::CloseHandles() {
+    if (camera_) scDeleteCamera(camera_);
+    if (timer_) CloseHandle(timer_);
+    if (wake_) CloseHandle(wake_);
+    camera_ = timer_ = wake_ = nullptr;
 }
 
-void SoftcamSink::Push(const uint8_t* rgba, int width, int height) {
-    if (!running_.load() || !rgba) return;
-    if (width <= 0 || height <= 0) return;
+void SoftcamSink::Stop() {
+    std::lock_guard<std::mutex> lifetime(lifecycle_);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!running_.exchange(false)) return;
+        if (hasNew_) ++stats_.cancelled;
+        hasNew_ = false;
+        SetEvent(wake_);
+    }
+    thread_.join();
+    CloseHandles();
+}
 
+void SoftcamSink::Push(const uint8_t* rgba, int width, int height, int64_t captureTickMs,
+                       uint64_t frameSeq) {
+    if (!rgba || width < 1 || height < 1 || width > 16384 || height > 16384) return;
     std::lock_guard<std::mutex> lock(mutex_);
-    if (hasNew_) ++stats_.dropped;  // previous frame never got sent
-
-    // Engine output is tightly packed RGBA, so this is one linear copy: the
-    // per-pixel work moved to ThreadMain (see SoftcamSink::ThreadMain).
-    slotW_ = width;
-    slotH_ = height;
-    slot_.resize((size_t)width * height * 4);
+    if (!running_) return;
+    slot_.resize(size_t(width) * height * 4);
     std::memcpy(slot_.data(), rgba, slot_.size());
-    hasNew_ = true;
+    if (hasNew_) ++stats_.dropped;
     ++stats_.pushed;
-    cv_.notify_one();
+    slotInfo_ = {width, height, captureTickMs, frameSeq ? frameSeq : stats_.pushed, Clock::now()};
+    // SetEvent is sticky across the unlock -> wait transition, and coalesces
+    // bursts. Keep the handle protected until the signal has been delivered.
+    if (!hasNew_) SetEvent(wake_);
+    hasNew_ = true;
 }
 
 bool SoftcamSink::IsConnected() const {
-    return camera_ ? scIsConnected(camera_) : false;
+    std::lock_guard<std::mutex> lifetime(lifecycle_);
+    return camera_ && scIsConnected(camera_);
+}
+
+SoftcamStats SoftcamSink::Stats(bool percentiles) const {
+    SoftcamStats snapshot;
+    std::vector<Timing> samples;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        snapshot = stats_;
+        if (!percentiles || history_.empty()) return snapshot;
+        samples = history_;
+    }
+    std::vector<double> values;
+    values.reserve(samples.size());
+    auto ranks = [&](double Timing::*field, double& p50, double& p95) {
+        values.clear();
+        for (const Timing& item : samples) if (item.*field >= 0) values.push_back(item.*field);
+        if (values.empty()) return;
+        std::sort(values.begin(), values.end());
+        p50 = values[(values.size() - 1) / 2];
+        p95 = values[(values.size() * 95 - 1) / 100];
+    };
+    ranks(&Timing::queue, snapshot.queueP50Ms, snapshot.queueP95Ms);
+    ranks(&Timing::convert, snapshot.convertP50Ms, snapshot.convertP95Ms);
+    ranks(&Timing::capture, snapshot.captureP50Ms, snapshot.captureP95Ms);
+    ranks(&Timing::send, snapshot.sendP50Ms, snapshot.sendP95Ms);
+    return snapshot;
 }
 
 void SoftcamSink::ThreadMain() {
-    // Timer driven on purpose: the camera can deliver frames in bursts (this
-    // HP camera hands over ~15 frames every ~500 ms). Sending only when a new
-    // frame arrives made the virtual camera freeze between bursts, and a
-    // depth-1 slot then threw away 14 of every 15 frames. Sending the newest
-    // buffer at a fixed cadence keeps the client smooth and keeps the freshest
-    // content, at the cost of repeating a frame while the source is idle.
-    auto next = std::chrono::steady_clock::now();
-    double convMs = 0.0, sendMs = 0.0, maxGap = 0.0;
-    int repeatCount = 0;
-    auto lastSendAt = std::chrono::steady_clock::now();
-    int traceFrames = 0;
-    auto traceStart = std::chrono::steady_clock::now();
-
+    using namespace std::chrono;
+    const auto ms = [](Clock::duration d) { return duration<double, std::milli>(d).count(); };
+    const auto period = duration_cast<Clock::duration>(duration<double>(1.0 / targetFps_));
+    // One grace per fresh frame; no grace accumulation while idle. Keep the
+    // exact fractional period (e.g. 33.333ms) instead of flooring to 33ms.
+    // Some 30 Hz UVC sources alternate 16/49 ms. Allow that jitter before
+    // the first repeat, without delaying a single fresh frame.
+    const auto grace = std::min(period * 3 / 5, duration_cast<Clock::duration>(milliseconds(22)));
+    const int width = width_, height = height_;
+    HANDLE handles[] = {wake_, timer_};
     StreamFit fit;
-    int frameW = 0, frameH = 0;
-    while (running_.load()) {
+    FrameInfo frame{};
+    Clock::time_point nextRepeat{}, previous{};
+    bool primed = false;
+    for (;;) {
         bool fresh = false;
+        bool wait = false;
         {
-            std::unique_lock<std::mutex> lock(mutex_);
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!running_) break;
             if (hasNew_) {
                 sendRgba_.swap(slot_);
-                frameW = slotW_;
-                frameH = slotH_;
+                frame = slotInfo_;
                 hasNew_ = false;
                 fresh = true;
+            } else {
+                // Decide whether a repeat is due in the same critical section
+                // as the empty-slot check, even if preempted before waiting.
+                wait = !primed || Clock::now() < nextRepeat;
             }
         }
-
-        const auto now = std::chrono::steady_clock::now();
-        if (now < next) {
-            // std::this_thread::sleep_until rounds up to the system tick, which
-            // spaced frames up to 46 ms apart; the consumer renders that as a
-            // freeze. The high-resolution timer keeps the cadence at ~33 ms.
-            precise::SleepUntil(next);
+        if (wait) {
+            if (!primed) {
+                WaitForSingleObject(wake_, INFINITE);  // never publish uninitialized pixels
+                continue;
+            }
+            const auto left = nextRepeat - Clock::now();
+            if (left > Clock::duration::zero()) {
+                LARGE_INTEGER due;
+                due.QuadPart = -std::max<LONGLONG>(1, duration_cast<nanoseconds>(left).count() / 100);
+                if (timer_ && SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) {
+                    WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+                } else {
+                    WaitForSingleObject(wake_, DWORD(std::ceil(ms(left))));
+                }
+            }
+            continue;  // both wakes recheck Stop and take the newest slot first
         }
-        next += std::chrono::milliseconds(intervalMs_);
-        if (next < std::chrono::steady_clock::now()) {
-            next = std::chrono::steady_clock::now();  // fell behind, resync
+
+        const auto begin = Clock::now();
+        if (fresh) fit.Convert(sendRgba_.data(), frame.width, frame.height, sendBuf_, width, height);
+        const int64_t tick = int64_t(GetTickCount64());
+        const auto sending = Clock::now();
+        if (probeSend_) probeSend_(context_, sendBuf_.data());
+        else scSendFrame(camera_, sendBuf_.data());
+        const auto done = Clock::now();
+        const double gap = primed ? ms(sending - previous) : 0;
+        previous = sending;
+        primed = true;
+        nextRepeat = fresh ? sending + period + grace : nextRepeat + period;
+        if (nextRepeat <= done) nextRepeat = done + period;  // don't catch up in a burst
+
+        bool trace = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++stats_.sent;
+            stats_.gapMs = gap;
+            stats_.maxGapMs = std::max(stats_.maxGapMs, gap);
+            stats_.sendMs = ms(done - sending);
+            if (fresh) {
+                stats_.lastSeq = frame.seq;
+                stats_.queueMs = ms(sending - frame.queued);
+                stats_.convertMs = ms(sending - begin);
+                stats_.captureToSendMs = (frame.captureTickMs > 0 && tick >= frame.captureTickMs)
+                    ? double(tick - frame.captureTickMs) : -1;
+                const Timing timing{stats_.queueMs, stats_.convertMs, stats_.captureToSendMs, stats_.sendMs};
+                if (history_.size() < kHistory) history_.push_back(timing);
+                else history_[stats_.fresh % kHistory] = timing;
+                ++stats_.fresh;
+            } else {
+                ++stats_.repeated;
+            }
+            trace = TraceEnabled() && stats_.sent % 30 == 0;
         }
-
-        const auto t0 = std::chrono::steady_clock::now();
-        if (fresh) fit.Convert(sendRgba_.data(), frameW, frameH, sendBuf_, width_, height_);
-        const auto t1 = std::chrono::steady_clock::now();
-        scSendFrame(camera_, sendBuf_.data());
-        const auto t2 = std::chrono::steady_clock::now();
-
-        convMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
-        sendMs += std::chrono::duration<double, std::milli>(t2 - t1).count();
-        ++stats_.sent;
-        if (!fresh) ++repeatCount;  // same pixels as the previous send
-        if (traceFrames > 0) {
-            const double gap =
-                std::chrono::duration<double, std::milli>(t1 - lastSendAt).count();
-            if (gap > maxGap) maxGap = gap;
-        }
-        lastSendAt = t1;
-
-        if (TraceEnabled() && ++traceFrames >= 30) {
-            const double span =
-                std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - traceStart).count();
-            Logf("[PUSH] fps=%.1f conv=%.1fms send=%.1fms repeats=%d gapMax=%.0fms",
-                 30000.0 / span, convMs / 30.0, sendMs / 30.0, repeatCount, maxGap);
-            traceFrames = 0;
-            repeatCount = 0;
-            maxGap = 0.0;
-            convMs = sendMs = 0.0;
-            traceStart = std::chrono::steady_clock::now();
+        if (trace) {
+            const auto s = Stats(true);
+            Logf("[PUSH] fresh=%llu repeat=%llu overwritten=%llu seq=%llu queue=%.2f/%.2fms "
+                 "capture=%.1f/%.1fms convert=%.2f/%.2fms send=%.2f/%.2fms maxGap=%.2fms",
+                 s.fresh, s.repeated, s.dropped, s.lastSeq, s.queueP50Ms, s.queueP95Ms,
+                 s.captureP50Ms, s.captureP95Ms, s.convertP50Ms, s.convertP95Ms,
+                 s.sendP50Ms, s.sendP95Ms, s.maxGapMs);
         }
     }
 }

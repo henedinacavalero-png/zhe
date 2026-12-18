@@ -263,11 +263,8 @@ void ApplyPreset(Preset p, BeautyParams& params) {
         params.blusher = 0.0f;
         params.blusherStyle = 0;
         params.contour = 0.0f;
-        params.eyelashes = 0.0f;
-        params.eyeshadow = 0.0f;
-        params.eyeshadowColor = 0;
-        params.eyeliner = 0.0f;
-        params.eyelinerColor = 0;
+        params.eyeMakeup = 0.0f;
+        params.eyeStyle = 0;
         params.aegyoSal = 0.0f;
         params.contactLens = 0.0f;
         params.contactShade = 0;
@@ -380,14 +377,22 @@ const char* MakeupPresetNameZh(int index) {
     return kNames[index];
 }
 
-// Older scenes drove the fibres from the combined shadow and liner gain.
-// Invert MapFace once when importing them. An explicit zero is never migrated.
-static float LegacyLashes(const BeautyParams& p) {
-    constexpr float gain[kEyeshadowShadeCount] = {0.85f,0.74f,0.85f,0.81f,0.88f,0.94f};
-    const int shade = std::clamp(p.eyeshadowColor,0,kEyeshadowShadeCount-1);
-    const float shadow = 0.92f*gain[shade]*BeautyEngine::MapFace(p.eyeshadow);
-    const float ink = shadow+(1-shadow)*BeautyEngine::MapFace(p.eyeliner);
-    return 10.0f*std::pow(ink,1.25f);
+// Scenes saved before the integrated eye look had separate shadow, lash and
+// liner sliders. Pick the nearest look and keep the strongest layer's value.
+// When all of them were explicitly zero, the eye look stays off.
+static void MigrateLegacyEyes(const std::string& json, BeautyParams& p) {
+    float shadow = 0, lashes = -1, liner = 0;
+    int shade = 0;
+    const bool any = GetFloat(json, "eyeshadow", shadow) | GetFloat(json, "eyelashes", lashes) |
+                     GetFloat(json, "eyeliner", liner);
+    if (!any) return;
+    GetInt(json, "eyeshadow_color", shade);
+    // 奶咖 蜜桃 碎金 元气 芋紫 烟熏 -> 清透浅棕 暖阳元气 星光深邃 暖阳元气 柔雾丁香 星光深邃
+    constexpr int kNearest[] = {0,3,1,3,4,1};
+    p.eyeStyle = kNearest[std::clamp(shade,0,5)];
+    // A pronounced liner without much powder reads as a cat eye.
+    if (liner >= 5.0f && liner > shadow + 2.0f) p.eyeStyle = 2;
+    p.eyeMakeup = std::clamp((std::max)({shadow, lashes, liner}), 0.0f, 10.0f);
 }
 
 void ApplyMakeupPreset(int index, BeautyParams& p) {
@@ -396,8 +401,7 @@ void ApplyMakeupPreset(int index, BeautyParams& p) {
     p.lipstick = 0.0f; p.lipstickColor = 0; p.lipFinish = 0;
     p.blusher = 0.0f;  p.blusherStyle = 0;
     p.contour = 0.0f;
-    p.eyeshadow = 0.0f; p.eyeshadowColor = 0;
-    p.eyeliner = 0.0f;  p.eyelinerColor = 0;
+    p.eyeMakeup = 0.0f; p.eyeStyle = 0;
     p.aegyoSal = 0.0f;
     p.contactLens = 0.0f; p.contactShade = 0;
     p.eyebrow = 0.0f; p.browStyle = p.browColor = 0;
@@ -408,7 +412,7 @@ void ApplyMakeupPreset(int index, BeautyParams& p) {
             p.lipstick = 3.2f; p.lipstickColor = 0; p.lipFinish = 1;
             p.blusher = 2.4f;  p.blusherStyle = 0;
             p.contour = 2.0f;
-            p.eyeshadow = 1.8f; p.eyeshadowColor = 0;
+            p.eyeMakeup = 2.5f; p.eyeStyle = 0;
             p.aegyoSal = 2.8f;
             p.eyebrow = 2.5f;  p.browColor = 1;
             p.brightEye = 3.0f;
@@ -418,7 +422,7 @@ void ApplyMakeupPreset(int index, BeautyParams& p) {
             p.lipstick = 5.0f; p.lipstickColor = 2; p.lipFinish = 2;
             p.blusher = 4.6f;  p.blusherStyle = 1;
             p.contour = 2.5f;
-            p.eyeshadow = 4.2f; p.eyeshadowColor = 1;
+            p.eyeMakeup = 4.5f; p.eyeStyle = 5;
             p.aegyoSal = 4.8f;
             p.contactLens = 3.8f; p.contactShade = 0;
             p.eyebrow = 2.8f;  p.browColor = 2;
@@ -429,7 +433,7 @@ void ApplyMakeupPreset(int index, BeautyParams& p) {
             p.lipstick = 4.8f; p.lipstickColor = 6; p.lipFinish = 1;
             p.blusher = 3.8f;  p.blusherStyle = 0;
             p.contour = 4.0f;
-            p.eyeshadow = 3.6f; p.eyeshadowColor = 2;
+            p.eyeMakeup = 4.5f; p.eyeStyle = 3;
             p.aegyoSal = 3.8f;
             p.contactLens = 3.2f; p.contactShade = 3;
             p.eyebrow = 3.6f;  p.browColor = 0;
@@ -440,7 +444,7 @@ void ApplyMakeupPreset(int index, BeautyParams& p) {
             p.lipstick = 6.2f; p.lipstickColor = 3; p.lipFinish = 0;
             p.blusher = 3.5f;  p.blusherStyle = 3;
             p.contour = 5.2f;
-            p.eyeshadow = 4.2f; p.eyeshadowColor = 0;
+            p.eyeMakeup = 5.5f; p.eyeStyle = 2;
             p.aegyoSal = 2.2f;
             p.eyebrow = 4.8f;  p.browColor = 0;
             p.brightEye = 3.8f;
@@ -450,7 +454,7 @@ void ApplyMakeupPreset(int index, BeautyParams& p) {
             p.lipstick = 4.4f; p.lipstickColor = 4; p.lipFinish = 1;
             p.blusher = 4.0f;  p.blusherStyle = 2;
             p.contour = 3.4f;
-            p.eyeshadow = 3.8f; p.eyeshadowColor = 3;
+            p.eyeMakeup = 5.0f; p.eyeStyle = 0;
             p.aegyoSal = 3.4f;
             p.contactLens = 3.5f; p.contactShade = 0;
             p.eyebrow = 3.2f;  p.browColor = 2;
@@ -461,7 +465,7 @@ void ApplyMakeupPreset(int index, BeautyParams& p) {
             p.lipstick = 5.2f; p.lipstickColor = 7; p.lipFinish = 0;
             p.blusher = 3.2f;  p.blusherStyle = 3;
             p.contour = 5.8f;
-            p.eyeshadow = 4.8f; p.eyeshadowColor = 5;
+            p.eyeMakeup = 5.5f; p.eyeStyle = 4;
             p.aegyoSal = 2.0f;
             p.contactLens = 4.6f; p.contactShade = 1;
             p.eyebrow = 4.4f;  p.browColor = 0;
@@ -471,7 +475,6 @@ void ApplyMakeupPreset(int index, BeautyParams& p) {
         default:  // 0: 一键卸妆 (already cleared above)
             break;
     }
-    p.eyelashes = LegacyLashes(p);
 }
 
 Preset PresetFromKey(const std::string& key) {
@@ -516,11 +519,8 @@ void ApplyRecommendedBeauty(BeautyParams& params) {
     params.blusher = 0.0f;
     params.blusherStyle = 0;
     params.contour = 0.0f;
-    params.eyeshadow = 0.0f;
-    params.eyeshadowColor = 0;
-    params.eyelashes = 0.0f;
-    params.eyeliner = 0.0f;
-    params.eyelinerColor = 0;
+    params.eyeMakeup = 0.0f;
+    params.eyeStyle = 0;
     params.aegyoSal = 0.0f;
     params.contactLens = 0.0f;
     params.contactShade = 0;
@@ -569,7 +569,7 @@ void ApplyNaturalPortrait(BeautyParams& p) {
 
 Preset MatchPreset(const BeautyParams& params) {
     if (params.sculpt.smallFace > 0.0f || params.sculpt.carveFace > 0.0f ||
-        params.eyelashes > 0.0f || params.eyeliner > 0.0f)
+        params.eyeMakeup > 0.0f)
         return Preset::Custom;
     const Preset candidates[] = {Preset::Natural, Preset::Fresh, Preset::Backlight, Preset::Original};
     for (Preset p : candidates) {
@@ -591,8 +591,6 @@ Preset MatchPreset(const BeautyParams& params) {
             probe.lipstickColor == params.lipstickColor &&
             fabsf(probe.blusher - params.blusher) < 0.01f &&
             probe.blusherStyle == params.blusherStyle &&
-            fabsf(probe.eyeshadow - params.eyeshadow) < 0.01f &&
-            probe.eyeshadowColor == params.eyeshadowColor &&
             fabsf(probe.brightEye - params.brightEye) < 0.01f &&
             fabsf(probe.whitenTeeth - params.whitenTeeth) < 0.01f &&
             fabsf(probe.shadowLift - params.shadowLift) < 0.01f &&
@@ -641,11 +639,8 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     GetFloat(json, "blusher", cfg.beauty.blusher);
     GetInt(json, "blusher_style", cfg.beauty.blusherStyle);
     GetFloat(json, "contour", cfg.beauty.contour);
-    GetFloat(json, "eyeshadow", cfg.beauty.eyeshadow);
-    GetInt(json, "eyeshadow_color", cfg.beauty.eyeshadowColor);
-    const bool hasLashes = GetFloat(json, "eyelashes", cfg.beauty.eyelashes);
-    GetFloat(json, "eyeliner", cfg.beauty.eyeliner);
-    GetInt(json, "eyeliner_color", cfg.beauty.eyelinerColor);
+    if (!GetFloat(json, "eye_makeup", cfg.beauty.eyeMakeup)) MigrateLegacyEyes(json, cfg.beauty);
+    else GetInt(json, "eye_style", cfg.beauty.eyeStyle);
     GetFloat(json, "aegyo_sal", cfg.beauty.aegyoSal);
     GetFloat(json, "contact_lens", cfg.beauty.contactLens);
     GetInt(json, "contact_shade", cfg.beauty.contactShade);
@@ -712,6 +707,10 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     GetString(json, "sticker_path", cfg.beauty.stickerPath);
     GetFloat(json, "sticker_scale", cfg.beauty.stickerScale);
     GetFloat(json, "sticker_offset_y", cfg.beauty.stickerOffsetY);
+    if (!GetBool(json, "sticker_legacy_placement", cfg.beauty.stickerLegacyPlacement)) {
+        cfg.beauty.stickerLegacyPlacement = !cfg.beauty.stickerPath.empty() &&
+            (std::fabs(cfg.beauty.stickerScale-1) > 0.001f || std::fabs(cfg.beauty.stickerOffsetY) > 0.001f);
+    }
 
     // Overlay / PNG border & mask pass
     GetString(json, "overlay_path", cfg.beauty.overlayPath);
@@ -724,13 +723,21 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     // Smart Matting (AI Portrait Matting + Green/Blue Screen + Bokeh Blur)
     GetBool(json, "chroma_enabled", cfg.beauty.chromaEnabled);
     GetInt(json, "chroma_key_mode", cfg.beauty.chromaKeyMode);
-    GetInt(json, "chroma_ai_model", cfg.beauty.chromaAiModel);
     GetFloat(json, "chroma_key_r", cfg.beauty.chromaKeyR);
     GetFloat(json, "chroma_key_g", cfg.beauty.chromaKeyG);
     GetFloat(json, "chroma_key_b", cfg.beauty.chromaKeyB);
     GetFloat(json, "chroma_similarity", cfg.beauty.chromaSimilarity);
     GetFloat(json, "chroma_smoothness", cfg.beauty.chromaSmoothness);
     GetFloat(json, "chroma_spill", cfg.beauty.chromaSpill);
+    // Prior releases shared all three adjustments between both modes.
+    if (!GetBool(json, "chroma_protect_person", cfg.beauty.chromaProtectPerson))
+        cfg.beauty.chromaProtectPerson = true;
+    if (!GetFloat(json, "chroma_key_similarity", cfg.beauty.chromaKeySimilarity))
+        cfg.beauty.chromaKeySimilarity = cfg.beauty.chromaSimilarity;
+    if (!GetFloat(json, "chroma_key_smoothness", cfg.beauty.chromaKeySmoothness))
+        cfg.beauty.chromaKeySmoothness = cfg.beauty.chromaSmoothness;
+    if (!GetFloat(json, "chroma_key_spill", cfg.beauty.chromaKeySpill))
+        cfg.beauty.chromaKeySpill = cfg.beauty.chromaSpill;
     GetFloat(json, "chroma_bg_blur", cfg.beauty.chromaBgBlur);
     GetInt(json, "chroma_bg_mode", cfg.beauty.chromaBgMode);
     GetInt(json, "chroma_solid_index", cfg.beauty.chromaSolidIndex);
@@ -869,8 +876,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     clamp01(cfg.beauty.lipstick);
     clamp01(cfg.beauty.blusher);
     clamp01(cfg.beauty.contour);
-    clamp01(cfg.beauty.eyeshadow);
-    clamp01(cfg.beauty.eyeliner);
+    clamp01(cfg.beauty.eyeMakeup);
     clamp01(cfg.beauty.aegyoSal);
     clamp01(cfg.beauty.contactLens);
     clamp01(cfg.beauty.brightEye);
@@ -882,11 +888,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     if (cfg.beauty.lipFinish < 0 || cfg.beauty.lipFinish >= kLipFinishCount) cfg.beauty.lipFinish = 0;
     if (cfg.beauty.blusherStyle < 0 || cfg.beauty.blusherStyle >= kBlushStyleCount)
         cfg.beauty.blusherStyle = 0;
-    if (cfg.beauty.eyeshadowColor < 0 || cfg.beauty.eyeshadowColor >= kEyeshadowShadeCount)
-        cfg.beauty.eyeshadowColor = 0;
-    if (!hasLashes) cfg.beauty.eyelashes = LegacyLashes(cfg.beauty);
-    clamp01(cfg.beauty.eyelashes);
-    if (cfg.beauty.eyelinerColor < 0 || cfg.beauty.eyelinerColor > 1) cfg.beauty.eyelinerColor = 0;
+    if (cfg.beauty.eyeStyle < 0 || cfg.beauty.eyeStyle >= kEyeStyleCount) cfg.beauty.eyeStyle = 0;
     if (cfg.beauty.contactShade < 0 || cfg.beauty.contactShade >= kContactShadeCount)
         cfg.beauty.contactShade = 0;
     if (cfg.beauty.videoFxStyle < 0 || cfg.beauty.videoFxStyle >= kVideoFxCount)
@@ -932,13 +934,15 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     if (cfg.beauty.overlayMargin > 0.12f) cfg.beauty.overlayMargin = 0.12f;
     auto clampUnit = [](float& v) { if (v < 0.0f) v = 0.0f; if (v > 1.0f) v = 1.0f; };
     cfg.beauty.chromaKeyMode = (cfg.beauty.chromaKeyMode == 1) ? 1 : 0;
-    cfg.beauty.chromaAiModel = (cfg.beauty.chromaAiModel == 1) ? 1 : 0;
     clampUnit(cfg.beauty.chromaKeyR);
     clampUnit(cfg.beauty.chromaKeyG);
     clampUnit(cfg.beauty.chromaKeyB);
     clamp01(cfg.beauty.chromaSimilarity);
     clamp01(cfg.beauty.chromaSmoothness);
     clamp01(cfg.beauty.chromaSpill);
+    clamp01(cfg.beauty.chromaKeySimilarity);
+    clamp01(cfg.beauty.chromaKeySmoothness);
+    clamp01(cfg.beauty.chromaKeySpill);
     clamp01(cfg.beauty.chromaBgBlur);
     if (cfg.beauty.chromaBgMode < 0 || cfg.beauty.chromaBgMode > 2) cfg.beauty.chromaBgMode = 0;
     if (cfg.beauty.chromaSolidIndex < 0 || cfg.beauty.chromaSolidIndex >= kSolidBgCount)
@@ -1006,15 +1010,9 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"contour\": %.2f,\n", cfg.beauty.contour);
     out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"eyeshadow\": %.2f,\n", cfg.beauty.eyeshadow);
+    sprintf_s(buf, sizeof(buf), "  \"eye_makeup\": %.2f,\n", cfg.beauty.eyeMakeup);
     out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"eyeshadow_color\": %d,\n", cfg.beauty.eyeshadowColor);
-    out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"eyelashes\": %.2f,\n", cfg.beauty.eyelashes);
-    out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"eyeliner\": %.2f,\n", cfg.beauty.eyeliner);
-    out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"eyeliner_color\": %d,\n", cfg.beauty.eyelinerColor);
+    sprintf_s(buf, sizeof(buf), "  \"eye_style\": %d,\n", cfg.beauty.eyeStyle);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"aegyo_sal\": %.2f,\n", cfg.beauty.aegyoSal);
     out += buf;
@@ -1117,6 +1115,8 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"sticker_offset_y\": %.2f,\n", cfg.beauty.stickerOffsetY);
     out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"sticker_legacy_placement\": %s,\n", cfg.beauty.stickerLegacyPlacement ? "true" : "false");
+    out += buf;
     sprintf_s(buf, sizeof(buf), "  \"overlay_path\": \"%s\",\n",
               EscapeJson(cfg.beauty.overlayPath).c_str());
     out += buf;
@@ -1135,8 +1135,7 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"chroma_key_mode\": %d,\n", cfg.beauty.chromaKeyMode);
     out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"chroma_ai_model\": %d,\n", cfg.beauty.chromaAiModel);
-    out += buf;
+    out += "  \"chroma_ai_model\": 1,\n";  // Older readers select HD too.
     sprintf_s(buf, sizeof(buf), "  \"chroma_key_r\": %.3f,\n", cfg.beauty.chromaKeyR);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"chroma_key_g\": %.3f,\n", cfg.beauty.chromaKeyG);
@@ -1148,6 +1147,14 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     sprintf_s(buf, sizeof(buf), "  \"chroma_smoothness\": %.2f,\n", cfg.beauty.chromaSmoothness);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"chroma_spill\": %.2f,\n", cfg.beauty.chromaSpill);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"chroma_protect_person\": %s,\n", cfg.beauty.chromaProtectPerson ? "true" : "false");
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"chroma_key_similarity\": %.2f,\n", cfg.beauty.chromaKeySimilarity);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"chroma_key_smoothness\": %.2f,\n", cfg.beauty.chromaKeySmoothness);
+    out += buf;
+    sprintf_s(buf, sizeof(buf), "  \"chroma_key_spill\": %.2f,\n", cfg.beauty.chromaKeySpill);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"chroma_bg_blur\": %.2f,\n", cfg.beauty.chromaBgBlur);
     out += buf;

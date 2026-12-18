@@ -12,6 +12,7 @@ float Dot(Point a, Point b) { return a.x * b.x + a.y * b.y; }
 float Cross(Point a, Point b) { return a.x * b.y - a.y * b.x; }
 float Length(Point a) { return std::sqrt(Dot(a, a)); }
 Point Mix(Point a, Point b, float t) { return a + (b - a) * t; }
+float Lerp(float a, float b, float t) { return a + (b - a) * t; }
 float Ramp(float a, float b, float v) {
     const float t = std::clamp((v - a) / (b - a), 0.0f, 1.0f);
     return t * t * (3.0f - 2.0f * t);
@@ -21,29 +22,82 @@ float Wash(float x, float centre, float falloff) {
     return std::exp(-t * t);
 }
 
-// In saved shade order. Heights are fractions of the local lash-to-brow gap;
-// wing length and lift are in eye widths. UV runs from nose to temple on both eyes.
+// Heights are fractions of the local lash-to-brow gap; wing length and lift
+// are in eye widths. UV runs from nose to temple on both eyes.
 struct EyeLook {
     float arch, outer, wing, lift, corner, pearlU, pearl;
 };
-constexpr EyeLook kEyeLooks[kEyeshadowShadeCount] = {
-    // arch outer wing   lift     V   gleam  gain
-    {0.43f,0.46f,0.162f,0.092f,0.46f,0.43f,0.18f}, // 奶咖
-    {0.51f,0.35f,0.126f,0.073f,0.22f,0.52f,0.35f}, // 蜜桃
-    {0.47f,0.49f,0.158f,0.096f,0.41f,0.49f,0.60f}, // 碎金
-    {0.46f,0.42f,0.145f,0.081f,0.33f,0.38f,0.25f}, // 元气
-    {0.36f,0.52f,0.175f,0.112f,0.52f,0.31f,0.23f}, // 芋紫
-    {0.51f,0.54f,0.186f,0.104f,0.62f,0.41f,0.10f}, // 烟熏
+// One look bundles every layer. A single strength drives them in stages:
+// powder and a soft lash-root haze first, then fibres, then liner and tail.
+// Values are the amounts at strength 100.
+struct EyeRecipe {
+    EyeLook look;
+    float shadow, spread;        // lid powder opacity, orbital height scale
+    float smoke, liner, width;   // root haze, liner core, core width scale
+    float wing, lift, tailFade;  // extra tail length/lift; where the liner tip fades (x)
+    float upper, curl, length;   // upper fibres
+    float lower, lowerHaze, lowerPowder, flush;
+    float brown, glow, glitter, mole;
 };
-int EyeStyle(int shade) { return shade >= 0 && shade < kEyeshadowShadeCount ? shade : 0; }
+constexpr EyeRecipe kEyeRecipes[kEyeStyleCount] = {
+    // 清透浅棕: thin brown root, fine liner without extension, airy separated lower lashes.
+    {{0.40f,0.44f,0.150f,0.080f,0.40f,0.43f,0.14f}, 0.80f,0.82f, 0.50f,0.38f,0.72f,
+     0.00f,0.000f,1.035f, 0.82f,1.00f,0.96f, 0.80f,0.14f,0.32f,0.00f, 0.62f,0.00f,0.00f,0},
+    // 星光深邃: deep brown around the eye, dense lashes, fine lower shimmer.
+    {{0.47f,0.52f,0.162f,0.092f,0.55f,0.47f,0.45f}, 1.00f,1.00f, 0.80f,0.60f,0.95f,
+     0.06f,0.020f,1.075f, 1.00f,1.08f,1.04f, 0.72f,0.34f,0.72f,0.00f, 0.28f,0.00f,0.85f,0},
+    // 灵动猫眼: light grey-brown, a lifted long tail and a tear mole.
+    {{0.40f,0.46f,0.162f,0.092f,0.50f,0.43f,0.10f}, 0.62f,0.78f, 0.66f,0.74f,1.02f,
+     0.20f,0.085f,1.125f, 1.00f,1.55f,1.02f, 0.24f,0.10f,0.14f,0.00f, 0.30f,0.00f,0.00f,1},
+    // 暖阳元气: wide orange-pink wash, almost no liner, light lashes, bright inner corner.
+    {{0.52f,0.40f,0.126f,0.073f,0.25f,0.50f,0.38f}, 0.80f,1.08f, 0.24f,0.06f,0.60f,
+     0.00f,0.000f,1.02f, 0.46f,0.95f,0.86f, 0.18f,0.04f,0.55f,0.15f, 0.88f,0.62f,0.00f,0},
+    // 柔雾丁香: diffuse lilac-grey, a thin tail that dips slightly.
+    {{0.44f,0.50f,0.150f,0.070f,0.45f,0.40f,0.24f}, 0.90f,1.00f, 0.48f,0.42f,0.80f,
+     0.05f,-0.030f,1.085f, 0.70f,0.90f,0.98f, 0.38f,0.14f,0.36f,0.00f, 0.55f,0.00f,0.00f,0},
+    // 微醺红棕: red-brown on the tail and lower lid, short dense liner, a slight flush.
+    {{0.38f,0.55f,0.150f,0.085f,0.70f,0.44f,0.14f}, 0.95f,0.86f, 0.68f,0.66f,1.00f,
+     0.03f,0.010f,1.05f, 0.76f,1.05f,0.96f, 0.44f,0.30f,0.95f,0.60f, 0.50f,0.00f,0.00f,0},
+};
+int EyeStyle(int style) { return style >= 0 && style < kEyeStyleCount ? style : 0; }
+const EyeRecipe& EyeRecipeFor(int style) { return kEyeRecipes[EyeStyle(style)]; }
+
+// Every layer at strength s (0..1). Powder and the root haze start at once;
+// fibres form in the middle; liner, tail and details only near the top.
+struct EyeAmounts {
+    float powder, spread, smoke, liner, lashes, wing, lift;
+    float lower, lowerHaze, lowerPowder, flush, glitter, mole, pearl;
+};
+EyeAmounts StageEye(const EyeRecipe& r, float s) {
+    s = std::clamp(s,0.0f,1.0f);
+    const float late = Ramp(0.55f,1.0f,s);
+    return {r.shadow*Ramp(0.0f,0.62f,s), r.spread*(0.62f+0.38f*Ramp(0.05f,0.85f,s)),
+            r.smoke*Ramp(0.0f,0.50f,s), r.liner*Ramp(0.34f,1.0f,s),
+            r.upper*Ramp(0.10f,0.80f,s), r.wing*late, r.lift*late,
+            r.lower*Ramp(0.25f,0.90f,s), r.lowerHaze*Ramp(0.05f,0.65f,s),
+            r.lowerPowder*Ramp(0.05f,0.75f,s), r.flush*Ramp(0.30f,1.0f,s),
+            r.glitter*late, r.mole*Ramp(0.60f,0.95f,s), Ramp(0.08f,0.85f,s)};
+}
+
+// Sparse static glints in patch space: they ride with the lid and never flicker.
+float Sparkle(float u, float v) {
+    const int gx = int(u*64), gy = int(v*24);
+    uint32_t h = uint32_t(gx)*73856093u ^ uint32_t(gy+1)*19349663u;
+    h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
+    if (h % 5u) return 0;
+    const float cx = (gx+0.2f+0.6f*float((h>>8)&255)/255)/64, cy = (gy+0.2f+0.6f*float((h>>16)&255)/255)/24;
+    const float dx = (u-cx)*64*2.4f, dy = (v-cy)*24*2.4f;
+    return (0.55f+0.45f*float((h>>24)&255)/255)*std::exp(-(dx*dx+dy*dy));
+}
 
 // Eyes: R = lash shadow, G = pigment, B = brow / -aperture,
 // A = lid pearl or lower-lid relief. Signed zero is exactly byte 128.
 enum Paint { UpperLip, LowerLip, Teeth, Brow, Shadow, Liner, Puff, LowerLid, Aperture,
-             Apple, Igari, Peach, Sweep, Nose, PaintCount };
+             Apple, Igari, Peach, Sweep, Nose, Flush, Mole, PaintCount };
 using Ink = std::array<float, 4>;
 Ink PaintAt(Paint kind, float u, float v, int style) {
-    const EyeLook& look = kEyeLooks[style];
+    const EyeRecipe& r = EyeRecipeFor(style);
+    const EyeLook& look = r.look;
     switch (kind) {
     case UpperLip:
     case LowerLip: {
@@ -80,30 +134,47 @@ Ink PaintAt(Paint kind, float u, float v, int style) {
         // A broken satin catch at the mobile lid, not a second line.
         const float glint = Wash(x,0.41f,0.060f)+0.52f*Wash(x,0.535f,0.033f);
         const float pearl = look.pearl*Wash(x,look.pearlU,0.115f)*Wash(v,0.21f,0.10f);
-        return {0, across*body, 0, across*(0.52f*veil*pearl+0.64f*glint*Wash(v,0.126f,0.049f))};
+        // Brighten the inner corner below the powder; scatter glints over the lid.
+        const float glow = r.glow*Wash(x,0.07f,0.11f)*Wash(v,0.08f,0.17f)*Ramp(1,0.5f,v);
+        const float glitter = 0.6f*r.glitter*Sparkle(u,v)*veil*across;
+        return {0, across*body, 0,
+                std::min(1.0f,across*(0.52f*veil*pearl+0.64f*glint*Wash(v,0.126f,0.049f))+glow+glitter)};
     }
     case Liner: {
-        // A narrow waterline and a broad translucent bed. Individual tips
-        // are painted into the swatch once, not stamped on camera pixels.
+        // R = fibres (PaintLashes), G = a translucent haze that fuses the
+        // roots into the lid, B = the liner core. The core thins and fades
+        // out before the geometric tip, so the tail never ends as a hard wedge.
         const float x = u*1.125f;
         const float outer = Ramp(0.56f,0.93f,x);
-        const float fade = Ramp(0.025f,0.36f,x)*Ramp(1.125f,0.991f,x);
         const float seam = 0.22f+0.025f*outer;
-        const float core = Wash(v,seam,0.106f+0.095f*outer);
-        const float smoke = Wash(v,seam+0.082f,0.27f+0.175f*outer);
-        const float ink = (0.65f+0.073f*outer)*core+(0.31f+0.11f*outer)*smoke;
-        const float edge = fade*Ramp(0,0.15f,v)*Ramp(1,0.70f,v);
-        // B is the thin liner alone. PaintLashes only adds fibres to R.
-        return {edge*std::min(1.0f,ink),0,edge*core,0};
+        // Full to the outer canthus (x = 1); only the extension tapers away.
+        const float tip = Ramp(r.tailFade,std::min(0.985f,r.tailFade-0.09f),x);
+        const float core = Wash(v,seam,(0.080f+0.070f*outer)*r.width)*tip*Ramp(0.02f,0.30f,x);
+        const float smoke = Wash(v,seam+0.07f,0.23f+0.15f*outer)*
+                            Ramp(0.0f,0.34f,x)*Ramp(std::min(1.125f,r.tailFade+0.04f),std::min(0.96f,r.tailFade-0.12f),x);
+        const float edge = Ramp(0,0.15f,v)*Ramp(1,0.70f,v);
+        return {0,edge*smoke*(0.62f+0.38f*outer),edge*std::min(1.0f,1.08f*core),0};
     }
     case LowerLid: {
+        // R = fibres, G = powder, B = root haze, A = shimmer.
         const float edge = Ramp(0.0f,0.20f,u)*Ramp(1,0.88f,u);
         const float outer = Ramp(0.28f,0.94f,u);
         const float seam = 0.26f-0.057f*outer;
-        const float root = (0.13f+0.12f*outer)*Wash(v,seam,0.135f+0.065f*outer);
+        const float root = Wash(v,seam,0.135f+0.065f*outer);
         const float smoke = Wash(v,seam+0.11f,0.34f+0.19f*outer);
         const float fade = edge*Ramp(0,0.135f,v)*Ramp(1,0.68f,v);
-        return {fade*(root+(0.125f+0.215f*outer)*smoke),(0.16f+0.18f*outer)*fade*smoke,0,0};
+        const float shimmer = r.glitter*Sparkle(u,v)*Wash(v,seam+0.16f,0.20f);
+        return {0,(0.30f+0.70f*outer)*fade*smoke,
+                fade*((0.30f+0.25f*outer)*root+(0.22f+0.30f*outer)*smoke),fade*shimmer};
+    }
+    case Flush: {
+        // A warm wash beneath the lower lid, strongest towards the temple.
+        const float edge = Ramp(0,0.22f,u)*Ramp(1,0.78f,u)*Ramp(0,0.22f,v)*Ramp(1,0.58f,v);
+        return {0,edge*Wash(v,0.30f,0.36f)*(0.40f+0.60f*Ramp(0.15f,0.85f,u)),0,0};
+    }
+    case Mole: {
+        const float dx = 2*u-1, dy = 2*v-1;
+        return {Wash(std::sqrt(dx*dx+dy*dy),0,0.42f),0,0,0};
     }
     case Puff: {
         const float arc = Wash(u,0.46f,0.34f);
@@ -157,7 +228,7 @@ struct Swatch {
     // Bundles taper along curved paths in eye-width units. A soft shoulder
     // under each shaft survives minification at webcam resolution. Merge by
     // remaining transparency so crossing fibres cannot form solid black dots.
-    void PaintLashes(bool lower) {
+    void PaintLashes(bool lower, const EyeRecipe& r) {
         struct Fan { float x, curl, tip, opacity; };
         static constexpr Fan upperFans[] = {
             {0.20f,-0.028f,0.55f,0.14f}, {0.28f,-0.019f,0.72f,0.21f},
@@ -165,7 +236,10 @@ struct Swatch {
             {0.53f,0.033f,0.73f,0.29f}, {0.59f,0.064f,0.96f,0.43f},
             {0.68f,0.080f,0.87f,0.47f}, {0.73f,0.125f,0.99f,0.51f},
             {0.81f,0.130f,0.91f,0.50f}, {0.88f,0.155f,0.85f,0.43f},
-            {0.94f,0.142f,0.74f,0.36f}
+            {0.94f,0.142f,0.74f,0.36f},
+            // Past the outer canthus: shorter fibres sweeping towards the temple.
+            {0.99f,0.185f,0.84f,0.46f}, {1.03f,0.210f,0.76f,0.40f},
+            {1.065f,0.225f,0.66f,0.32f}, {1.10f,0.230f,0.54f,0.22f}
         };
         static constexpr Fan lowerFans[] = {
             {0.19f,-0.032f,0.60f,0.08f}, {0.284f,-0.026f,0.71f,0.12f},
@@ -195,11 +269,15 @@ struct Swatch {
         };
         auto paint = [&](const auto& fans) {
             for (const Fan& f : fans) {
-                const float length = f.tip*(lower ? 0.99f : 0.96f);
-                const float density = f.opacity*(lower ? 1.05f : 0.81f);
-                stroke(f.x,f.curl,length,density);
-                stroke(f.x-0.023f,f.curl-0.012f,length*0.82f,density*0.75f);
-                stroke(f.x+0.020f,f.curl+0.015f,length*0.91f,density*0.55f);
+                // Past where this look's liner fades, thin the fibres out too.
+                const float reach = lower ? 1.0f : Ramp(r.tailFade+0.02f,std::min(0.97f,r.tailFade-0.08f),f.x*1.125f);
+                if (reach <= 0.001f) continue;
+                const float length = lower ? f.tip*0.99f : 0.22f+(f.tip*0.96f-0.22f)*r.length;
+                const float curl = lower ? f.curl : f.curl*r.curl;
+                const float density = f.opacity*(lower ? 1.30f : 1.02f)*reach;
+                stroke(f.x,curl,length,density);
+                stroke(f.x-0.023f,curl-0.012f,length*0.82f,density*0.75f);
+                stroke(f.x+0.020f,curl+0.015f,length*0.91f,density*0.55f);
             }
         };
         if (lower) paint(lowerFans);
@@ -216,7 +294,7 @@ struct Swatch {
         for (int y = 0; y < height; ++y)
             for (int x = 0; x < width; ++x)
                 data[y*width+x] = PaintAt(kind,float(x)/(width-1),float(y)/(height-1),style);
-        if (kind == Liner || kind == LowerLid) PaintLashes(kind == LowerLid);
+        if (kind == Liner || kind == LowerLid) PaintLashes(kind == LowerLid,EyeRecipeFor(style));
     }
     Ink Sample(Point uv) const {
         const float x = std::clamp(uv.x,0.0f,1.0f)*(width-1);
@@ -237,14 +315,21 @@ struct Swatch {
 // on the video path, and the shared 384x288 upload stays the same size.
 struct Swatches {
     std::array<Swatch,PaintCount> common;
-    std::array<Swatch,kEyeshadowShadeCount> upper;
+    std::array<Swatch,kEyeStyleCount> upper, liner, lowerLid;
+    static bool PerStyle(int kind) { return kind == Shadow || kind == Liner || kind == LowerLid; }
     void PaintAll() {
         for (int i = 0; i < PaintCount; ++i)
-            if (i != Shadow) common[i].PaintMap(Paint(i));
-        for (int i = 0; i < kEyeshadowShadeCount; ++i) upper[i].PaintMap(Shadow,i);
+            if (!PerStyle(i)) common[i].PaintMap(Paint(i));
+        for (int i = 0; i < kEyeStyleCount; ++i) {
+            upper[i].PaintMap(Shadow,i);
+            liner[i].PaintMap(Liner,i);
+            lowerLid[i].PaintMap(LowerLid,i);
+        }
     }
     const Swatch& Get(Paint kind, int style) const {
         if (kind == Shadow) return upper[style];
+        if (kind == Liner) return liner[style];
+        if (kind == LowerLid) return lowerLid[style];
         return common[kind];
     }
 };
@@ -259,7 +344,7 @@ struct Tile {
     // The upper and lower lid share A. Apply independent gains before
     // packing so a lid catch never drives the under-eye control or vice versa.
     int style = 0;
-    float lashes = 0, liner = 0;
+    EyeAmounts amount{};
     float openGap = 0, lastGap = 0;  // survives Clear() while tracking the same eye
     bool blinking = false;
     void ResetBlink() { openGap = lastGap = 0; blinking = false; }
@@ -321,27 +406,38 @@ struct Tile {
                     // and compressed corners must not darken twice.
                     if (!eye) {
                         for (int k = 0; k < 4; ++k)
-                            pixel[k] = std::max(pixel[k],uint8_t(255.0f*ink[k]+0.5f));
+                            pixel[k] = std::max(pixel[k],uint8_t(255.0f*std::clamp(ink[k],0.0f,1.0f)+0.5f));
                     } else if (t.kind == Liner || t.kind == LowerLid) {
-                        const float gain = t.kind == Liner ? root : lowerLid;
-                        // The liner and the lash bed coincide at the seam. Do
-                        // not double their opacity when importing a coupled look.
-                        const float fibres = ink[0]*lashes;
-                        const float line = ink[2]*liner;
+                        const bool up = t.kind == Liner;
+                        const float gain = up ? root : lowerLid;
+                        // The liner and the lash bed coincide at the seam. Fuse
+                        // them instead of stacking, and lay the haze underneath.
+                        const float fibres = ink[0]*(up ? amount.lashes : amount.lower);
+                        const float line = up ? ink[2]*amount.liner : 0.0f;
+                        const float haze = up ? ink[1]*amount.smoke : ink[2]*amount.lowerHaze;
                         const float solid = std::max(fibres,line);
-                        const float coverage = solid+0.12f*std::min(fibres,line)*(1.0f-solid);
-                        pixel[0] = std::max(pixel[0],uint8_t(255.0f*coverage*gain+0.5f));
-                        // Keep the diffuse lower powder separate from lash ink. The
-                        // existing shadow slider tints it, even with liner off.
-                        if (t.kind == LowerLid && pigment > 0)
-                            pixel[1] = std::max(pixel[1],uint8_t(255.0f*ink[1]*gain+0.5f));
+                        const float coverage = solid+(1.0f-solid)*(0.28f*haze+0.12f*std::min(fibres,line));
+                        pixel[0] = std::max(pixel[0],uint8_t(255.0f*std::min(1.0f,coverage)*gain+0.5f));
+                        // The haze is mostly lid colour: a tinted root, never a grey smudge.
+                        const float powder = up ? 0.85f*haze : std::max(ink[1]*amount.lowerPowder,0.80f*haze);
+                        pixel[1] = std::max(pixel[1],uint8_t(255.0f*std::min(1.0f,powder)*gain+0.5f));
+                        if (!up) {
+                            const int value = int(128.5f + ink[3]*127.0f*amount.glitter*gain);
+                            if (std::abs(value-128) > std::abs(int(pixel[3])-128))
+                                pixel[3] = uint8_t(value);
+                        }
+                    } else if (t.kind == Flush) {
+                        pixel[1] = std::max(pixel[1],uint8_t(255.0f*ink[1]*amount.flush*lowerLid+0.5f));
+                    } else if (t.kind == Mole) {
+                        pixel[0] = std::max(pixel[0],uint8_t(255.0f*ink[0]*amount.mole+0.5f));
                     } else if (t.kind == Brow || t.kind == Aperture) {
                         const float gain = t.kind == Aperture ? aperture : 1.0f;
                         const int value = int(128.5f + ink[2]*127.0f*gain);
                         if (std::abs(value-128) > std::abs(int(pixel[2])-128))
                             pixel[2] = uint8_t(value);
                     } else {
-                        pixel[1] = std::max(pixel[1],uint8_t(255.0f*ink[1]*pigment+0.5f));
+                        // Clamp before packing: a strong outer V exceeds 1 and would wrap to 0.
+                        pixel[1] = std::max(pixel[1],uint8_t(255.0f*std::min(1.0f,ink[1]*pigment)+0.5f));
                         const int value = int(128.5f + ink[3]*127.0f*light);
                         if (std::abs(value-128) > std::abs(int(pixel[3])-128))
                             pixel[3] = uint8_t(value);
@@ -445,8 +541,10 @@ void BuildBrow(Tile& tile, const Face& f, const EyeIds& ids, int style, Point ax
 
 void BuildEye(Tile& tile, const Face& f, const EyeIds& ids, const NaturalMakeupParams& p,
               Point offset, float blink) {
-    const bool shadow = p.eyeshadow > 0.001f;
-    const bool eyeMakeup = shadow || p.eyeliner > 0.001f || p.eyelashes > 0.001f;
+    const bool eyeMakeup = p.eyeMakeup > 0.001f;
+    const EyeRecipe& recipe = EyeRecipeFor(p.eyeStyle);
+    const EyeAmounts amount = StageEye(recipe,p.eyeMakeup);
+    const bool shadow = eyeMakeup && amount.powder > 0.001f;
     const bool iris = p.contactLens > 0.001f || p.brightEye > 0.001f;
     const Point axis = f[ids.upper[8]] - f[ids.upper[0]];
     const float width2 = Dot(axis,axis);
@@ -482,12 +580,11 @@ void BuildEye(Tile& tile, const Face& f, const EyeIds& ids, const NaturalMakeupP
     if (evidence > 0.55f || loss > 0.048f || (drop > 0.015f && loss > 0.022f)) tile.blinking = true;
     const float closing = tile.blinking ? std::max(Ramp(0.016f,0.045f,loss+drop),evidence) : 0.0f;
     const float visible = Ramp(0.040f,0.17f,gap)*(1.0f-0.88f*closing);
-    tile.lashes = std::clamp(p.eyelashes,0.0f,1.0f);
-    tile.liner = std::clamp(p.eyeliner,0.0f,1.0f);
-    tile.style = EyeStyle(p.eyeshadowShade);
-    const EyeLook& look = kEyeLooks[tile.style];
-    tile.pigment = shadow ? 0.36f+0.64f*visible : 0;
-    tile.pearl = std::clamp(p.eyeshadow,0.0f,1.0f)*visible;
+    tile.amount = eyeMakeup ? amount : EyeAmounts{};
+    tile.style = EyeStyle(p.eyeStyle);
+    const EyeLook& look = recipe.look;
+    tile.pigment = shadow ? amount.powder*(0.36f+0.64f*visible) : 0;
+    tile.pearl = amount.pearl*visible;
     tile.relief = std::clamp(p.aegyoSal,0.0f,1.0f)*(0.40f+0.60f*open);
     tile.root = 0.22f+0.78f*visible;
     tile.lowerLid = visible;
@@ -520,7 +617,7 @@ void BuildEye(Tile& tile, const Face& f, const EyeIds& ids, const NaturalMakeupP
         if (!eyeMakeup) continue;
         const float room = browGap(upper[i]);
         const float fraction = look.arch + (look.outer-look.arch)*outer;
-        const float height = std::min(room*(fraction+0.30f),0.16f+0.26f*visible);
+        const float height = std::min(room*(fraction+0.30f)*amount.spread,0.16f+0.26f*visible);
         // Keep the same lash seat while open, then follow the blink towards the seam.
         const Point seat = Mix(upper[i],lower[i],0.56f*closing) + down*(0.020f*visible);
         lashEdge[i] = seat;
@@ -530,18 +627,26 @@ void BuildEye(Tile& tile, const Face& f, const EyeIds& ids, const NaturalMakeupP
     if (eyeMakeup) {
         // Blend into a shallow sweep before the canthus. Keep the lash bed
         // tangent to the lid, then taper both rails towards the same tip.
-        const float wing = (look.wing+0.081f)*visible;
+        // The tail grows with strength; at low strength it is only the lash fan.
+        const float wing = (look.wing+0.181f+amount.wing)*visible;
         const Point end = upper[8] + axis*wing;
-        const float rise = std::min(browGap(end)*look.outer,(look.lift+0.009f)*visible);
+        const float rise = std::clamp((look.lift+0.038f+amount.lift)*visible,-0.03f,browGap(end)*look.outer);
         lashEdge[9] = end - down*rise;
         orbital[9] = lashEdge[9] - down*(0.045f*visible);
+        // Powder starts on the real lid; only the liner and lashes lift.
+        const std::array<Point,10> seatRail = lashEdge;
         const Point start = lashEdge[5];
         const float span = std::max(0.05f,Dot(lashEdge[9]-start,axis)/width2);
-        const Point control = upper[8] - down*(0.009f*visible);
+        // Lift only along the lid normal so the rail never folds back along
+        // the eye; a long tail would otherwise pull landmarks 6-7 behind 5.
         for (int i = 6; i <= 8; ++i) {
             const float t = std::clamp(Dot(lashEdge[i]-start,axis)/width2/span,0.0f,1.0f);
-            const Point curve = Mix(Mix(start,control,t),Mix(control,lashEdge[9],t),t);
-            lashEdge[i] = Mix(lashEdge[i],curve,visible*Ramp(5,7,float(i)));
+            lashEdge[i] = lashEdge[i] - down*((rise+0.009f*visible)*t*t*Ramp(5,7,float(i)));
+            // The lifted tail must not climb past the top of the powder, or the
+            // shadow ribbon folds over and samples outside its swatch.
+            const float depth = Dot(lashEdge[i]-orbital[i],down)/width2;
+            const float least = 0.10f*visible+0.02f;
+            if (depth < least) orbital[i] = orbital[i] - down*(least-depth);
         }
         // Map the fans by distance along the eye, not landmark index. The
         // last landmarks are tightly packed and otherwise clump at the tip.
@@ -556,10 +661,34 @@ void BuildEye(Tile& tile, const Face& f, const EyeIds& ids, const NaturalMakeupP
             linerBottom[i] = lashEdge[i] + down*(0.22f*spread);
         }
         station[9] = 1;
-        linerTop[9] = lashEdge[9] - down*(0.037f*visible);
+        linerTop[9] = lashEdge[9] - down*(0.052f*visible);
         linerBottom[9] = lashEdge[9] + down*(0.015f*visible);
-        if (shadow) Ribbon(tile,Shadow,lashEdge,orbital,&station);
-        if (tile.lashes > 0 || tile.liner > 0) Ribbon(tile,Liner,linerBottom,linerTop,&station);
+        // One long tapered quad pair past the canthus folds its affine UVs
+        // and zigzags the liner. Split the tail into short, nearly parallel steps.
+        constexpr int kTail = 5;
+        std::array<Point,9+kTail> edgeT, orbitalT, topT, bottomT;
+        std::array<float,9+kTail> stationT;
+        for (int i = 0; i < 9; ++i) {
+            edgeT[i] = seatRail[i]; orbitalT[i] = orbital[i];
+            topT[i] = linerTop[i]; bottomT[i] = linerBottom[i]; stationT[i] = station[i];
+        }
+        for (int k = 1; k <= kTail; ++k) {
+            const float t = float(k)/kTail, ease = t*t*(3-2*t);
+            // Quadratic through the canthus control keeps the sweep smooth.
+            // Leave the canthus along the lid's own tangent: no kink at the joint.
+            const Point heading = lashEdge[8]-lashEdge[7];
+            const float along = std::max(0.001f,Dot(heading,axis));
+            const float reachX = 0.5f*Dot(lashEdge[9]-lashEdge[8],axis);
+            const Point mid = lashEdge[8] + heading*(std::max(0.0f,reachX)/along);
+            const Point e = Mix(Mix(lashEdge[8],mid,t),Mix(mid,lashEdge[9],t),t);
+            edgeT[8+k] = Mix(Mix(seatRail[8],e,ease),e,t);
+            orbitalT[8+k] = e - down*Lerp(Dot(lashEdge[8]-orbital[8],down)/width2,0.045f*visible,ease);
+            topT[8+k] = e - down*Lerp(Dot(lashEdge[8]-linerTop[8],down)/width2,0.052f*visible,ease);
+            bottomT[8+k] = e + down*Lerp(Dot(linerBottom[8]-lashEdge[8],down)/width2,0.015f*visible,ease);
+            stationT[8+k] = station[8] + (1-station[8])*t;
+        }
+        if (shadow) Ribbon(tile,Shadow,edgeT,orbitalT,&stationT);
+        Ribbon(tile,Liner,bottomT,topT,&stationT);
 
         // Follow the lower lid independently of the upper wing and puff.
         // Taper into the inner canthus, with a softer overlap at the outer one.
@@ -576,7 +705,22 @@ void BuildEye(Tile& tile, const Face& f, const EyeIds& ids, const NaturalMakeupP
             rim[i] = contact - down*(0.087f*visible*width);
             fringe[i] = contact + down*((0.125f+0.025f*outer)*width) + axis*(0.033f*outer);
         }
-        if (shadow || tile.lashes > 0) Ribbon(tile,LowerLid,rim,fringe,&lowerU);
+        Ribbon(tile,LowerLid,rim,fringe,&lowerU);
+        if (amount.flush > 0.001f) {
+            std::array<Point,9> top, bottom;
+            for (int i = 0; i < 9; ++i) {
+                // Start on the lash rim so the flush fuses with the lower powder.
+                top[i] = Mix(rim[i],fringe[i],0.35f);
+                bottom[i] = fringe[i] + down*(0.24f+0.05f*float(i)/8) + axis*(0.03f*float(i)/8);
+            }
+            Ribbon(tile,Flush,top,bottom,&lowerU);
+        }
+        if (amount.mole > 0.001f && &ids == &kEyes[0]) {
+            // Below the outer third of the lower lid, a little towards the temple.
+            const Point c = Mix(lower[6],lower[7],0.5f) + down*0.24f + axis*0.02f;
+            const Point dx = axis*0.026f, dy = down*0.026f;
+            tile.Quad(Mole,c-dx-dy,c+dx-dy,c-dx+dy,c+dx+dy,0,1);
+        }
     }
     if (iris && tile.aperture > 0) Ribbon(tile,Aperture,upper,lower);
 }

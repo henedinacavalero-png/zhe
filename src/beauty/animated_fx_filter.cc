@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 using Microsoft::WRL::ComPtr;
 
@@ -143,6 +144,44 @@ bool DecodeStickerWicRgba(const std::string& utf8Path, std::vector<uint8_t>& out
     if (didInit) CoUninitialize();
     return ok;
 }
+
+// Trim once on load. Keep custom artwork intact: its margins can be part of
+// the design (e.g. a single flower deliberately offset to one side).
+bool PrepareSticker(std::vector<uint8_t>& rgba, int& w, int& h, bool trim, int& x0, int& y0) {
+    int left = w, top = h, right = -1, bottom = -1;
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const int alpha = rgba[(size_t(y) * w + x) * 4 + 3];
+            if (!trim && alpha != 0) return true;
+            if (alpha <= 8) continue;
+            left = std::min(left, x);
+            top = std::min(top, y);
+            right = std::max(right, x);
+            bottom = std::max(bottom, y);
+        }
+    }
+    if (right < left) return false;
+    x0 = std::max(0, left - 2);
+    y0 = std::max(0, top - 2);
+    const int tw = std::min(w, right + 3) - x0, th = std::min(h, bottom + 3) - y0;
+    for (int y = 0; y < th; ++y) {
+        std::memmove(rgba.data() + size_t(y) * tw * 4,
+                     rgba.data() + (size_t(y + y0) * w + x0) * 4, size_t(tw) * 4);
+    }
+    w = tw;
+    h = th;
+    rgba.resize(size_t(w) * h * 4);
+    return true;
+}
+
+struct Point {
+    float x, y;
+    Point operator+(Point b) const { return {x + b.x, y + b.y}; }
+    Point operator-(Point b) const { return {x - b.x, y - b.y}; }
+    Point operator*(float k) const { return {x * k, y * k}; }
+    float Length() const { return std::hypot(x, y); }
+    float Dot(Point b) const { return x * b.x + y * b.y; }
+};
 
 const char* kPassthroughFrag = R"(
     varying vec2 textureCoordinate;
@@ -410,7 +449,7 @@ const char* kAnimatedFxFragmentShader = R"(
             float ca = cos(-stickerAngle);
             float sa = sin(-stickerAngle);
             vec2 r = vec2(ca * d.x - sa * d.y, sa * d.x + ca * d.y);
-            vec2 suv = r / max(vec2(stickerHx, stickerHy) * 2.0, vec2(0.002)) + vec2(0.5);
+            vec2 suv = r / (vec2(stickerHx, stickerHy) * 2.0) + vec2(0.5);
             if (suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0) {
                 vec4 st = texture2D(inputImageTexture1, suv);
                 rgb = mix(rgb, st.rgb, clamp(st.a, 0.0, 1.0));
@@ -643,6 +682,7 @@ void AnimatedFxFilter::Shutdown() {
 
 void AnimatedFxFilter::SetImageSize(int width, int height) {
     if (width > 0 && height > 0) {
+        if (width != width_ || height != height_) lastSpan_ = 0.0f;
         width_ = width;
         height_ = height;
     }
@@ -651,50 +691,144 @@ void AnimatedFxFilter::SetImageSize(int width, int height) {
 bool AnimatedFxFilter::SetStickerFile(const std::string& utf8Path) {
     if (utf8Path == loadedPath_) return stickerLoaded_;
     loadedPath_ = utf8Path;
-    if (utf8Path.empty()) {
+    lastSpan_ = 0.0f;
+    stickerTrimX_ = stickerTrimY_ = 0;
+    stickerFit_ = nullptr;
+    auto clear = [&] {
         stickerLoaded_ = false;
         stickerSource_.reset();
         if (dummySource_ && filter_) dummySource_->AddSink(filter_, 1);
         return false;
-    }
+    };
+    if (utf8Path.empty()) return clear();
     std::vector<uint8_t> rgba;
     int w = 0, h = 0;
     if (!DecodeStickerWicRgba(utf8Path, rgba, w, h)) {
         Logf("[FX] failed to decode sticker '%s'", utf8Path.c_str());
-        stickerLoaded_ = false;
-        stickerSource_.reset();
-        if (dummySource_ && filter_) dummySource_->AddSink(filter_, 1);
-        return false;
+        return clear();
+    }
+    legacyAnchor_ = sticker_fit::LegacyAnchor(utf8Path);
+    const auto* fit = sticker_fit::Lookup(utf8Path);
+    if (fit && w == 512 && h == fit->imageHeight) stickerFit_ = fit;
+    if (!PrepareSticker(rgba, w, h, stickerFit_ != nullptr, stickerTrimX_, stickerTrimY_)) {
+        Logf("[FX] empty sticker '%s'", utf8Path.c_str());
+        return clear();
     }
     auto src = gpupixel::SourceImage::CreateFromBuffer(w, h, 4, rgba.data());
-    if (!src) {
-        stickerLoaded_ = false;
-        return false;
-    }
+    if (!src) return clear();
     src->AddSink(filter_, 1);
     stickerSource_ = src;
     stickerW_ = w;
     stickerH_ = h;
     stickerLoaded_ = true;
-    // Smart automatic face anchor zone based on sticker filename:
-    //   1 = EyeBridge (sunglasses / eye-corner gems)
-    //   2 = Cheeks    (cheek blush hearts)
-    //   0 = HeadTop   (crowns / ears / bows / hats / custom)
-    stickerAnchorMode_ = 0;
-    if (utf8Path.find("墨镜") != std::string::npos ||
-        utf8Path.find("眼镜") != std::string::npos ||
-        utf8Path.find("眼角") != std::string::npos ||
-        utf8Path.find("glasses") != std::string::npos ||
-        utf8Path.find("sunglass") != std::string::npos) {
-        stickerAnchorMode_ = 1;
-    } else if (utf8Path.find("腮红") != std::string::npos ||
-               utf8Path.find("脸颊") != std::string::npos ||
-               utf8Path.find("cheek") != std::string::npos) {
-        stickerAnchorMode_ = 2;
-    }
-    Logf("[FX] loaded face sticker '%s' (%dx%d, anchor=%d)", utf8Path.c_str(), w, h,
-         stickerAnchorMode_);
+    Logf("[FX] loaded '%s' (%dx%d at %d,%d, %s)", utf8Path.c_str(), w, h,
+         stickerTrimX_, stickerTrimY_, stickerFit_ ? StickerFitHintZh(utf8Path) : "custom");
     return true;
+}
+
+// Work in pixel space so all distances and rotations remain isotropic in
+// portrait, wide and cropped outputs. A true 4:3 crop is applied *after* FX.
+bool AnimatedFxFilter::PlaceSticker(const FaceLandmarks& lm, const TransformParams& xf,
+                                    const AnimatedFxParams& p, StickerPlacement& out) {
+    const float aspect = float(width_) / height_;
+    auto pt = [&](int id) {
+        float x = lm.pts[2 * id], y = lm.pts[2 * id + 1];
+        TransformFilter::MapPointForward(xf, aspect, x, y);
+        return Point{x * width_, y * height_};
+    };
+    const Point lo = pt(33), ro = pt(263);
+    const Point l = (lo + pt(133)) * 0.5f, r = (ro + pt(362)) * 0.5f;
+    const Point eyes = (r + l) * 0.5f, forehead = pt(10), axis = pt(152) - forehead;
+    const float iod = (r - l).Length(), height = axis.Length();
+    // Reject degenerate snapshots instead of clamping a tiny face to a giant
+    // sticker. The independent expression denominator clamp remains in Update.
+    if (!(iod >= 2.0f && iod <= 2.0f * std::max(width_, height_) &&
+          height > 1.35f * iod && height < 6.0f * iod &&
+          (eyes - forehead).Length() < height && (lo - ro).Length() < 2.5f * iod)) return false;
+    Point right = (r - l) * (1.0f / iod);
+    Point down{-right.y, right.x};
+    const float projected = axis.Dot(down);
+    if (std::abs(projected) < 0.45f * height) return false;
+    // Keep the artwork upright relative to the chin, not the screen, including
+    // mirrored and post-sculpt meshes where xf may already be the identity.
+    const bool mirrored = projected < 0.0f;
+    if (p.legacyPlacement ? right.x < 0.0f : mirrored) {
+        right = right * -1.0f;
+        down = down * -1.0f;
+    }
+
+    const float scale = std::clamp(p.stickerScale, 0.35f, 2.5f);
+    const float offset = std::clamp(p.stickerOffsetY, -0.5f, 0.5f);
+    const auto* fit = stickerFit_;
+    Point pivot = forehead;
+    float px, py, sx, sy;
+    if (!fit || p.legacyPlacement) {
+        // Reconstruct the old *uncropped* canvas and centre even when switching
+        // modes without reloading the PNG. Don't apply old tuning to a new fit.
+        lastSpan_ = 0.0f;
+        const bool eye = legacyAnchor_ == sticker_fit::Anchor::Lenses;
+        const bool cheek = legacyAnchor_ == sticker_fit::Anchor::Cheeks;
+        if (eye) pivot = eyes;
+        else if (cheek) pivot = eyes * 0.48f + pt(4) * 0.52f;
+        pivot = pivot + down * (iod * ((eye || cheek) ? 1.2f * offset : 1.4f * offset - 0.45f));
+        const float w = fit ? 512.0f : float(stickerW_);
+        const float h = fit ? float(fit->imageHeight) : float(stickerH_);
+        px = w * 0.5f;
+        py = h * 0.5f;
+        sx = iod * (eye ? 2.15f : cheek ? 2.25f : 2.35f) * scale / w;
+        sy = p.legacyPlacement ? sx * std::min(1.0f, 4.0f * w / h) : sx;
+    } else {
+        using sticker_fit::Anchor;
+        float span = 0;
+        switch (fit->anchor) {
+            case Anchor::Lenses:
+                pivot = eyes;
+                span = iod;
+                break;
+            case Anchor::Corners:
+                pivot = (lo + ro) * 0.5f;
+                span = (lo - ro).Length();
+                break;
+            case Anchor::Cheeks: {
+                const Point a = (pt(50) + pt(117)) * 0.5f, b = (pt(280) + pt(346)) * 0.5f;
+                pivot = (a + b) * 0.5f;
+                span = (a - b).Length();
+                break;
+            }
+            default: {
+                const float temples = (pt(356) - pt(127)).Length();
+                const float jaw = (pt(454) - pt(234)).Length();
+                // Use both widths, with a small eye-distance floor for foreshortening.
+                if (!(temples > iod && temples < 4.5f * iod && jaw > iod && jaw < 4.5f * iod))
+                    return false;
+                span = std::max(temples * 0.7f + jaw * 0.3f, iod * 2.25f);
+                if (fit->anchor == Anchor::Clip) {
+                    // Consistently on the viewer's right when switching mirror.
+                    pivot = mirrored ? (pt(103) + pt(54)) * 0.5f : (pt(332) + pt(284)) * 0.5f;
+                }
+                break;
+            }
+        }
+        if (!(span > 0.65f * iod && span < 4.5f * iod && (pivot - eyes).Length() < height))
+            return false;
+        // One-Euro filtering already smooths the mesh. Suppress only residual
+        // micro-jitter, never interpolate across a move, zoom or slider change.
+        if (std::abs(span - lastSpan_) < std::min(1.0f, 0.015f * span))
+            span += (lastSpan_ - span) * 0.4f;
+        lastSpan_ = span;
+        const bool onFace = fit->anchor == Anchor::Lenses || fit->anchor == Anchor::Corners ||
+                            fit->anchor == Anchor::Cheeks;
+        pivot = pivot + down * (offset * iod * (onFace ? 1.2f : 1.4f) - fit->lift * height);
+        px = (fit->left + fit->right) * 0.5f;
+        py = fit->y;
+        sx = sy = span * fit->span * scale / (fit->right - fit->left);
+    }
+    // Place the centre of the trimmed texture relative to the original pivot.
+    const Point center = pivot + right * ((stickerTrimX_ + stickerW_ * 0.5f - px) * sx)
+                               + down * ((stickerTrimY_ + stickerH_ * 0.5f - py) * sy);
+    out = {center.x / width_, center.y / height_, stickerW_ * sx * 0.5f / height_,
+           stickerH_ * sy * 0.5f / height_, std::atan2(right.y, right.x)};
+    return std::isfinite(out.cx) && std::isfinite(out.cy) && out.hx > 0 && out.hy > 0;
 }
 
 void AnimatedFxFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
@@ -718,11 +852,14 @@ void AnimatedFxFilter::Update(const FaceLandmarks& lm, const TransformParams& xf
     const bool hasFace = lm.valid && lm.weight > 0.15f;
     float anchorX = 0.5f, anchorY = 0.35f;
     float faceSize = 0.14f, faceAng = 0.0f;
-    float stCx = 0.5f, stCy = 0.25f, stHalfX = 0.12f, stHalfY = 0.12f;
+    StickerPlacement st;
+    const bool stOn = p.stickerEnabled && stickerLoaded_ && hasFace && PlaceSticker(lm, xf, p, st);
+    if (!stOn) lastSpan_ = 0.0f;
 
     liveExpr_ = {};
-
-    if (hasFace) {
+    const bool anyExpr = p.exprSmile || p.exprMouth || p.exprWink || p.exprBrow;
+    if (hasFace && (anyExpr || smileBurst_ > 0.01f || mouthBurst_ > 0.01f ||
+                    winkBurst_ > 0.01f || browBurst_ > 0.01f)) {
         float lx, ly, rx, ry;
         pt(33, lx, ly);   // right-side outer eye
         pt(263, rx, ry);  // left-side outer eye
@@ -743,43 +880,10 @@ void AnimatedFxFilter::Update(const FaceLandmarks& lm, const TransformParams& xf
             faceAng = std::atan2(-dyEye, -dxEye);
         }
 
-        float fx, fy;
-        pt(10, fx, fy);  // top of forehead
         anchorX = 0.5f * (eyeLx + eyeRx);
         anchorY = 0.5f * (eyeLy + eyeRy);
 
-        // Smart sticker placement scaled by IOD and sticker aspect:
-        //   anchorMode 0: HeadTop (forehead + upward shift)
-        //   anchorMode 1: EyeBridge (centered on eyes, ideal for sunglasses & eye gems)
-        //   anchorMode 2: Cheeks (centered on upper cheekbones, ideal for cheek hearts)
-        const float sAsp = (float)stickerW_ / (float)std::max(1, stickerH_);
-        const float baseWidthMult =
-            (stickerAnchorMode_ == 1) ? 2.15f : ((stickerAnchorMode_ == 2) ? 2.25f : 2.35f);
-        const float wNorm = iod * baseWidthMult * std::max(0.35f, std::min(2.5f, p.stickerScale));
-        stHalfX = wNorm * 0.5f;
-        stHalfY = (wNorm / std::max(0.25f, sAsp)) * 0.5f;
-        const float upDirX = std::sin(faceAng);
-        const float upDirY = -std::cos(faceAng);
-        if (stickerAnchorMode_ == 1) {
-            const float shift = iod * (-p.stickerOffsetY * 1.2f);
-            stCx = anchorX + (upDirX * shift) / aspect;
-            stCy = anchorY + upDirY * shift;
-        } else if (stickerAnchorMode_ == 2) {
-            float nx, ny;
-            pt(4, nx, ny);  // nose tip
-            const float ckX = anchorX * 0.48f + nx * 0.52f;
-            const float ckY = anchorY * 0.48f + ny * 0.52f;
-            const float shift = iod * (-p.stickerOffsetY * 1.2f);
-            stCx = ckX + (upDirX * shift) / aspect;
-            stCy = ckY + upDirY * shift;
-        } else {
-            const float shift = iod * (0.45f - p.stickerOffsetY * 1.4f);
-            stCx = fx + (upDirX * shift) / aspect;
-            stCy = fy + upDirY * shift;
-        }
-
         // ---- 468-pt micro-expression metrics (0 extra AI models!) ----
-        const bool anyExpr = p.exprSmile || p.exprMouth || p.exprWink || p.exprBrow;
         if (anyExpr) {
             // Mouth width & aperture
             float mLx, mLy, mRx, mRy, mTx, mTy, mBx, mBy;
@@ -859,7 +963,6 @@ void AnimatedFxFilter::Update(const FaceLandmarks& lm, const TransformParams& xf
     const bool animOn = (p.animStyle > 0 && p.animStyle < kAnimStyleCount && p.animStrength > 0.005f);
     const bool burstOn = (smileBurst_ > 0.01f || mouthBurst_ > 0.01f || winkBurst_ > 0.01f ||
                           browBurst_ > 0.01f);
-    const bool stOn = p.stickerEnabled && stickerLoaded_ && hasFace;
     const bool anyOn = videoFxOn || animOn || burstOn || stOn;
 
     if (!anyOn) {
@@ -900,11 +1003,11 @@ void AnimatedFxFilter::Update(const FaceLandmarks& lm, const TransformParams& xf
         prog->SetUniformValue("faceSize", faceSize);
         prog->SetUniformValue("faceAngle", faceAng);
         prog->SetUniformValue("stickerOn", stOn ? 1.0f : 0.0f);
-        prog->SetUniformValue("stickerCx", stCx);
-        prog->SetUniformValue("stickerCy", stCy);
-        prog->SetUniformValue("stickerHx", stHalfX);
-        prog->SetUniformValue("stickerHy", stHalfY);
-        prog->SetUniformValue("stickerAngle", faceAng);
+        prog->SetUniformValue("stickerCx", st.cx);
+        prog->SetUniformValue("stickerCy", st.cy);
+        prog->SetUniformValue("stickerHx", st.hx);
+        prog->SetUniformValue("stickerHy", st.hy);
+        prog->SetUniformValue("stickerAngle", st.angle);
     });
 }
 
