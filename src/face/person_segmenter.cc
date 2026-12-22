@@ -82,46 +82,79 @@ void SampleRawPlanarRgb(const uint8_t* bgra, int w, int h, int stride, const Fra
     constexpr float kBarR = 0.067f, kBarG = 0.075f, kBarB = 0.094f;
     constexpr float kInv255 = 1.0f / 255.0f;
 
+    // Precompute X-axis bilinear indices & weights once per frame (dstW <= 512)
+    // instead of repeating division/clamp/bounds checks for every pixel.
+    struct XTap {
+        int off0;
+        int off1;
+        float wx;
+        bool inBar;
+    };
+    XTap xTaps[512];
+    std::vector<XTap> xTapsDyn;
+    XTap* xt = xTaps;
+    if (dstW > 512) {
+        xTapsDyn.resize((size_t)dstW);
+        xt = xTapsDyn.data();
+    }
+    const float invDstW = 1.0f / (float)dstW;
+    const float invFitW = 1.0f / fit.w;
+    const float xEnd = fit.x0 + fit.w;
+    const float maxFx = (float)(w - 1);
+    for (int x = 0; x < dstW; ++x) {
+        const float mx = ((float)x + 0.5f) * invDstW;
+        if (mx < fit.x0 || mx >= xEnd) {
+            xt[x] = {0, 0, 0.0f, true};
+            continue;
+        }
+        const float u = (mx - fit.x0) * invFitW;
+        const float fx = std::clamp(u * (float)w - 0.5f, 0.0f, maxFx);
+        const int x0 = (int)fx;
+        const int x1 = std::min(w - 1, x0 + 1);
+        xt[x] = {x0 * 4, x1 * 4, fx - (float)x0, false};
+    }
+
+    const float invDstH = 1.0f / (float)dstH;
+    const float invFitH = 1.0f / fit.h;
+    const float yEnd = fit.y0 + fit.h;
+    const float maxFy = (float)(h - 1);
     for (int y = 0; y < dstH; ++y) {
-        const float my = ((float)y + 0.5f) / (float)dstH;
+        const float my = ((float)y + 0.5f) * invDstH;
         const size_t rowOff = (size_t)y * dstW;
-        const bool rowInBar = (my < fit.y0 || my >= fit.y0 + fit.h);
+        if (my < fit.y0 || my >= yEnd) {
+            for (int x = 0; x < dstW; ++x) {
+                rPlane[rowOff + x] = kBarR;
+                gPlane[rowOff + x] = kBarG;
+                bPlane[rowOff + x] = kBarB;
+            }
+            continue;
+        }
+        const float v = (my - fit.y0) * invFitH;
+        const float fy = std::clamp(v * (float)h - 0.5f, 0.0f, maxFy);
+        const int y0 = (int)fy;
+        const int y1 = std::min(h - 1, y0 + 1);
+        const float wy = fy - (float)y0;
+        const float iy = (1.0f - wy) * kInv255;
+        const float cy = wy * kInv255;
+        const uint8_t* row0 = bgra + (size_t)y0 * stride;
+        const uint8_t* row1 = bgra + (size_t)y1 * stride;
         for (int x = 0; x < dstW; ++x) {
-            const float mx = ((float)x + 0.5f) / (float)dstW;
-            if (rowInBar || mx < fit.x0 || mx >= fit.x0 + fit.w) {
+            const XTap& t = xt[x];
+            if (t.inBar) {
                 rPlane[rowOff + x] = kBarR;
                 gPlane[rowOff + x] = kBarG;
                 bPlane[rowOff + x] = kBarB;
                 continue;
             }
-            const float u = (mx - fit.x0) / fit.w;
-            const float v = (my - fit.y0) / fit.h;
-
-            const float fx = std::max(0.0f, std::min((float)(w - 1), u * (float)w - 0.5f));
-            const float fy = std::max(0.0f, std::min((float)(h - 1), v * (float)h - 0.5f));
-            const int x0 = (int)fx;
-            const int y0 = (int)fy;
-            const int x1 = std::min(w - 1, x0 + 1);
-            const int y1 = std::min(h - 1, y0 + 1);
-            const float wx = fx - (float)x0;
-            const float wy = fy - (float)y0;
-            const float w00 = (1.0f - wx) * (1.0f - wy);
-            const float w10 = wx * (1.0f - wy);
-            const float w01 = (1.0f - wx) * wy;
-            const float w11 = wx * wy;
-
-            const uint8_t* p00 = bgra + (size_t)y0 * stride + (size_t)x0 * 4;
-            const uint8_t* p10 = bgra + (size_t)y0 * stride + (size_t)x1 * 4;
-            const uint8_t* p01 = bgra + (size_t)y1 * stride + (size_t)x0 * 4;
-            const uint8_t* p11 = bgra + (size_t)y1 * stride + (size_t)x1 * 4;
-
-            const float b = p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11;
-            const float g = p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11;
-            const float r = p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11;
-
-            rPlane[rowOff + x] = r * kInv255;
-            gPlane[rowOff + x] = g * kInv255;
-            bPlane[rowOff + x] = b * kInv255;
+            const float wx = t.wx;
+            const float ix = 1.0f - wx;
+            const uint8_t* p00 = row0 + t.off0;
+            const uint8_t* p10 = row0 + t.off1;
+            const uint8_t* p01 = row1 + t.off0;
+            const uint8_t* p11 = row1 + t.off1;
+            bPlane[rowOff + x] = (p00[0] * ix + p10[0] * wx) * iy + (p01[0] * ix + p11[0] * wx) * cy;
+            gPlane[rowOff + x] = (p00[1] * ix + p10[1] * wx) * iy + (p01[1] * ix + p11[1] * wx) * cy;
+            rPlane[rowOff + x] = (p00[2] * ix + p10[2] * wx) * iy + (p01[2] * ix + p11[2] * wx) * cy;
         }
     }
 }
@@ -161,6 +194,58 @@ void WarpMaskToCanvas(const uint8_t* maskRgba, int mw, int mh, const FrameFit& f
     const float dstMinX = (0.5f + xf.canvasOffX) - dstWn * 0.5f;
     const float dstMinY = (0.5f + xf.canvasOffY) - dstHn * 0.5f;
     const bool frameIdentity = xf.FrameIdentity();
+
+    // Fast path for 99% of live classroom frames: uncropped, unzoomed, unrotated
+    // (supports both normal and horizontal mirror) with 1D X lookup table.
+    if (frameIdentity && !hasZoom && !xf.flipV && xf.rotation == 0) {
+        struct MXTap {
+            int off0;
+            int off1;
+            float wx;
+        };
+        MXTap xTaps[1024];
+        std::vector<MXTap> xTapsDyn;
+        MXTap* xt = xTaps;
+        if (outW > 1024) {
+            xTapsDyn.resize((size_t)outW);
+            xt = xTapsDyn.data();
+        }
+        const float invOutW = 1.0f / (float)outW;
+        for (int x = 0; x < outW; ++x) {
+            float u = ((float)x + 0.5f) * invOutW;
+            if (xf.mirror) u = 1.0f - u;
+            const float sx = std::clamp((fit.x0 + u * fit.w) * (float)mw - 0.5f, minX, maxX);
+            const int x0 = (int)sx;
+            const int x1 = std::min(mw - 1, x0 + 1);
+            xt[x] = {x0 * 4, x1 * 4, sx - (float)x0};
+        }
+        const float invOutH = 1.0f / (float)outH;
+        for (int y = 0; y < outH; ++y) {
+            const float v = ((float)y + 0.5f) * invOutH;
+            const float sy = std::clamp((fit.y0 + v * fit.h) * (float)mh - 0.5f, minY, maxY);
+            const int y0 = (int)sy;
+            const int y1 = std::min(mh - 1, y0 + 1);
+            const float wy = sy - (float)y0;
+            const float iy = 1.0f - wy;
+            const uint8_t* row0 = maskRgba + (size_t)y0 * mw * 4;
+            const uint8_t* row1 = maskRgba + (size_t)y1 * mw * 4;
+            uint8_t* dstRow = rgbaOut.data() + (size_t)y * outW * 4;
+            for (int x = 0; x < outW; ++x) {
+                const MXTap& t = xt[x];
+                const float wx = t.wx;
+                const float ix = 1.0f - wx;
+                const float a0 = row0[t.off0] * ix + row0[t.off1] * wx;
+                const float a1 = row1[t.off0] * ix + row1[t.off1] * wx;
+                const uint8_t q = (uint8_t)std::clamp((int)(a0 * iy + a1 * wy + 0.5f), 0, 255);
+                uint8_t* px = dstRow + (size_t)x * 4;
+                px[0] = q;
+                px[1] = q;
+                px[2] = q;
+                px[3] = 255;
+            }
+        }
+        return;
+    }
 
     for (int y = 0; y < outH; ++y) {
         const float outV = ((float)y + 0.5f) / (float)outH;
@@ -292,6 +377,7 @@ struct PersonSegmenter::Impl {
     uint64_t generation = 1;
     int sourceW = 0, sourceH = 0;
     std::vector<float> pendingInput;
+    std::vector<float> submitScratch;  // reusable caller-side staging buffer (zero per-frame alloc)
     uint64_t pendingSeq = 0;
     double pendingSourceMs = 0;
     FrameFit pendingFit;
@@ -344,15 +430,18 @@ struct PersonSegmenter::Impl {
         const std::string path = modelDir + "\\rvm_mobilenetv3_fp32.onnx";
         const std::wstring wpath = NarrowPathToWide(path);
         try {
+            unsigned hw = std::thread::hardware_concurrency();
+            if (hw == 0) hw = 4;
+            const int rvmThreads = (hw >= 12) ? 4 : ((hw >= 8) ? 3 : 2);
             Ort::SessionOptions opt;
-            opt.SetIntraOpNumThreads(6);
+            opt.SetIntraOpNumThreads(rvmThreads);
             opt.SetInterOpNumThreads(1);
             opt.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
             opt.AddConfigEntry("session.intra_op.allow_spinning", "0");
             rvmSess = std::make_unique<Ort::Session>(*env, wpath.c_str(), opt);
             ResetRvmRecurrent();
-            Logf("[SEG] RVM HD Hair model ready (%dx%d, downsample=%.2f)", kRvmWidth, kRvmHeight,
-                 kRvmDownsampleRatio);
+            Logf("[SEG] RVM HD Hair model ready (%dx%d, downsample=%.2f, threads=%d)", kRvmWidth,
+                 kRvmHeight, kRvmDownsampleRatio, rvmThreads);
             return true;
         } catch (const std::exception& e) {
             Logf("[SEG] failed to load RVM HD model: %s", e.what());
@@ -595,9 +684,12 @@ bool PersonSegmenter::Init(const std::string& modelDir, std::string& err) {
     impl->ResetRvmRecurrent();
 
     try {
+        unsigned hw = std::thread::hardware_concurrency();
+        if (hw == 0) hw = 4;
+        const int fastThreads = (hw >= 8) ? 3 : 2;
         impl->env = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "beauty_vcam_seg");
         Ort::SessionOptions opt;
-        opt.SetIntraOpNumThreads(4);
+        opt.SetIntraOpNumThreads(fastThreads);
         opt.SetInterOpNumThreads(1);
         opt.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
         opt.AddConfigEntry("session.intra_op.allow_spinning", "0");
@@ -696,8 +788,7 @@ void PersonSegmenter::Submit(const uint8_t* bgra, int width, int height, int str
     const int dstH = rvm ? kRvmHeight : impl_->fastH;
 
     const FrameFit fit = ComputeFit(width, height, dstW, dstH);
-    std::vector<float> buf;
-    SampleRawPlanarRgb(bgra, width, height, stride, fit, dstW, dstH, buf);
+    SampleRawPlanarRgb(bgra, width, height, stride, fit, dstW, dstH, impl_->submitScratch);
 
     // The transform is applied to the OUTPUT matte (WarpPortraitMaskToCanvas) with
     // the current frame's parameters, never to what the model sees.
@@ -706,7 +797,7 @@ void PersonSegmenter::Submit(const uint8_t* bgra, int width, int height, int str
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         if (impl_->stop || epoch != impl_->generation) return;
-        impl_->pendingInput.swap(buf);
+        impl_->pendingInput.swap(impl_->submitScratch);
         impl_->pendingSeq = seq;
         impl_->pendingSourceMs = sourceMs;
         impl_->pendingFit = fit;

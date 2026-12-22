@@ -1,4 +1,5 @@
 #include "beauty/freq_skin_filter.h"
+#include "beauty/gl_fast_ops.h"
 
 #include <gpupixel/gpupixel.h>
 #include "core/gpupixel_context.h"
@@ -270,6 +271,7 @@ bool FreqSkinFilter::Init(const std::string& name) {
 
 void FreqSkinFilter::Shutdown() {
     if (!filter_ && !map_ && !neutral_) return;
+    mapActive_ = false;
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
         map_.reset(); neutral_.reset(); filter_.reset();
     });
@@ -277,14 +279,36 @@ void FreqSkinFilter::Shutdown() {
 
 void FreqSkinFilter::Update(int w, int h, const FreqSkinParams& p, const PortraitMap* m) {
     if (!filter_) return;
-    map_.reset();
-    if (m && m->confidence>0 && m->w>0 && m->h>0 && !m->rgba.empty()) {
-        map_ = gpupixel::SourceImage::CreateFromBuffer(m->kSize,m->kSize,4,m->rgba.data());
+    const bool validMap = (m && m->confidence > 0 && m->w > 0 && m->h > 0 && !m->rgba.empty());
+    if (!validMap) {
+        if (!mapActive_) return;
+        mapActive_ = false;
+        gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
+            auto* prog = filter_->GetGlProgram();
+            if (!prog) return;
+            prog->SetUniformValue("faceRect",0.f,0.f,1.f,1.f);
+            prog->SetUniformValue("skinSample",0.f,0.f,0.f,0.f);
+        });
+        return;
     }
+
+    // Reuse persistent kSize x kSize SourceImage via glTexSubImage2D inside the
+    // same SyncRunWithContext as the uniforms (zero per-frame texture alloc & 1 hop).
+    bool needCreate = (!map_ || !glfast::Ready());
+    if (needCreate) {
+        map_ = gpupixel::SourceImage::CreateFromBuffer(m->kSize, m->kSize, 4, m->rgba.data());
+    }
+    mapActive_ = (map_ != nullptr);
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
+        if (!needCreate && map_) {
+            auto fb = map_->GetFramebuffer();
+            if (!fb || !glfast::UploadRgbaSubImage(fb->GetTexture(), m->kSize, m->kSize, m->rgba.data())) {
+                mapActive_ = false;
+            }
+        }
         auto* prog = filter_->GetGlProgram();
         if (!prog) return;
-        if (!map_) {
+        if (!mapActive_) {
             prog->SetUniformValue("faceRect",0.f,0.f,1.f,1.f);
             prog->SetUniformValue("skinSample",0.f,0.f,0.f,0.f);
             return;
@@ -300,6 +324,6 @@ void FreqSkinFilter::Update(int w, int h, const FreqSkinParams& p, const Portrai
 }
 
 void FreqSkinFilter::RenderMapInput() {
-    if (filter_) filter_->SetInputFramebuffer((map_ ? map_ : neutral_)->GetFramebuffer(),
+    if (filter_) filter_->SetInputFramebuffer(((mapActive_ && map_) ? map_ : neutral_)->GetFramebuffer(),
                                                gpupixel::NoRotation, 1);
 }

@@ -76,6 +76,7 @@ public:
     gpupixel::Filter* Raw() const { return filter_.get(); }
     std::shared_ptr<gpupixel::Filter> Shared() const { return filter_; }
     bool Ready() const { return filter_ != nullptr; }
+    bool IsActive() const { return wasActive_; }
 
 private:
     struct Materials;

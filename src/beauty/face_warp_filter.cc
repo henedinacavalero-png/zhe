@@ -2,6 +2,7 @@
 // face_warp_filter.cc - GPU 16-bit Dense Displacement Field Face Sculpting Engine
 // ------------------------------------------------------------------
 #include "beauty/face_warp_filter.h"
+#include "beauty/gl_fast_ops.h"
 
 #include <gpupixel/gpupixel.h>
 
@@ -139,6 +140,12 @@ void FaceWarpFilter::RenderDispInput() {
     if (src) src->Render();
 }
 
+void FaceWarpFilter::BindDispInputOnGlThread() {
+    if (!filter_) return;
+    auto& src = (activeNow_ && dispSource_) ? dispSource_ : dummyDispSource_;
+    if (src) filter_->SetInputFramebuffer(src->GetFramebuffer(), gpupixel::NoRotation, 1);
+}
+
 void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
                             const FaceWarpParams& p) {
     if (!filter_) return;
@@ -164,7 +171,6 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
     if (!on) {
         if (wasActive_) {
             wasActive_ = false;
-            dispSource_.reset();
             if (dummyDispSource_) dummyDispSource_->AddSink(filter_, 1);
             gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
                 gpupixel::GPUPixelGLProgram* prog = filter_->GetGlProgram();
@@ -894,18 +900,33 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
     auto encode = [](float uv) {
         return (int)std::lround(32768.0f + ClampF(uv / kMaxDisp, -1.0f, 1.0f) * 32767.0f);
     };
-    maxShiftPx_ = 0.0f;
+    const float invAspect = 1.0f / aspect;
+    const float wF = (float)width_;
+    const float hF = (float)height_;
+    float maxShiftSq = 0.0f;
     for (size_t i = 0; i < dispX_.size(); ++i) {
-        const int qx = encode(dispX_[i] / aspect), qy = encode(dispY_[i]);
-        dispX_[i] = (qx - 32768) * (kMaxDisp / 32767.0f);
-        dispY_[i] = (qy - 32768) * (kMaxDisp / 32767.0f);
-        maxShiftPx_ = std::max(maxShiftPx_, std::hypot(dispX_[i] * width_, dispY_[i] * height_));
         uint8_t* dst = dispRgba_.data() + i * 4;
+        if (dispX_[i] == 0.0f && dispY_[i] == 0.0f) {
+            dst[0] = 128;
+            dst[1] = 0;
+            dst[2] = 128;
+            dst[3] = 0;
+            continue;
+        }
+        const int qx = encode(dispX_[i] * invAspect), qy = encode(dispY_[i]);
+        const float dx = (qx - 32768) * (kMaxDisp / 32767.0f);
+        const float dy = (qy - 32768) * (kMaxDisp / 32767.0f);
+        dispX_[i] = dx;
+        dispY_[i] = dy;
+        const float sx = dx * wF, sy = dy * hF;
+        const float s2 = sx * sx + sy * sy;
+        if (s2 > maxShiftSq) maxShiftSq = s2;
         dst[0] = (uint8_t)(qx >> 8);
         dst[1] = (uint8_t)(qx & 0xFF);
         dst[2] = (uint8_t)(qy >> 8);
         dst[3] = (uint8_t)(qy & 0xFF);
     }
+    maxShiftPx_ = std::sqrt(maxShiftSq);
 
     // Invert q + D(q) = source. Newton uses the exact bilinear derivatives
     // within the cell. Keep the best residual across cell crossings, and never
@@ -945,19 +966,28 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
         warpedScreenLm_.pts[id * 2 + 1] = best.y;
     }
 
-    auto src = gpupixel::SourceImage::CreateFromBuffer(kGridW, kGridH, 4, dispRgba_.data());
-    // Never render a previous pose while reporting current landmarks if the
-    // secondary input could not be allocated. The dummy texture encodes zero.
-    if (!src) {
-        activeNow_ = false;
-        dispSource_.reset();
-        if (dummyDispSource_) dummyDispSource_->AddSink(filter_, 1);
-    } else {
-        src->AddSink(filter_, 1);
-        dispSource_ = src;
+    // Reuse persistent 256x144 displacement SourceImage via glTexSubImage2D inside
+    // the same SyncRunWithContext as the uniforms (saves per-frame alloc + 1 thread hop).
+    bool needCreate = (!dispSource_ || !glfast::Ready());
+    if (needCreate) {
+        auto src = gpupixel::SourceImage::CreateFromBuffer(kGridW, kGridH, 4, dispRgba_.data());
+        if (!src) {
+            activeNow_ = false;
+            dispSource_.reset();
+            if (dummyDispSource_) dummyDispSource_->AddSink(filter_, 1);
+        } else {
+            src->AddSink(filter_, 1);
+            dispSource_ = src;
+        }
     }
 
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
+        if (!needCreate && dispSource_) {
+            auto fb = dispSource_->GetFramebuffer();
+            if (!fb || !glfast::UploadRgbaSubImage(fb->GetTexture(), kGridW, kGridH, dispRgba_.data())) {
+                activeNow_ = false;
+            }
+        }
         gpupixel::GPUPixelGLProgram* prog = filter_->GetGlProgram();
         if (prog) {
             prog->SetUniformValue("warpOn", activeNow_ ? 1.0f : 0.0f);

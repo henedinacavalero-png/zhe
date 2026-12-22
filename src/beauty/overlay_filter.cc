@@ -315,6 +315,12 @@ void OverlayFilter::RenderOverlayInput() {
     if (activeTex_) activeTex_->Render();
 }
 
+void OverlayFilter::BindOverlayInputOnGlThread() {
+    if (filter_ && activeTex_) {
+        filter_->SetInputFramebuffer(activeTex_->GetFramebuffer(), gpupixel::NoRotation, 1);
+    }
+}
+
 void OverlayFilter::Shutdown() {
     if (!filter_ && !activeTex_ && !emptyTex_) return;
     auto f = filter_;

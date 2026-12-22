@@ -2,6 +2,7 @@
 // chroma_key_filter.cc
 // ------------------------------------------------------------------
 #include "beauty/chroma_key_filter.h"
+#include "beauty/gl_fast_ops.h"
 #include "beauty/chroma_preview.h"
 #include "face/face_tracker.h"
 
@@ -517,21 +518,51 @@ void ChromaKeyFilter::SetPortraitMask(const PortraitMask& mask) {
     if (mask.valid && expected && mask.rgba.size() == expected && maskValid_ && maskSource_ &&
         revision == lastMaskRevision_ && mask.generation == lastMaskGeneration_) return;
 
-    std::shared_ptr<gpupixel::SourceImage> src;
-    if (mask.valid && expected && mask.rgba.size() == expected)
-        src = gpupixel::SourceImage::CreateFromBuffer(mw, mh, 4, mask.rgba.data());
+    const bool hasPixels = mask.valid && expected && mask.rgba.size() == expected;
+    if (!hasPixels) {
+        if (maskValid_) {
+            maskValid_ = false;
+            lastMaskRevision_ = lastMaskGeneration_ = 0;
+            if (dummyMaskSource_) dummyMaskSource_->AddSink(filter_, 2);
+        }
+        return;
+    }
+
+    // Fast path: reuse existing GPU texture of the same dimensions via glTexSubImage2D
+    // (eliminates per-frame SourceImage heap alloc, image_bytes_ copy and glTexImage2D churn).
+    if (maskSource_ && maskWidth_ == mw && maskHeight_ == mh && glfast::Ready()) {
+        bool subOk = false;
+        gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
+            auto fb = maskSource_->GetFramebuffer();
+            if (fb && fb->GetTexture() != 0) {
+                subOk = glfast::UploadRgbaSubImage(fb->GetTexture(), mw, mh, mask.rgba.data());
+            }
+        });
+        if (subOk) {
+            maskSource_->AddSink(filter_, 2);
+            maskValid_ = true;
+            lastMaskRevision_ = revision;
+            lastMaskGeneration_ = mask.generation;
+            return;
+        }
+    }
+
+    auto src = gpupixel::SourceImage::CreateFromBuffer(mw, mh, 4, mask.rgba.data());
     // An upload failure must not silently keep a previous person's silhouette.
     if (!src) {
         if (maskValid_) {
             maskValid_ = false;
             lastMaskRevision_ = lastMaskGeneration_ = 0;
             maskSource_.reset();
+            maskWidth_ = maskHeight_ = 0;
             if (dummyMaskSource_) dummyMaskSource_->AddSink(filter_, 2);
         }
         return;
     }
     src->AddSink(filter_, 2);
     maskSource_ = src;
+    maskWidth_ = mw;
+    maskHeight_ = mh;
     maskValid_ = true;
     lastMaskRevision_ = revision;
     lastMaskGeneration_ = mask.generation;
@@ -558,6 +589,9 @@ void ChromaKeyFilter::SetParams(const ChromaKeyParams& p) {
                          Diff(p.bgBlur, params_.bgBlur) || p.bgMode != params_.bgMode ||
                          p.solidIndex != params_.solidIndex || p.protectPerson != params_.protectPerson;
     if (!changed && uploaded_) {
+        if (effBgMode == lastEffBgMode_ && maskValid_ == lastMaskReady_) return;
+        lastEffBgMode_ = effBgMode;
+        lastMaskReady_ = maskValid_;
         gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
             gpupixel::GPUPixelGLProgram* prog = filter_->GetGlProgram();
             if (prog) {
@@ -569,6 +603,8 @@ void ChromaKeyFilter::SetParams(const ChromaKeyParams& p) {
     }
     params_ = p;
     uploaded_ = true;
+    lastEffBgMode_ = effBgMode;
+    lastMaskReady_ = maskValid_;
 
     const SolidBgPreset& sb = GetSolidBgPreset(params_.solidIndex);
     const float sim = std::max(0.0f, std::min(1.0f, params_.similarity));
@@ -607,17 +643,18 @@ void ChromaKeyFilter::ResetHistory() {
     previousMs_ = 0;
 }
 
-void ChromaKeyFilter::PrepareEdges(const std::shared_ptr<gpupixel::SourceImage>& source,
-                                   const TransformParams& framing, const FaceLandmarks& face,
-                                   int64_t captureMs, bool bypass) {
+void ChromaKeyFilter::PrepareEdgesOnGlThread(const std::shared_ptr<gpupixel::SourceImage>& source,
+                                             const TransformParams& framing,
+                                             const FaceLandmarks& face, int64_t captureMs,
+                                             bool bypass) {
     const bool key = params_.enabled && params_.keyMode == 1;
     const bool history = key && previous_ && captureMs > previousMs_ && captureMs - previousMs_ <= 80;
-    // Do not Render() the old SourceImage: it also feeds the live transform.
-    // Bind its texture directly, before the background and mask arrive.
     auto prior = history ? previous_ : dummySource_;
+    const bool prevWasBgra = previousBgra_;
     if (!bypass) {
         previous_ = key && captureMs > 0 ? source : nullptr;
         previousMs_ = captureMs;
+        previousBgra_ = framing.swapRB;
     }
     const float aspect = float(width_)/height_;
     float cx = 0, cy = 0, iw = 0, ih = 0, ax = 1, ay = 0;
@@ -639,26 +676,29 @@ void ChromaKeyFilter::PrepareEdges(const std::shared_ptr<gpupixel::SourceImage>&
             ih = 1.65f/h;
         }
     }
-    // Raw textures have no crop, rotation or mirror baked in. Invert the
-    // current canvas basis, so reframing doesn't cause a shifted double edge.
     const chroma::Preview view(framing, width_, height_, 0, width_, false);
     const float det = view.ax*view.by - view.ay*view.bx;
+    filter_->SetInputFramebuffer(prior->GetFramebuffer(), gpupixel::NoRotation, 3);
+    auto* prog = filter_->GetGlProgram();
+    if (!prog || !key) return;
+    prog->SetUniformValue("faceOval", cx, cy, iw, ih);
+    prog->SetUniformValue("faceAxis", gpupixel::Vector2(ax,ay));
+    if (history && std::fabs(det) > 1e-8f) {
+        prog->SetUniformValue("prevX", view.by/det, -view.bx/det,
+                              (view.y0*view.bx-view.x0*view.by)/det, 1.f);
+        prog->SetUniformValue("prevY", -view.ay/det, view.ax/det,
+                              (view.x0*view.ay-view.y0*view.ax)/det, prevWasBgra ? 1.f : 0.f);
+    } else {
+        prog->SetUniformValue("prevX", 0.f, 0.f, 0.f, 0.f);
+    }
+}
+
+void ChromaKeyFilter::PrepareEdges(const std::shared_ptr<gpupixel::SourceImage>& source,
+                                   const TransformParams& framing, const FaceLandmarks& face,
+                                   int64_t captureMs, bool bypass) {
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
-        filter_->SetInputFramebuffer(prior->GetFramebuffer(), gpupixel::NoRotation, 3);
-        auto* prog = filter_->GetGlProgram();
-        if (!prog || !key) return;
-        prog->SetUniformValue("faceOval", cx, cy, iw, ih);
-        prog->SetUniformValue("faceAxis", gpupixel::Vector2(ax,ay));
-        if (history && std::fabs(det) > 1e-8f) {
-            prog->SetUniformValue("prevX", view.by/det, -view.bx/det,
-                                  (view.y0*view.bx-view.x0*view.by)/det, 1.f);
-            prog->SetUniformValue("prevY", -view.ay/det, view.ax/det,
-                                  (view.x0*view.ay-view.y0*view.ax)/det, previousBgra_ ? 1.f : 0.f);
-        } else {
-            prog->SetUniformValue("prevX", 0.f, 0.f, 0.f, 0.f);
-        }
+        PrepareEdgesOnGlThread(source, framing, face, captureMs, bypass);
     });
-    if (!bypass) previousBgra_ = framing.swapRB;
 }
 
 void ChromaKeyFilter::RenderBackgroundInput() {
@@ -667,4 +707,12 @@ void ChromaKeyFilter::RenderBackgroundInput() {
     if (bgSrc) bgSrc->Render();
     auto& mSrc = (maskValid_ && maskSource_) ? maskSource_ : dummyMaskSource_;
     if (mSrc) mSrc->Render();
+}
+
+void ChromaKeyFilter::BindBackgroundInputOnGlThread() {
+    if (!filter_) return;
+    auto& bgSrc = (bgLoaded_ && bgSource_) ? bgSource_ : dummySource_;
+    if (bgSrc) filter_->SetInputFramebuffer(bgSrc->GetFramebuffer(), gpupixel::NoRotation, 1);
+    auto& mSrc = (maskValid_ && maskSource_) ? maskSource_ : dummyMaskSource_;
+    if (mSrc) filter_->SetInputFramebuffer(mSrc->GetFramebuffer(), gpupixel::NoRotation, 2);
 }

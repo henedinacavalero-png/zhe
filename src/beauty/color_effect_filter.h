@@ -77,6 +77,7 @@ public:
     // Must be called once per frame right before SourceImage::Render() so slot 1
     // marks ready inside GPUPixel's multi-input sink without re-uploading pixels.
     void RenderLutInput();
+    void BindLutInputOnGlThread();
 
     gpupixel::Filter* Raw() const { return filter_.get(); }
     std::shared_ptr<gpupixel::Filter> Shared() const { return filter_; }

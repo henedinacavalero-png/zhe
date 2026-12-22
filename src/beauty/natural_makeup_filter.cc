@@ -1,5 +1,6 @@
 // Local post-sculpt UV patches + a single GLSL 1.20 colour composite.
 #include "beauty/natural_makeup_filter.h"
+#include "beauty/gl_fast_ops.h"
 #include "frame.h"
 
 #include <gpupixel/gpupixel.h>
@@ -458,6 +459,7 @@ struct NaturalMakeupFilter::Materials {
     std::array<Tile,4> tiles;
     std::vector<Pixel> pixels;
     bool useTexture = false;
+    bool pendingSubUpload = false;
     EyeMotion motion[2];
 
     bool Prepare(const Face& f, const NaturalMakeupParams& p, float& open,
@@ -474,6 +476,7 @@ struct NaturalMakeupFilter::Materials {
             BuildEye(tiles[2+i],f,kEyes[i],p,offset,blink);
         }
         useTexture = false;
+        pendingSubUpload = false;
         for (const Tile& t : tiles) useTexture |= !t.triangles.empty();
         if (useTexture) pixels.assign(kAtlasW*kAtlasH,Pixel{});
         for (int i = 0; i < 4; ++i) {
@@ -482,6 +485,10 @@ struct NaturalMakeupFilter::Materials {
         }
         if (!useTexture) return true;
         static_assert(sizeof(Pixel) == 4, "RGBA upload must be packed");
+        if (texture && glfast::Ready()) {
+            pendingSubUpload = true;
+            return true;
+        }
         texture = gpupixel::SourceImage::CreateFromBuffer(kAtlasW,kAtlasH,4,pixels.front().data());
         return texture != nullptr;
     }
@@ -572,6 +579,14 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
     if (!on && !wasActive_) return;
     wasActive_ = on;
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
+        if (on && materials_->pendingSubUpload && materials_->texture) {
+            auto fb = materials_->texture->GetFramebuffer();
+            if (fb) {
+                glfast::UploadRgbaSubImage(fb->GetTexture(), kAtlasW, kAtlasH,
+                                           materials_->pixels.front().data());
+            }
+            materials_->pendingSubUpload = false;
+        }
         auto* prog = filter_->GetGlProgram();
         prog->SetUniformValue("weight",on ? (lm.weight * lm.yawFactor) : 0.0f);
         if (!on) return;

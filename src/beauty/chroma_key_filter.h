@@ -88,12 +88,19 @@ public:
 
     void SetParams(const ChromaKeyParams& p);
     void ResetHistory();
+    bool UsesSource(const std::shared_ptr<gpupixel::SourceImage>& s) const {
+        return previous_ && previous_ == s;
+    }
     void PrepareEdges(const std::shared_ptr<gpupixel::SourceImage>& source,
                       const TransformParams& framing, const FaceLandmarks& face,
                       int64_t captureMs, bool bypass);
+    void PrepareEdgesOnGlThread(const std::shared_ptr<gpupixel::SourceImage>& source,
+                                const TransformParams& framing, const FaceLandmarks& face,
+                                int64_t captureMs, bool bypass);
 
     // Fires slot 1 (background) and slot 2 (AI mask) before slot 0 renders.
     void RenderBackgroundInput();
+    void BindBackgroundInputOnGlThread();
 
 private:
     bool UploadBgRgba(const uint8_t* rgba, int w, int h);
@@ -114,8 +121,12 @@ private:
     std::string loadedPath_;
     bool bgLoaded_ = false;
     bool maskValid_ = false;
+    int maskWidth_ = 0;
+    int maskHeight_ = 0;
     uint64_t lastMaskRevision_ = 0;
     uint64_t lastMaskGeneration_ = 0;
+    int lastEffBgMode_ = -1;
+    bool lastMaskReady_ = false;
     bool uploaded_ = false;
     ChromaKeyParams params_;
 };

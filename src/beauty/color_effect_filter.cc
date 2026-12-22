@@ -436,6 +436,12 @@ void ColorEffectFilter::RenderLutInput() {
     if (activeLut_) activeLut_->Render();
 }
 
+void ColorEffectFilter::BindLutInputOnGlThread() {
+    if (filter_ && activeLut_) {
+        filter_->SetInputFramebuffer(activeLut_->GetFramebuffer(), gpupixel::NoRotation, 1);
+    }
+}
+
 void ColorEffectFilter::Shutdown() {
     if (!filter_ && !activeLut_ && !identityLut_) return;
     auto f = filter_;

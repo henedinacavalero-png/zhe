@@ -23,10 +23,12 @@ public:
     bool Init(const std::string& name = "FreqSkinFilter");
     void Shutdown();
     bool Ready() const { return filter_ != nullptr; }
+    bool IsActive() const { return mapActive_; }
     std::shared_ptr<gpupixel::Filter> Shared() const { return filter_; }
     void Update(int width, int height, const FreqSkinParams& params, const PortraitMap* map);
     void RenderMapInput();
 private:
     std::shared_ptr<gpupixel::Filter> filter_;
     std::shared_ptr<gpupixel::SourceImage> neutral_, map_;
+    bool mapActive_ = false;
 };

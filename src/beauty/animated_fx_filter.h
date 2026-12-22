@@ -79,6 +79,7 @@ public:
     void Shutdown();
 
     bool Ready() const { return filter_ != nullptr; }
+    bool IsActive() const { return wasActive_; }
     std::shared_ptr<gpupixel::Filter> Shared() const { return filter_; }
 
     void SetImageSize(int width, int height);
@@ -95,6 +96,7 @@ public:
 
     // Fires slot 1 (sticker texture or 1x1 dummy) before slot 0 renders.
     void RenderStickerInput();
+    void BindStickerInputOnGlThread();
 
 private:
     struct StickerPlacement {

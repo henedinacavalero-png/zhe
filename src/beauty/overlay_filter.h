@@ -57,6 +57,7 @@ public:
 
     // Call once per frame right before SourceImage::Render() to mark slot 1 ready.
     void RenderOverlayInput();
+    void BindOverlayInputOnGlThread();
 
     gpupixel::Filter* Raw() const { return filter_.get(); }
     std::shared_ptr<gpupixel::Filter> Shared() const { return filter_; }

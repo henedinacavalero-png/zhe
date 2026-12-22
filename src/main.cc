@@ -3218,8 +3218,115 @@ int RunBeautyProbe(const std::string& root) {
                faceWarpOk ? "OK" : "FAIL");
     }
 
+    // Zero-loss dynamic pass bypass verification: compare bit-exact RGBA readback
+    // between full static 8-filter + SinkRawData chain vs dynamic skip + direct FBO readback.
+    bool perfParityOk = true;
+    {
+        static constexpr float kProbeFace2[] = {
+#include "beauty/probe_face.inc"
+        };
+        FaceLandmarks flm;
+        flm.valid = true;
+        flm.weight = 1.0f;
+        float fx0 = 1, fx1 = 0, fy0 = 1, fy1 = 0;
+        for (int i = 0; i < FaceLandmarks::kCount; ++i) {
+            flm.pts[2 * i] = kProbeFace2[2 * i];
+            flm.pts[2 * i + 1] = kProbeFace2[2 * i + 1];
+            fx0 = std::min(fx0, flm.pts[2 * i]); fx1 = std::max(fx1, flm.pts[2 * i]);
+            fy0 = std::min(fy0, flm.pts[2 * i + 1]); fy1 = std::max(fy1, flm.pts[2 * i + 1]);
+        }
+        flm.boxX = fx0; flm.boxY = fy0; flm.boxW = fx1 - fx0; flm.boxH = fy1 - fy0;
+
+        auto makeCase = [](const char* n, BeautyParams bp) {
+            bp.autoColorAlign = false;
+            return std::make_pair(n, bp);
+        };
+        BeautyParams pOrig;
+        BeautyParams pSkinSculpt;
+        ApplyNaturalPortrait(pSkinSculpt);
+        BeautyParams pMakeup = pSkinSculpt;
+        ApplyMakeupPreset(1, pMakeup);
+        BeautyParams pFilter = pSkinSculpt;
+        pFilter.toneStyle = 5;
+        pFilter.toneStrength = 6.0f;
+        pFilter.sharpen = 3.0f;
+        BeautyParams pChroma = pSkinSculpt;
+        pChroma.chromaEnabled = true;
+        pChroma.chromaKeyMode = 1;
+        pChroma.chromaBgMode = 0;
+
+        const std::pair<const char*, BeautyParams> parityCases[] = {
+            makeCase("original", pOrig),
+            makeCase("skin+sculpt", pSkinSculpt),
+            makeCase("skin+makeup", pMakeup),
+            makeCase("skin+filter", pFilter),
+            makeCase("skin+chroma", pChroma),
+        };
+        engine.SetFluentMode(true);
+        printf("\n=========== dynamic-bypass parity & 1080p perf ===========\n");
+        for (const auto& tc : parityCases) {
+            engine.SetLandmarks(flm);
+            engine.SetDynamicBypassEnabled(false);
+            bool okA = engine.Process(in, tc.second) && engine.Output();
+            std::vector<uint8_t> ref;
+            if (okA) ref.assign(engine.Output(), engine.Output() + (size_t)engine.OutputWidth() * engine.OutputHeight() * 4);
+
+            engine.SetDynamicBypassEnabled(true);
+            bool okB = engine.Process(in, tc.second) && engine.Output();
+            int maxDiff = 255;
+            if (okA && okB && ref.size() == (size_t)engine.OutputWidth() * engine.OutputHeight() * 4) {
+                maxDiff = 0;
+                const uint8_t* got = engine.Output();
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    const int d = std::abs((int)ref[i] - (int)got[i]);
+                    if (d > maxDiff) maxDiff = d;
+                }
+            }
+            const bool pass = okA && okB && maxDiff == 0;
+            perfParityOk = perfParityOk && pass;
+            printf("  parity %-12s : maxDelta=%d passes=%d -> %s\n", tc.first, maxDiff,
+                   engine.LastActivePassCount(), pass ? "OK" : "FAIL");
+        }
+
+        // Warm 1080p multi-scenario timing: full static 9-pass chain vs dynamic bypass + direct readback.
+        Frame hd;
+        hd.Allocate(1920, 1080, PixelFormat::BGRA);
+        for (int y = 0; y < 1080; ++y) {
+            uint8_t* row = hd.data.data() + (size_t)y * hd.stride;
+            for (int x = 0; x < 1920; ++x) {
+                row[x * 4 + 0] = (uint8_t)(90 + (x & 63));
+                row[x * 4 + 1] = (uint8_t)(130 + (y & 63));
+                row[x * 4 + 2] = (uint8_t)(170 + ((x + y) & 31));
+                row[x * 4 + 3] = 255;
+            }
+        }
+        auto bench1080 = [&](const char* label, const BeautyParams& bp) {
+            engine.SetLandmarks(flm);
+            auto measure = [&](bool dyn) {
+                engine.SetDynamicBypassEnabled(dyn);
+                for (int i = 0; i < 4; ++i) engine.Process(hd, bp);  // warm up
+                constexpr int kRuns = 25;
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < kRuns; ++i) engine.Process(hd, bp);
+                return std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - t0).count() / kRuns;
+            };
+            const double fullMs = measure(false);
+            const double optMs = measure(true);
+            printf("  1080p  %-12s : full=%.2fms -> opt=%.2fms (passes=%d, %.1f%% faster)\n",
+                   label, fullMs, optMs, engine.LastActivePassCount(),
+                   fullMs > 0.01 ? (100.0 * (fullMs - optMs) / fullMs) : 0.0);
+        };
+        bench1080("original", pOrig);
+        bench1080("skin+sculpt", pSkinSculpt);
+        bench1080("skin+makeup", pMakeup);
+        bench1080("skin+filter", pFilter);
+        engine.SetDynamicBypassEnabled(true);
+        engine.SetLandmarks({});
+    }
+
     // Smart auto-color alignment removed from UI/engine; skip legacy autoAlign check.
-    animFxOk = animFxOk && denseWarpOk && faceSkinOk && faceWarpOk;
+    animFxOk = animFxOk && denseWarpOk && faceSkinOk && faceWarpOk && perfParityOk;
     const bool bypassOk = (detailBypass > 0 && detailOrig > 0 && fabs(detailBypass - detailOrig) < 0.001);
     if (detailBypass > 0 && detailOrig > 0) {
         printf("bypass           : detail %.3f vs original %.3f (delta %.4f)\n", detailBypass,
@@ -4792,6 +4899,25 @@ int main(int argc, char** argv) {
     bool tracking = false;
     uint64_t uploadSeq = 0;
     double lastSegSubmit = 0, lastInput = 0, missingSince = 0;
+    // Cached warped portrait mask: skips redundant 512x288 CPU warp & GPU upload when
+    // RVM hasn't published a new frame and framing hasn't changed.
+    PortraitMask cachedWarpedMask;
+    uint64_t cachedMaskSeq = 0, cachedMaskGen = 0;
+    int cachedMaskW = 0, cachedMaskH = 0, cachedMaskOutH = 0;
+    TransformParams cachedMaskXf{};
+    bool cachedMaskValid = false;
+    // Sparse 32x18 luma grid for motion-adaptive RVM submission cadence (< 0.03 ms/frame).
+    std::array<uint8_t, 32 * 18> segMotionGrid{};
+    bool segMotionPrimed = false;
+    auto sameMaskFraming = [](const TransformParams& a, const TransformParams& b) {
+        auto eq = [](float x, float y) { return std::fabs(x - y) < 0.0005f; };
+        return eq(a.zoom, b.zoom) && eq(a.panX, b.panX) && eq(a.panY, b.panY) &&
+               a.mirror == b.mirror && a.flipV == b.flipV && a.rotation == b.rotation &&
+               a.crop43 == b.crop43 && eq(a.cropL, b.cropL) && eq(a.cropR, b.cropR) &&
+               eq(a.cropT, b.cropT) && eq(a.cropB, b.cropB) &&
+               eq(a.canvasScale, b.canvasScale) && eq(a.canvasOffX, b.canvasOffX) &&
+               eq(a.canvasOffY, b.canvasOffY);
+    };
     auto resetSource = [&]() {
         if (trackerState.load() == 2) faceTracker.ResetTemporal();
         if (segState.load() == 2) personSegmenter.ResetTemporal();
@@ -4800,6 +4926,10 @@ int main(int argc, char** argv) {
         segMode = 0;
         engine.SetLandmarks({});
         engine.SetPortraitMask({});
+        cachedWarpedMask = {};
+        cachedMaskValid = false;
+        cachedMaskSeq = cachedMaskGen = 0;
+        segMotionPrimed = false;
         ui.chromaProtectActive = ui.chromaProtectThrottled = false;
         ui.segState = 0;
         lastSegSubmit = lastInput = missingSince = 0;
@@ -5713,6 +5843,8 @@ int main(int argc, char** argv) {
                 missingSince = 0;
                 segMode = mode;
                 lastSegSubmit = 0;
+                cachedMaskValid = false;
+                segMotionPrimed = false;
             }
             if (needSeg) {
                 int expected = 0;
@@ -5733,12 +5865,42 @@ int main(int argc, char** argv) {
             const int ss = segState.load();
             const bool segReady = needSeg && ss == 2 && (!ai || personSegmenter.HasRvmModel());
             ui.chromaProtectThrottled = protect && segReady && ui.autoFluentActive;
+            bool segSubmittedThisFrame = false;
             if (segReady) {
                 personSegmenter.SetEngine(ai ? MatteEngine::RvmHairHd : MatteEngine::FastMediaPipe);
-                if (!ui.chromaProtectThrottled || workMs - lastSegSubmit >= 60 || !lastSegSubmit) {
+                bool shouldSubmit = true;
+                if (ui.chromaProtectThrottled) {
+                    shouldSubmit = (!lastSegSubmit || workMs - lastSegSubmit >= 60.0);
+                } else if (ai && lastSegSubmit > 0.0) {
+                    // Motion-adaptive RVM submission cadence: when seated still, pace RVM to ~18 Hz
+                    // (~55 ms) while ChromaKeyFilter's 1080p RGB-guided Joint Bilateral Upsample
+                    // tracks live 30fps edges every frame. Any movement submits immediately at 30 Hz.
+                    std::array<uint8_t, 32 * 18> curGrid{};
+                    int sad = 0;
+                    for (int gy = 0; gy < 18; ++gy) {
+                        const uint8_t* row =
+                            work.data.data() + (size_t)((2 * gy + 1) * work.height / 36) * work.stride;
+                        for (int gx = 0; gx < 32; ++gx) {
+                            const uint8_t* px = row + (size_t)((2 * gx + 1) * work.width / 64) * 4;
+                            const uint8_t lum = (uint8_t)((77 * px[2] + 150 * px[1] + 29 * px[0]) >> 8);
+                            const size_t idx = (size_t)gy * 32 + gx;
+                            curGrid[idx] = lum;
+                            if (segMotionPrimed) sad += std::abs((int)lum - (int)segMotionGrid[idx]);
+                        }
+                    }
+                    const float meanDiff = segMotionPrimed ? (float)sad / (32.0f * 18.0f) : 999.0f;
+                    if (meanDiff < 2.6f && (workMs - lastSegSubmit) < 55.0) {
+                        shouldSubmit = false;
+                    } else {
+                        segMotionGrid = curGrid;
+                        segMotionPrimed = true;
+                    }
+                }
+                if (shouldSubmit) {
                     personSegmenter.Submit(work.data.data(), work.width, work.height, work.stride,
                                            workSeq, framing, workMs);
                     lastSegSubmit = workMs;
+                    segSubmittedThisFrame = true;
                 }
             }
             if (tracking && !needFace && trackerState.load() == 2) faceTracker.ResetTemporal();
@@ -5763,13 +5925,35 @@ int main(int argc, char** argv) {
 
             PortraitMask pm;
             if (segReady) {
-                const auto raw = ai ? personSegmenter.WaitLatest(workSeq, 14, 180)
+                const auto raw = ai ? (segSubmittedThisFrame ? personSegmenter.WaitLatest(workSeq, 14, 180)
+                                                             : personSegmenter.LatestFresh(180))
                                     : personSegmenter.LatestFresh(120);
                 if (raw.valid) {
                     const int maskH = std::clamp(int(std::lround(512.0*work.height/work.width)), 8, 1024);
-                    WarpPortraitMaskToCanvas(raw, framing, 512, maskH, pm);
-                    pm.uploadSeq = ++uploadSeq;
+                    const bool cacheHit =
+                        cachedMaskValid && cachedMaskSeq == raw.seq &&
+                        cachedMaskGen == raw.generation && cachedMaskW == raw.width &&
+                        cachedMaskH == raw.height && cachedMaskOutH == maskH &&
+                        sameMaskFraming(cachedMaskXf, framing);
+                    if (cacheHit) {
+                        pm = cachedWarpedMask;
+                    } else {
+                        WarpPortraitMaskToCanvas(raw, framing, 512, maskH, pm);
+                        pm.uploadSeq = ++uploadSeq;
+                        cachedWarpedMask = pm;
+                        cachedMaskSeq = raw.seq;
+                        cachedMaskGen = raw.generation;
+                        cachedMaskW = raw.width;
+                        cachedMaskH = raw.height;
+                        cachedMaskOutH = maskH;
+                        cachedMaskXf = framing;
+                        cachedMaskValid = pm.valid;
+                    }
+                } else {
+                    cachedMaskValid = false;
                 }
+            } else {
+                cachedMaskValid = false;
             }
             engine.SetPortraitMask(pm);
             if (pm.valid || !segReady) missingSince = 0;
@@ -6081,7 +6265,9 @@ int main(int argc, char** argv) {
                                std::chrono::steady_clock::now() - tPump0).count();
                 ++accFrames;
             }
-            nextUiMs = NowMs() + (1000.0 / 60.0);
+            // Throttle background D3D11/ImGui preview to 6 Hz while streaming behind the
+            // teaching app (30fps Softcam output is untouched); foreground stays 60 Hz.
+            nextUiMs = NowMs() + (bgThrottled ? (1000.0 / 6.0) : (1000.0 / 60.0));
         }
         // Catch 4:3 / orientation changes triggered outside the button (e.g. scene switch or reset).
         if (ui.params.crop43 != lastSinkCrop43 || ui.portraitOutput != lastSinkPortrait) {

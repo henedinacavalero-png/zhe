@@ -28,6 +28,8 @@
 #include "face/face_tracker.h"
 
 namespace gpupixel {
+class Filter;
+class SourceImage;
 class SourceRawData;
 class SinkRawData;
 class BeautyFaceFilter;
@@ -200,6 +202,12 @@ public:
     void SetFluentMode(bool enabled) { portraitDetail_.SetFluentMode(enabled); }
     void SetOfflinePortrait(bool enabled) { portraitDetail_.SetOffline(enabled); }
 
+    // Diagnostic toggle: dynamic inactive-pass bypass + direct FBO readback (default ON).
+    // Turning it off forces the full static 8-filter + SinkRawData chain for bit-exact A/B tests.
+    void SetDynamicBypassEnabled(bool enabled) { dynamicBypass_ = enabled; }
+    bool DynamicBypassEnabled() const { return dynamicBypass_; }
+    int LastActivePassCount() const { return lastActivePassCount_; }
+
     // Final output orientation, independent of presets, framing and bypass.
     // Set on the processing thread; takes effect on the next Process().
     void SetPortraitOutput(bool enabled) { portraitOutput_ = enabled; }
@@ -289,7 +297,18 @@ private:
     std::shared_ptr<gpupixel::BlusherFilter> blusher_;
 
     std::vector<uint8_t> rgbaScratch_;
+    std::vector<uint8_t> readbackScratch_;
     std::vector<uint8_t> crop43Scratch_;
+    std::shared_ptr<gpupixel::SourceImage> inputSrc_[2];
+    int inputW_ = 0;
+    int inputH_ = 0;
+    int inputSlot_ = 0;
+    const void* linkedSrc_ = nullptr;
+    bool linkedDirectReadback_ = false;
+    std::vector<gpupixel::Filter*> linkedChain_;
+    bool dynamicBypass_ = true;
+    bool chromaWasActive_ = false;
+    int lastActivePassCount_ = 0;
     float crop43SmoothX_ = 0.5f;
     bool crop43TrackInit_ = false;
     int lastCrop43X0_ = 0;

@@ -150,6 +150,7 @@ public:
     // Must be called once per frame right before primary source Render() so the
     // displacement field input slot (slot 1) has a valid bound framebuffer.
     void RenderDispInput();
+    void BindDispInputOnGlThread();
 
     // Post-transform + post-warp 468 landmarks (ready for downstream Makeup & Stickers
     // with identity TransformParams{}).

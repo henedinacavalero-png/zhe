@@ -1016,3 +1016,9 @@ void AnimatedFxFilter::RenderStickerInput() {
     auto& activeSrc = (stickerLoaded_ && stickerSource_) ? stickerSource_ : dummySource_;
     if (activeSrc) activeSrc->Render();
 }
+
+void AnimatedFxFilter::BindStickerInputOnGlThread() {
+    if (!filter_) return;
+    auto& activeSrc = (stickerLoaded_ && stickerSource_) ? stickerSource_ : dummySource_;
+    if (activeSrc) filter_->SetInputFramebuffer(activeSrc->GetFramebuffer(), gpupixel::NoRotation, 1);
+}
