@@ -26,7 +26,19 @@ namespace {
 
 constexpr int kRvmWidth = 448;
 constexpr int kRvmHeight = 252;
+constexpr int kRvmBalWidth = 320;
+constexpr int kRvmBalHeight = 180;
 constexpr float kRvmDownsampleRatio = 0.5f;
+
+inline bool IsRvmEngine(MatteEngine e) {
+    return e == MatteEngine::RvmHairHd || e == MatteEngine::RvmBalanced;
+}
+inline int RvmWidthFor(MatteEngine e) {
+    return (e == MatteEngine::RvmBalanced) ? kRvmBalWidth : kRvmWidth;
+}
+inline int RvmHeightFor(MatteEngine e) {
+    return (e == MatteEngine::RvmBalanced) ? kRvmBalHeight : kRvmHeight;
+}
 
 std::wstring NarrowPathToWide(const std::string& s) {
     if (s.empty()) return {};
@@ -494,9 +506,9 @@ struct PersonSegmenter::Impl {
                 emaPrimed = false;
                 ResetRvmRecurrent();
             }
-            const bool wantsRvm = engine == MatteEngine::RvmHairHd;
-            const int w = wantsRvm ? kRvmWidth : fastW;
-            const int h = wantsRvm ? kRvmHeight : fastH;
+            const bool wantsRvm = IsRvmEngine(engine);
+            const int w = wantsRvm ? RvmWidthFor(engine) : fastW;
+            const int h = wantsRvm ? RvmHeightFor(engine) : fastH;
             const bool useRvm = wantsRvm && EnsureRvmLoaded();
 
             const double t0 = NowMs();
@@ -756,6 +768,12 @@ MatteEngine PersonSegmenter::Engine() const {
     return (MatteEngine)impl_->requestedEngine.load();
 }
 
+bool PersonSegmenter::IsBusy() const {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->busy || impl_->hasPending;
+}
+
 float PersonSegmenter::RecentMs() const {
     return impl_ ? impl_->recentMs.load() : 0.0f;
 }
@@ -772,6 +790,7 @@ void PersonSegmenter::Submit(const uint8_t* bgra, int width, int height, int str
     if (sourceMs == 0) sourceMs = NowMs();
     if (!std::isfinite(sourceMs)) return;
     uint64_t epoch;
+    MatteEngine eng;
     bool rvm;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
@@ -781,11 +800,12 @@ void PersonSegmenter::Submit(const uint8_t* bgra, int width, int height, int str
         impl_->sourceW = width;
         impl_->sourceH = height;
         epoch = impl_->generation;
-        rvm = Engine() == MatteEngine::RvmHairHd;
+        eng = Engine();
+        rvm = IsRvmEngine(eng);
         if (rvm && !impl_->rvmAvailableOnDisk) return;
     }
-    const int dstW = rvm ? kRvmWidth : impl_->fastW;
-    const int dstH = rvm ? kRvmHeight : impl_->fastH;
+    const int dstW = rvm ? RvmWidthFor(eng) : impl_->fastW;
+    const int dstH = rvm ? RvmHeightFor(eng) : impl_->fastH;
 
     const FrameFit fit = ComputeFit(width, height, dstW, dstH);
     SampleRawPlanarRgb(bgra, width, height, stride, fit, dstW, dstH, impl_->submitScratch);

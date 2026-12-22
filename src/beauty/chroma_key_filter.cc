@@ -178,41 +178,42 @@ const std::string kChromaKeyFragmentShader = std::string(R"(
         return clamp(o, vec2(0.0), vec2(1.0));
     }
 
-    // 16-tap dual-ring disc Bokeh blur with foreground-rejection weighting so
-    // the speaker's hair/shoulders never bleed halo-like into blurred background.
+    // 12-tap precomputed dual-ring disc Bokeh blur (zero runtime sin/cos) with
+    // foreground-rejection weighting so hair/shoulders never bleed into blurred background.
+    void bokehTap(vec2 uv, vec2 off, float baseW, float useAiWeight,
+                  inout vec3 acc, inout float wSum) {
+        vec2 suv = clamp(uv + off, vec2(0.0), vec2(1.0));
+        vec3 c = texture2D(inputImageTexture, suv).rgb;
+        float w = baseW;
+        if (useAiWeight > 0.5) {
+            float ma = texture2D(inputImageTexture2, suv).r;
+            w *= 0.12 + 0.88 * (1.0 - smoothstep(0.25, 0.70, ma));
+        }
+        acc += c * w;
+        wSum += w;
+    }
+
     vec3 sampleBokehBg(vec2 uv, float radY, float asp, float useAiWeight) {
         vec2 rScale = vec2(radY / max(asp, 0.5), radY);
         vec3 acc = vec3(0.0);
         float wSum = 0.0;
 
-        // Inner ring (6 taps at 0.50 * r)
-        for (int i = 0; i < 6; ++i) {
-            float ang = float(i) * 1.0471975 + 0.25;
-            vec2 off = vec2(cos(ang), sin(ang)) * rScale * 0.50;
-            vec2 suv = clamp(uv + off, vec2(0.0), vec2(1.0));
-            vec3 c = texture2D(inputImageTexture, suv).rgb;
-            float w = 1.0;
-            if (useAiWeight > 0.5) {
-                float ma = texture2D(inputImageTexture2, suv).r;
-                w = 0.12 + 0.88 * (1.0 - smoothstep(0.25, 0.70, ma));
-            }
-            acc += c * w;
-            wSum += w;
-        }
-        // Outer ring (10 taps at 1.00 * r)
-        for (int j = 0; j < 10; ++j) {
-            float ang = float(j) * 0.6283185 + 0.10;
-            vec2 off = vec2(cos(ang), sin(ang)) * rScale;
-            vec2 suv = clamp(uv + off, vec2(0.0), vec2(1.0));
-            vec3 c = texture2D(inputImageTexture, suv).rgb;
-            float w = 0.85;
-            if (useAiWeight > 0.5) {
-                float ma = texture2D(inputImageTexture2, suv).r;
-                w *= 0.12 + 0.88 * (1.0 - smoothstep(0.25, 0.70, ma));
-            }
-            acc += c * w;
-            wSum += w;
-        }
+        // Inner ring (4 rotated cardinal taps at 0.48 * r)
+        vec2 rIn = rScale * 0.48;
+        bokehTap(uv, vec2( 0.9239,  0.3827) * rIn, 1.00, useAiWeight, acc, wSum);
+        bokehTap(uv, vec2(-0.3827,  0.9239) * rIn, 1.00, useAiWeight, acc, wSum);
+        bokehTap(uv, vec2(-0.9239, -0.3827) * rIn, 1.00, useAiWeight, acc, wSum);
+        bokehTap(uv, vec2( 0.3827, -0.9239) * rIn, 1.00, useAiWeight, acc, wSum);
+
+        // Outer ring (8 uniform taps at 1.00 * r)
+        bokehTap(uv, vec2( 1.0000,  0.0000) * rScale, 0.85, useAiWeight, acc, wSum);
+        bokehTap(uv, vec2( 0.7071,  0.7071) * rScale, 0.85, useAiWeight, acc, wSum);
+        bokehTap(uv, vec2( 0.0000,  1.0000) * rScale, 0.85, useAiWeight, acc, wSum);
+        bokehTap(uv, vec2(-0.7071,  0.7071) * rScale, 0.85, useAiWeight, acc, wSum);
+        bokehTap(uv, vec2(-1.0000,  0.0000) * rScale, 0.85, useAiWeight, acc, wSum);
+        bokehTap(uv, vec2(-0.7071, -0.7071) * rScale, 0.85, useAiWeight, acc, wSum);
+        bokehTap(uv, vec2( 0.0000, -1.0000) * rScale, 0.85, useAiWeight, acc, wSum);
+        bokehTap(uv, vec2( 0.7071, -0.7071) * rScale, 0.85, useAiWeight, acc, wSum);
         return acc / max(wSum, 0.001);
     }
 

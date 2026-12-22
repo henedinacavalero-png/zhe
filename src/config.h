@@ -96,6 +96,7 @@ struct AppConfig {
     bool minimized = false;
     bool portraitOutput = false;  // global orientation, independent of the scene
     bool fluentMode = false;  // Global GPU skin path, never switched by a scene.
+    int aiMatteQuality = 0;   // 0=智能自动(推荐) 1=高清发丝(448x252) 2=均衡高清(320x180) 3=极速流畅(256x144)
     HotkeyConfig hotkeys;
 
     // key = "<device name>.<CameraProps::Key>", e.g. "HP FHD Camera.brightness"

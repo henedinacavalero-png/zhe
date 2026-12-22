@@ -3434,6 +3434,21 @@ int RunMatteImageProbe(const std::string& root, const std::string& imagePath) {
         okRvm = r1 && rvmPm.valid && rvmPm.width >= 384 && rvmPm.height >= 216;
         printf("[matte-probe] RVM HD %dx%d  rvmAvg=%.2fms  fg=%.1f%% -> %s\n", rvmPm.width,
                rvmPm.height, rst.avgMs, rst.avgFgRatio * 100.0, okRvm ? "OK" : "FAIL");
+
+        seg.SetEngine(MatteEngine::RvmBalanced);
+        for (int i = 20; i <= 24; ++i) {
+            seg.Submit(f.data.data(), f.width, f.height, f.stride, (uint64_t)i, tp);
+            seg.WaitIdle();
+        }
+        const PortraitMask balPm = seg.Latest();
+        const auto bst = seg.TakeStats();
+        WarpPortraitMaskToCanvas(balPm, tp, 512, std::clamp(int(std::lround(512.0*h/w)), 8, 1024), warped);
+        engine.SetPortraitMask(warped);
+        const bool okBal = warped.valid && balPm.valid && balPm.engine == MatteEngine::RvmBalanced &&
+                           balPm.width == 320 && balPm.height == 180 && engine.Process(f, p);
+        okRvm = okRvm && okBal;
+        printf("[matte-probe] RVM Balanced %dx%d  balAvg=%.2fms  fg=%.1f%% -> %s\n", balPm.width,
+               balPm.height, bst.avgMs, bst.avgFgRatio * 100.0, okBal ? "OK" : "FAIL");
     }
     printf("[matte-probe] RESULT -> %s\n", (ok1 && ok2 && ok3 && okRvm) ? "PASS" : "FAIL");
     fflush(stdout);
@@ -3453,6 +3468,7 @@ int RunConfigProbe(const std::string& root) {
 
     AppConfig a;
     a.fluentMode = true;
+    a.aiMatteQuality = 2;
     a.portraitOutput = true;
     a.deviceName = "HP FHD Camera";
     a.width = 960;
@@ -3685,6 +3701,7 @@ int RunConfigProbe(const std::string& root) {
     check("preset", b.preset == a.preset);
     check("output_portrait", b.portraitOutput);
     check("fluent_mode", b.fluentMode);
+    check("ai_matte_quality", b.aiMatteQuality == 2);
     check("independent screen parameters", !b.beauty.chromaProtectPerson &&
           fabs(b.beauty.chromaKeySimilarity-5.2f)<0.01f && fabs(b.beauty.chromaKeySmoothness-1.7f)<0.01f &&
           fabs(b.beauty.chromaKeySpill-3.2f)<0.01f && !b.beauty.stickerLegacyPlacement);
@@ -4672,6 +4689,7 @@ int main(int argc, char** argv) {
     ui.softcamRegistered = IsSoftcamRegistered();
     ui.autoStartEnabled = IsAutoStartEnabledW();
     ui.fluentMode = cfg.fluentMode;
+    ui.aiMatteQuality = std::clamp(cfg.aiMatteQuality, 0, 3);
     engine.SetFluentMode(ui.fluentMode);
     ui.portraitOutput = cfg.portraitOutput;
     engine.SetPortraitOutput(ui.portraitOutput);
@@ -4909,6 +4927,16 @@ int main(int argc, char** argv) {
     // Sparse 32x18 luma grid for motion-adaptive RVM submission cadence (< 0.03 ms/frame).
     std::array<uint8_t, 32 * 18> segMotionGrid{};
     bool segMotionPrimed = false;
+    // Automatic AI matting quality tiering (used when ui.aiMatteQuality == 0).
+    const unsigned hwThreads = std::max(1u, std::thread::hardware_concurrency());
+    const MatteEngine initialAutoAiEngine =
+        (hwThreads >= 12) ? MatteEngine::RvmHairHd
+                          : ((hwThreads >= 8) ? MatteEngine::RvmBalanced
+                                              : MatteEngine::FastMediaPipe);
+    MatteEngine autoAiEngine = initialAutoAiEngine;
+    int segSlowStreak = 0;
+    bool segAiActiveWindow = false;
+    ui.segActiveTier = (int)autoAiEngine;
     auto sameMaskFraming = [](const TransformParams& a, const TransformParams& b) {
         auto eq = [](float x, float y) { return std::fabs(x - y) < 0.0005f; };
         return eq(a.zoom, b.zoom) && eq(a.panX, b.panX) && eq(a.panY, b.panY) &&
@@ -5161,6 +5189,7 @@ int main(int argc, char** argv) {
             out.preset = PresetKey(MatchPreset(out.beauty));
             out.push = pushEnabled;
             out.fluentMode = ui.fluentMode;
+            out.aiMatteQuality = std::clamp(ui.aiMatteQuality, 0, 3);
             out.portraitOutput = ui.portraitOutput;
             out.minimized = cfg.minimized;
             out.hotkeys = ui.hotkeys;  // persist any hotkey changes from settings page
@@ -5863,18 +5892,42 @@ int main(int argc, char** argv) {
                 }
             }
             const int ss = segState.load();
-            const bool segReady = needSeg && ss == 2 && (!ai || personSegmenter.HasRvmModel());
+            const bool rvmAvail = (ss == 2) && personSegmenter.HasRvmModel();
+            MatteEngine desiredEngine = MatteEngine::FastMediaPipe;
+            if (ai) {
+                if (ui.aiMatteQuality == 1) {
+                    desiredEngine = rvmAvail ? MatteEngine::RvmHairHd : MatteEngine::FastMediaPipe;
+                } else if (ui.aiMatteQuality == 2) {
+                    desiredEngine = rvmAvail ? MatteEngine::RvmBalanced : MatteEngine::FastMediaPipe;
+                } else if (ui.aiMatteQuality == 3 || ui.fluentMode) {
+                    desiredEngine = MatteEngine::FastMediaPipe;
+                } else {
+                    desiredEngine = rvmAvail ? autoAiEngine : MatteEngine::FastMediaPipe;
+                }
+            }
+            ui.segActiveTier = (int)desiredEngine;
+            const bool segReady = needSeg && ss == 2;
+            segAiActiveWindow = ai && segReady;
             ui.chromaProtectThrottled = protect && segReady && ui.autoFluentActive;
             bool segSubmittedThisFrame = false;
             if (segReady) {
-                personSegmenter.SetEngine(ai ? MatteEngine::RvmHairHd : MatteEngine::FastMediaPipe);
+                if (personSegmenter.Engine() != desiredEngine) {
+                    personSegmenter.SetEngine(desiredEngine);
+                    cachedMaskValid = false;
+                    segMotionPrimed = false;
+                    lastSegSubmit = 0;
+                }
                 bool shouldSubmit = true;
-                if (ui.chromaProtectThrottled) {
+                if (ai && personSegmenter.IsBusy()) {
+                    // Never burn main-thread CPU downscaling a frame while the worker is still
+                    // busy on a previous inference; the next frame after completion submits fresh.
+                    shouldSubmit = false;
+                } else if (ui.chromaProtectThrottled) {
                     shouldSubmit = (!lastSegSubmit || workMs - lastSegSubmit >= 60.0);
                 } else if (ai && lastSegSubmit > 0.0) {
-                    // Motion-adaptive RVM submission cadence: when seated still, pace RVM to ~18 Hz
-                    // (~55 ms) while ChromaKeyFilter's 1080p RGB-guided Joint Bilateral Upsample
-                    // tracks live 30fps edges every frame. Any movement submits immediately at 30 Hz.
+                    // Motion-adaptive submission cadence: when seated still, pace AI matting to
+                    // ~18 Hz (~55 ms) while ChromaKeyFilter's 1080p RGB-guided Joint Bilateral
+                    // Upsample tracks live 30fps edges every frame. Any movement submits at 30 Hz.
                     std::array<uint8_t, 32 * 18> curGrid{};
                     int sad = 0;
                     for (int gy = 0; gy < 18; ++gy) {
@@ -5906,11 +5959,15 @@ int main(int argc, char** argv) {
             if (tracking && !needFace && trackerState.load() == 2) faceTracker.ResetTemporal();
             tracking = needFace;
             const int ts = trackerState.load();
+            const float liveSegMs = segReady ? personSegmenter.RecentMs() : 0.0f;
             if (ts == 2 && needFace) {
                 faceTracker.Submit(work.data.data(), work.width, work.height, work.stride,
                                    workSeq, workMs);
-                const auto lm = (ui.fluentMode || ui.autoFluentActive)
-                    ? faceTracker.WaitLatestSmooth(workSeq) : faceTracker.WaitLatest(workSeq, 14);
+                const bool fastFaceWait =
+                    ui.fluentMode || ui.autoFluentActive ||
+                    (ai && (liveSegMs > 18.0f || desiredEngine != MatteEngine::RvmHairHd));
+                const auto lm = fastFaceWait ? faceTracker.WaitLatestSmooth(workSeq)
+                                             : faceTracker.WaitLatest(workSeq, 14);
                 engine.SetLandmarks(lm);
                 ui.faceTrackState = (lm.valid && lm.weight > 0.05f) ? 2 : 3;
             } else {
@@ -5925,8 +5982,17 @@ int main(int argc, char** argv) {
 
             PortraitMask pm;
             if (segReady) {
-                const auto raw = ai ? (segSubmittedThisFrame ? personSegmenter.WaitLatest(workSeq, 14, 180)
-                                                             : personSegmenter.LatestFresh(180))
+                // Zero-stall adaptive wait: only block briefly when this PC is proven fast
+                // enough (<= 16 ms) to finish inside the 30fps budget; on slower home PCs run
+                // 100% async (0 ms wait) so camera/beauty/Softcam stay locked at 28-30 fps!
+                int waitBudgetMs = 0;
+                if (ai && segSubmittedThisFrame && liveSegMs > 0.0f && liveSegMs <= 16.0f &&
+                    !ui.fluentMode && !ui.autoFluentActive) {
+                    waitBudgetMs = std::clamp((int)std::ceil(liveSegMs + 2.0f), 4, 12);
+                }
+                const auto raw = ai ? (waitBudgetMs > 0
+                                           ? personSegmenter.WaitLatest(workSeq, waitBudgetMs, 450)
+                                           : personSegmenter.LatestFresh(450))
                                     : personSegmenter.LatestFresh(120);
                 if (raw.valid) {
                     const int maskH = std::clamp(int(std::lround(512.0*work.height/work.width)), 8, 1024);
@@ -5963,7 +6029,7 @@ int main(int argc, char** argv) {
             ui.segAvgMs = segReady ? personSegmenter.RecentMs() : 0;
             ui.chromaProtectActive = protect && pm.valid;
             displayParams.chromaProtectPerson = ui.chromaProtectActive;
-            reducible = !bp0.bypass && ((ts == 2 && needFace) || (protect && segReady));
+            reducible = !bp0.bypass && ((ts == 2 && needFace) || ((protect || ai) && segReady));
             const auto tProc0 = std::chrono::steady_clock::now();
             const bool procOk = engine.Process(work, displayParams);
             if (loopTrace)
@@ -6054,6 +6120,38 @@ int main(int argc, char** argv) {
             double w50, w95, c50, c95;
             quantiles(waitTimes, w50, w95);
             quantiles(chainTimes, c50, c95);
+            // Automatic AI matting quality step-down when a home PC struggles to sustain 30fps.
+            if (segAiActiveWindow && ui.aiMatteQuality == 0 && !ui.fluentMode &&
+                ui.cameraAdded && hasLiveFrame && !ui.cameraReconnecting) {
+                const float curSegMs = personSegmenter.RecentMs();
+                if (autoAiEngine == MatteEngine::RvmHairHd) {
+                    const bool slow = curSegMs > 34.0f ||
+                                      (curSegMs > 22.0f && (fps < 25.0 || chainAvg > 28.0));
+                    segSlowStreak = slow ? (segSlowStreak + 1) : 0;
+                    if (segSlowStreak >= 2 || curSegMs > 45.0f) {
+                        autoAiEngine = MatteEngine::RvmBalanced;
+                        segSlowStreak = 0;
+                        ui.toastText = "检测到本机抠图负载较高，已自动切至「均衡」档以保流畅";
+                        ui.toastUntilMs = double(GetTickCount64()) + 4000;
+                        Logf("[SEG] auto-tier step down: RvmHairHd -> RvmBalanced (segMs=%.1f fps=%.1f chain=%.1fms)",
+                             curSegMs, fps, chainAvg);
+                    }
+                } else if (autoAiEngine == MatteEngine::RvmBalanced) {
+                    const bool slow = curSegMs > 30.0f ||
+                                      (curSegMs > 20.0f && (fps < 24.0 || chainAvg > 28.0));
+                    segSlowStreak = slow ? (segSlowStreak + 1) : 0;
+                    if (segSlowStreak >= 2 || curSegMs > 42.0f) {
+                        autoAiEngine = MatteEngine::FastMediaPipe;
+                        segSlowStreak = 0;
+                        ui.toastText = "已自动切至「极速」抠图档，优先保障上课 30 帧流畅";
+                        ui.toastUntilMs = double(GetTickCount64()) + 4000;
+                        Logf("[SEG] auto-tier step down: RvmBalanced -> FastMediaPipe (segMs=%.1f fps=%.1f chain=%.1fms)",
+                             curSegMs, fps, chainAvg);
+                    }
+                }
+            } else {
+                segSlowStreak = 0;
+            }
             const bool live = ui.cameraAdded && hasLiveFrame && !ui.cameraReconnecting &&
                 capture.IsStreaming() && pushEnabled && sink.Running() && sink.IsConnected();
             if (guard.Observe(live && !resetStats && !ui.fluentMode && !ui.autoFluentActive,
@@ -6166,9 +6264,31 @@ int main(int argc, char** argv) {
             const int ph = !showVideo ? 0 : (haveSplit ? splitH : engine.OutputHeight());
             const bool wasAutoFluent = ui.autoFluentActive;
             const bool wasFluent = ui.fluentMode;
+            const int wasMatteQ = ui.aiMatteQuality;
             const bool wasPortrait = ui.portraitOutput;
             const bool wasCrop43 = ui.params.crop43;
             window.Pump(ui, pBeauty, pw, ph, pRaw);
+            if (ui.aiMatteQuality != wasMatteQ) {
+                ui.aiMatteQuality = std::clamp(ui.aiMatteQuality, 0, 3);
+                if (ui.aiMatteQuality == 0) {
+                    autoAiEngine = initialAutoAiEngine;
+                    segSlowStreak = 0;
+                }
+                cfg.aiMatteQuality = ui.aiMatteQuality;
+                std::string qerr;
+                if (!SaveConfig(configPath, cfg, qerr)) {
+                    ui.saveFailed = true;
+                    Logf("[CFG] ai matte quality not saved: %s", qerr.c_str());
+                }
+                static const char* const kQToast[4] = {
+                    "抠图档位：智能自动（按电脑性能自动保流畅）",
+                    "抠图档位：发丝高清（448×252）",
+                    "抠图档位：均衡高清（320×180）",
+                    "抠图档位：极速流畅（256×144）",
+                };
+                ui.toastText = kQToast[ui.aiMatteQuality];
+                ui.toastUntilMs = double(GetTickCount64()) + 2400;
+            }
             if (wasAutoFluent && !ui.autoFluentActive) {
                 guard.Decline();
                 engine.SetFluentMode(ui.fluentMode);

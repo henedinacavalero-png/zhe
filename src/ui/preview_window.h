@@ -61,6 +61,8 @@ struct UiState {
     int segState = 0;        // 0=未加载 1=加载中 2=已就绪 3=失败 (AI 前景抠图)
     bool hasRvmModel = false;    // models/rvm_mobilenetv3_fp32.onnx available on disk
     float segAvgMs = 0.0f;       // smoothed AI matting inference ms
+    int aiMatteQuality = 0;      // 0=自动 1=高清(448x252) 2=均衡(320x180) 3=极速(256x144)
+    int segActiveTier = 1;       // live active MatteEngine: 0=Fast, 1=RvmHd, 2=RvmBalanced
     bool chromaProtectActive = false;     // A valid person mask is actually applied to the key.
     bool chromaProtectThrottled = false;  // Auto load reduction slows mask refresh.
     ExpressionLiveState liveExpr;

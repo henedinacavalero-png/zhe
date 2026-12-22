@@ -18,8 +18,9 @@
 #include "beauty/transform_filter.h"
 
 enum class MatteEngine : int {
-    FastMediaPipe = 0,
-    RvmHairHd = 1,
+    FastMediaPipe = 0,  // 256x144 MediaPipe (~2.5ms high-end / ~6-9ms home PC)
+    RvmHairHd = 1,      // 448x252 RVM HD Hair (~14ms high-end / ~45-70ms home PC)
+    RvmBalanced = 2,    // 320x180 RVM Balanced (~7ms high-end / ~20-32ms home PC)
 };
 
 struct PortraitMask {
@@ -62,11 +63,14 @@ public:
     // Checks whether models/rvm_mobilenetv3_fp32.onnx is installed on disk.
     bool HasRvmModel() const;
 
-    // Switches between FastMediaPipe (0) and RvmHairHd (1) seamlessly on worker.
+    // Switches between FastMediaPipe (0), RvmHairHd (1), and RvmBalanced (2) seamlessly.
     void SetEngine(MatteEngine engine);
     MatteEngine Engine() const;
 
-    // Recent smoothed inference duration in milliseconds (for UI telemetry).
+    // Non-blocking worker state check (lets live loop avoid redundant CPU downscales while busy).
+    bool IsBusy() const;
+
+    // Recent smoothed inference duration in milliseconds (for UI telemetry & auto tiering).
     float RecentMs() const;
 
     // Invalidate published and in-flight work immediately on camera/mode changes.

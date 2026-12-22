@@ -3391,14 +3391,65 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             }
 
             if (ui.params.chromaKeyMode == 0) {
-                const bool unavailable = !ui.hasRvmModel || ui.segState == 3;
-                const char* status = !ui.params.chromaEnabled ? "发丝高清 · 无需绿幕"
-                    : unavailable ? "发丝高清不可用，暂时显示原画"
-                    : ui.params.muteChroma ? "发丝高清 · 图层已隐藏"
-                    : !hasPreview ? "发丝高清 · 等待摄像头画面"
-                    : ui.segState == 2 ? "发丝高清 · 自动识别人物" : "发丝高清 · 加载中…";
+                // Quality / performance tier selector: 自动 | 高清 | 均衡 | 极速
+                {
+                    const char* qLbls[4] = {"自动", "高清", "均衡", "极速"};
+                    const char* qTips[4] = {
+                        "智能自动（推荐）：高配电脑跑发丝高清，普通电脑自动降档保 30 帧流畅",
+                        "发丝高清（448×252 RVM）：发丝最精细，适合中高配电脑",
+                        "均衡高清（320×180 RVM）：算力减半，兼顾发丝与流畅度",
+                        "极速流畅（256×144）：速度提升约 6 倍，适合普通家用本/老电脑",
+                    };
+                    const float qGap = 5.0f * S;
+                    const float qW = (cdw - qGap * 3.0f) / 4.0f;
+                    const float qH = 26.0f * S;
+                    for (int q = 0; q < 4; ++q) {
+                        const ImVec2 mn(cdx + q * (qW + qGap), cy);
+                        const ImVec2 mx(mn.x + qW, mn.y + qH);
+                        char qid[24];
+                        std::snprintf(qid, sizeof(qid), "##ck_q%d", q);
+                        auto hit = cprobe(qid, mn, mx);
+                        const bool sel = (ui.aiMatteQuality == q);
+                        cdl->AddRectFilled(mn, mx, sel ? colSelBg : colWhite, 6.0f * S);
+                        cdl->AddRect(mn, mx, sel ? colSelBorder : (hit.first ? colInkDim : colLine),
+                                     6.0f * S, 0, sel ? 1.5f : 1.0f);
+                        drawCentered(cdl, fontSmall_, 11.0f * S, mn, mx, sel ? colInk : colInkDim,
+                                     qLbls[q]);
+                        if (hit.first) {
+                            ImGui::SetTooltip("%s", qTips[q]);
+                        }
+                        if (hit.second) {
+                            ui.aiMatteQuality = q;
+                        }
+                    }
+                    cy += qH + 8.0f * S;
+                }
+
+                const bool needRvmNow = (ui.aiMatteQuality == 1 || ui.aiMatteQuality == 2);
+                const bool unavailable = (needRvmNow && !ui.hasRvmModel) || ui.segState == 3;
+                const char* tierName =
+                    ui.segActiveTier == 0 ? "极速流畅"
+                    : (ui.segActiveTier == 2 ? "均衡高清" : "发丝高清");
+                char statusBuf[96];
+                if (!ui.params.chromaEnabled) {
+                    std::snprintf(statusBuf, sizeof(statusBuf), "%s · 无需绿幕",
+                                  ui.aiMatteQuality == 0 ? "智能保帧" : tierName);
+                } else if (unavailable) {
+                    std::snprintf(statusBuf, sizeof(statusBuf), "AI 抠图不可用，暂时显示原画");
+                } else if (ui.params.muteChroma) {
+                    std::snprintf(statusBuf, sizeof(statusBuf), "%s · 图层已隐藏", tierName);
+                } else if (!hasPreview) {
+                    std::snprintf(statusBuf, sizeof(statusBuf), "%s · 等待摄像头画面", tierName);
+                } else if (ui.segState == 2) {
+                    if (ui.aiMatteQuality == 0)
+                        std::snprintf(statusBuf, sizeof(statusBuf), "智能保帧 · 当前：%s", tierName);
+                    else
+                        std::snprintf(statusBuf, sizeof(statusBuf), "%s · 自动识别人物", tierName);
+                } else {
+                    std::snprintf(statusBuf, sizeof(statusBuf), "%s · 加载中…", tierName);
+                }
                 cdl->AddText(fontSmall_, 12*S, ImVec2(cdx, cy),
-                             unavailable ? IM_COL32(160, 60, 30, 255) : colInkDim, status);
+                             unavailable ? IM_COL32(160, 60, 30, 255) : colInkDim, statusBuf);
                 cy += 24.0f * S;
 
                 if (accordion("##acc_ck_fine", "精细调节", &accChromaFine,

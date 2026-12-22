@@ -747,6 +747,9 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     GetString(json, "preset", cfg.preset);
     GetBool(json, "output_portrait", cfg.portraitOutput);
     GetBool(json, "fluent_mode", cfg.fluentMode);
+    if (GetInt(json, "ai_matte_quality", cfg.aiMatteQuality)) {
+        cfg.aiMatteQuality = std::clamp(cfg.aiMatteQuality, 0, 3);
+    }
     GetBool(json, "push", cfg.push);
     GetBool(json, "minimized", cfg.minimized);
 
@@ -1170,6 +1173,11 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     sprintf_s(buf, sizeof(buf), "  \"preset\": \"%s\",\n", EscapeJson(cfg.preset).c_str());
     out += buf;
     if (cfg.fluentMode) out += "  \"fluent_mode\": true,\n";
+    if (cfg.aiMatteQuality > 0) {
+        sprintf_s(buf, sizeof(buf), "  \"ai_matte_quality\": %d,\n",
+                  std::clamp(cfg.aiMatteQuality, 0, 3));
+        out += buf;
+    }
     sprintf_s(buf, sizeof(buf), "  \"output_portrait\": %s,\n", cfg.portraitOutput ? "true" : "false");
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"push\": %s,\n", cfg.push ? "true" : "false");
