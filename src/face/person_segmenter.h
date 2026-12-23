@@ -77,6 +77,11 @@ public:
     // The worker resets EMA & recurrent states before the next inference.
     void ResetTemporal();
 
+    // Releases heavy models (RVM) and temporary scratch buffers when matting is
+    // turned off or switched to FastMediaPipe. Safe to call repeatedly; models
+    // lazy-reload automatically on next use.
+    void ReleaseHeavyResources();
+
     // sourceMs is the capture callback's steady_clock time in milliseconds (0 = now).
     void Submit(const uint8_t* bgra, int width, int height, int stride, uint64_t seq,
                 const TransformParams& xf, double sourceMs = 0);

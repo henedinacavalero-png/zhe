@@ -165,8 +165,14 @@ public:
     // Custom window message used by a second launch to wake the running window.
     static constexpr UINT kWakeMessage = WM_APP + 2;
 
-    bool Create(const wchar_t* title, int width, int height, bool startHidden);
+    bool Create(const wchar_t* title, int width, int height, bool startHidden,
+                const std::string& extraGlyphUtf8 = {});
     void Destroy();
+
+    // Uploads a new preview frame (if frameStamp changed) into the D3D11 textures
+    // so the caller can release its frame mutex BEFORE running ImGui/VSync Present.
+    void UploadFrame(const uint8_t* rgba, int imgWidth, int imgHeight, const uint8_t* rawRgba,
+                     uint64_t frameStamp, bool splitCompare, bool portraitOutput);
 
     // Renders one UI frame. Returns false when the window has been closed.
     // Both RGBA buffers and their dimensions are in final output orientation.
@@ -204,7 +210,7 @@ private:
     };
     const StickerThumb* GetOrLoadStickerThumb(const std::string& utf8Path);
     void ReleaseStickerThumbs();
-    void LoadFonts(float scale);
+    void LoadFonts(float scale, const std::string& extraGlyphUtf8);
     void HandleResize();
     void AddTrayIcon();
     void RemoveTrayIcon();

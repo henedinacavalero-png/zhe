@@ -30,6 +30,7 @@
 
 namespace gpupixel {
 class Filter;
+class Source;
 class SourceImage;
 }  // namespace gpupixel
 
@@ -81,20 +82,27 @@ public:
     // Loads & caches a background image (PNG/JPG/BMP). Empty path clears image.
     bool SetBackgroundFile(const std::string& utf8Path);
     bool HasLoadedBackground() const { return bgLoaded_; }
+    // Frees the 1080p background SourceImage (CPU+GPU ~16.6 MB) when not needed.
+    void ReleaseBackground();
 
     // Cache by texture revision, not the original frame number of a rewarped mask.
     void SetPortraitMask(const PortraitMask& mask);
+    // True when mask can be uploaded via glTexSubImage2D without allocating a new SourceImage.
+    bool CanUploadMaskInPlace(const PortraitMask& mask) const;
+    // Zero-extra-hop version for BeautyEngine's batched GL thread pass (in-place only).
+    void SetPortraitMaskOnGlThread(const PortraitMask& mask);
+    void ReleasePortraitMask();
     bool HasValidMask() const { return maskValid_; }
 
     void SetParams(const ChromaKeyParams& p);
     void ResetHistory();
-    bool UsesSource(const std::shared_ptr<gpupixel::SourceImage>& s) const {
+    bool UsesSource(const std::shared_ptr<gpupixel::Source>& s) const {
         return previous_ && previous_ == s;
     }
-    void PrepareEdges(const std::shared_ptr<gpupixel::SourceImage>& source,
+    void PrepareEdges(const std::shared_ptr<gpupixel::Source>& source,
                       const TransformParams& framing, const FaceLandmarks& face,
                       int64_t captureMs, bool bypass);
-    void PrepareEdgesOnGlThread(const std::shared_ptr<gpupixel::SourceImage>& source,
+    void PrepareEdgesOnGlThread(const std::shared_ptr<gpupixel::Source>& source,
                                 const TransformParams& framing, const FaceLandmarks& face,
                                 int64_t captureMs, bool bypass);
 
@@ -106,12 +114,12 @@ private:
     bool UploadBgRgba(const uint8_t* rgba, int w, int h);
 
     std::shared_ptr<gpupixel::Filter> filter_;
-    std::shared_ptr<gpupixel::SourceImage> bgSource_;
-    std::shared_ptr<gpupixel::SourceImage> dummySource_;
-    std::shared_ptr<gpupixel::SourceImage> maskSource_;
-    std::shared_ptr<gpupixel::SourceImage> dummyMaskSource_;
+    std::shared_ptr<gpupixel::Source> bgSource_;
+    std::shared_ptr<gpupixel::Source> dummySource_;
+    std::shared_ptr<gpupixel::Source> maskSource_;
+    std::shared_ptr<gpupixel::Source> dummyMaskSource_;
 
-    std::shared_ptr<gpupixel::SourceImage> previous_;
+    std::shared_ptr<gpupixel::Source> previous_;
     int64_t previousMs_ = 0;
     bool previousBgra_ = false;
     int width_ = 0;

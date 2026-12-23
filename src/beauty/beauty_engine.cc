@@ -90,117 +90,171 @@ BeautyEngine::~BeautyEngine() {
     Shutdown();
 }
 
+void BeautyEngine::EnsureTransform() {
+    if (triedTransform_) return;
+    triedTransform_ = true;
+    glTouched_ = true;
+    if (!transform_.Init()) {
+        Logf("[ENGINE] transform filter unavailable, mirror falls back to CPU");
+    }
+}
+
+void BeautyEngine::EnsureChroma() {
+    if (triedChroma_) return;
+    triedChroma_ = true;
+    glTouched_ = true;
+    if (!chroma_.Init()) Logf("[ENGINE] chroma key filter unavailable");
+}
+
+void BeautyEngine::EnsureWarp() {
+    if (triedWarp_) return;
+    triedWarp_ = true;
+    glTouched_ = true;
+    if (!warp_.Init()) Logf("[ENGINE] face warp filter unavailable");
+}
+
+void BeautyEngine::EnsureFreqSkin() {
+    if (triedFreqSkin_ || reshape_) return;
+    triedFreqSkin_ = true;
+    glTouched_ = true;
+    if (freqSkin_.Init() && freqSkin_.Shared()) {
+        freqSkinActive_ = true;
+        Logf("[ENGINE] Frequency Separation skin engine active (single-pass GPU)");
+    } else {
+        Logf("[ENGINE] frequency-separation skin filter unavailable, falling back to BeautyFace");
+        beauty_ = gpupixel::BeautyFaceFilter::Create();
+    }
+}
+
+void BeautyEngine::EnsureMakeup() {
+    if (triedMakeup_) return;
+    triedMakeup_ = true;
+    glTouched_ = true;
+    if (!makeup_.Init()) Logf("[ENGINE] natural makeup filter unavailable");
+}
+
+void BeautyEngine::EnsureColor() {
+    if (triedColor_) return;
+    triedColor_ = true;
+    glTouched_ = true;
+    if (color_.Init() && color_.Shared()) {
+        brightnessActive_ = false;
+    } else {
+        Logf("[ENGINE] color effect unavailable, chain stays classical");
+        brightness_ = gpupixel::BrightnessFilter::Create(0.0f);
+        brightnessActive_ = (brightness_ != nullptr);
+    }
+}
+
+void BeautyEngine::EnsureAnimFx() {
+    if (triedAnimFx_) return;
+    triedAnimFx_ = true;
+    glTouched_ = true;
+    if (!animFx_.Init()) Logf("[ENGINE] animated fx filter unavailable");
+}
+
+void BeautyEngine::EnsureOverlay() {
+    if (triedOverlay_) return;
+    triedOverlay_ = true;
+    glTouched_ = true;
+    if (!overlay_.Init()) Logf("[ENGINE] overlay filter unavailable");
+}
+
+bool BeautyEngine::EnsureSink() {
+    if (sink_) return true;
+    glTouched_ = true;
+    sink_ = gpupixel::SinkRawData::Create();
+    if (!sink_) {
+        lastError_ = "core GPUPixel sink failed to create";
+        return false;
+    }
+    return true;
+}
+
 bool BeautyEngine::Init(const std::string& resourceRoot) {
     if (inited_) return true;
 
     gpupixel::GPUPixel::SetResourcePath(resourceRoot);
 
-    beauty_ = gpupixel::BeautyFaceFilter::Create();
-    brightness_ = gpupixel::BrightnessFilter::Create(0.0f);
-    sink_ = gpupixel::SinkRawData::Create();
-    if (!beauty_ || !brightness_ || !sink_) {
-        lastError_ = "core GPUPixel filters failed to create";
-        return false;
-    }
-    // Portrait light / colour pass. Created through the factory inside the
-    // GPUPixel context; it never touches geometry, so the no-warp guarantee
-    // still holds.
-    const bool transformOk = transform_.Init();
-    if (!transformOk) Logf("[ENGINE] transform filter unavailable, mirror falls back to CPU");
-    const bool chromaOk = chroma_.Init();
-    if (!chromaOk) Logf("[ENGINE] chroma key filter unavailable");
-    const bool warpOk = warp_.Init();
-    if (!warpOk) Logf("[ENGINE] face warp filter unavailable");
-    const bool freqSkinOk = freqSkin_.Init();
-    if (!freqSkinOk) Logf("[ENGINE] frequency-separation skin filter unavailable, falling back to BeautyFace");
-    const bool makeupOk = makeup_.Init();
-    if (!makeupOk) Logf("[ENGINE] natural makeup filter unavailable");
-    const bool colorOk = color_.Init();
-    if (!colorOk) Logf("[ENGINE] color effect unavailable, chain stays classical");
-    const bool animFxOk = animFx_.Init();
-    if (!animFxOk) Logf("[ENGINE] animated fx filter unavailable");
-    const bool overlayOk = overlay_.Init();
-    if (!overlayOk) Logf("[ENGINE] overlay filter unavailable");
-
-    // Legacy GPUPixel face filters stay opt-in via env var; Stage 3 & 4 use
-    // our custom GPU FaceWarpFilter (before skin smoothing) and
-    // NaturalMakeupFilter (after skin smoothing), both aligned to TransformFilter.
+    // All GPU filters (including TransformFilter) and SinkRawData are initialized
+    // lazily on first active GPU pass, so pure Original passthrough runs on CPU
+    // without even spawning an OpenGL context or shader-compiler heap.
     const bool faceFiltersOn = std::getenv("BEAUTY_FACE_FILTERS") != nullptr;
     if (faceFiltersOn) {
+        EnsureTransform();
+        if (!EnsureSink()) return false;
+        EnsureChroma();
+        EnsureWarp();
+        EnsureMakeup();
+        EnsureColor();
+        EnsureAnimFx();
+        EnsureOverlay();
         reshape_ = gpupixel::FaceReshapeFilter::Create();
         lipstick_ = gpupixel::LipstickFilter::Create();
         blusher_ = gpupixel::BlusherFilter::Create();
-    }
-    // Head of the skin chain: prefer single-pass GPU Frequency Separation skin
-    // filter (saves 3 GPUPixel blur FBO passes & keeps real skin micro-texture).
-    std::shared_ptr<gpupixel::Filter> head = beauty_;
-    std::shared_ptr<gpupixel::Filter> tail = beauty_;
-    freqSkinActive_ = false;
-    if (reshape_ && lipstick_ && blusher_) {
-        reshape_->AddSink(beauty_);
-        beauty_->AddSink(lipstick_);
-        lipstick_->AddSink(blusher_);
-        head = reshape_;
-        tail = blusher_;
-    } else {
-        reshape_.reset();
-        lipstick_.reset();
-        blusher_.reset();
-        if (freqSkinOk && freqSkin_.Shared()) {
-            head = freqSkin_.Shared();
-            tail = freqSkin_.Shared();
-            freqSkinActive_ = true;
-            Logf("[ENGINE] Frequency Separation skin engine active (single-pass GPU)");
+        beauty_ = gpupixel::BeautyFaceFilter::Create();
+        if (!beauty_) {
+            lastError_ = "core GPUPixel BeautyFaceFilter failed to create";
+            return false;
         }
-    }
-    if (warpOk && warp_.Shared()) {
-        warp_.Shared()->AddSink(head, 0);
-        head = warp_.Shared();
-    }
-    if (chromaOk && chroma_.Shared()) {
-        chroma_.Shared()->AddSink(head, 0);
-        head = chroma_.Shared();
-    }
-    if (transformOk && transform_.Shared()) {
-        // Explicit slot 0: if head is ChromaKeyFilter, slot 1 owns the background image.
-        transform_.Shared()->AddSink(head, 0);
-    }
-
-    // Natural makeup pass sits after skin smoothing and before colour grading so
-    // lip/cheek shades blend harmoniously with the chosen portrait filter.
-    if (makeupOk && makeup_.Shared()) {
-        tail->AddSink(makeup_.Shared(), 0);
-        tail = makeup_.Shared();
-    }
-
-    // Colour pass sits between the skin smoothing and the final overlay/readback.
-    std::shared_ptr<gpupixel::Filter> afterColor;
-    if (colorOk && color_.Shared()) {
-        // Explicit slot 0: slot 1 is owned by ColorEffectFilter's 3D LUT texture.
-        tail->AddSink(color_.Shared(), 0);
-        afterColor = color_.Shared();
+        std::shared_ptr<gpupixel::Filter> head = beauty_;
+        std::shared_ptr<gpupixel::Filter> tail = beauty_;
+        freqSkinActive_ = false;
+        if (reshape_ && lipstick_ && blusher_) {
+            reshape_->AddSink(beauty_);
+            beauty_->AddSink(lipstick_);
+            lipstick_->AddSink(blusher_);
+            head = reshape_;
+            tail = blusher_;
+        } else {
+            reshape_.reset();
+            lipstick_.reset();
+            blusher_.reset();
+        }
+        if (warp_.Ready()) {
+            warp_.Shared()->AddSink(head, 0);
+            head = warp_.Shared();
+        }
+        if (chroma_.Ready()) {
+            chroma_.Shared()->AddSink(head, 0);
+            head = chroma_.Shared();
+        }
+        if (transform_.Ready()) {
+            transform_.Shared()->AddSink(head, 0);
+        }
+        if (makeup_.Ready()) {
+            tail->AddSink(makeup_.Shared(), 0);
+            tail = makeup_.Shared();
+        }
+        std::shared_ptr<gpupixel::Filter> afterColor;
+        if (color_.Ready()) {
+            tail->AddSink(color_.Shared(), 0);
+            afterColor = color_.Shared();
+            brightnessActive_ = false;
+        } else {
+            if (!brightness_) brightness_ = gpupixel::BrightnessFilter::Create(0.0f);
+            if (!brightness_) {
+                lastError_ = "core GPUPixel BrightnessFilter failed to create";
+                return false;
+            }
+            tail->AddSink(brightness_);
+            afterColor = brightness_;
+            brightnessActive_ = true;
+        }
+        std::shared_ptr<gpupixel::Filter> afterFx = afterColor;
+        if (animFx_.Ready()) {
+            afterColor->AddSink(animFx_.Shared(), 0);
+            afterFx = animFx_.Shared();
+        }
+        if (overlay_.Ready()) {
+            afterFx->AddSink(overlay_.Shared(), 0);
+            overlay_.Shared()->AddSink(sink_);
+        } else {
+            afterFx->AddSink(sink_);
+        }
+    } else {
+        freqSkinActive_ = false;
         brightnessActive_ = false;
-    } else {
-        tail->AddSink(brightness_);
-        afterColor = brightness_;
-        brightnessActive_ = true;
-    }
-
-    // Animated FX pass (GPU ambient animations, expression bursts & face stickers)
-    // sits after colour grading and before static PNG borders/logos.
-    std::shared_ptr<gpupixel::Filter> afterFx = afterColor;
-    if (animFxOk && animFx_.Shared()) {
-        afterColor->AddSink(animFx_.Shared(), 0);
-        afterFx = animFx_.Shared();
-    }
-
-    // Overlay pass sits LAST so logos, borders and light-leak masks are never
-    // blurred by skin smoothing or shifted by colour grades / LUTs.
-    if (overlayOk && overlay_.Shared()) {
-        afterFx->AddSink(overlay_.Shared(), 0);
-        overlay_.Shared()->AddSink(sink_);
-    } else {
-        afterFx->AddSink(sink_);
     }
 
     inited_ = true;
@@ -209,17 +263,43 @@ bool BeautyEngine::Init(const std::string& resourceRoot) {
 
 void BeautyEngine::Shutdown() {
     if (!inited_) return;
-    gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
-        for (auto& s : inputSrc_) {
-            if (s) s->RemoveAllSinks();
-            s.reset();
-        }
-        linkedSrc_ = nullptr;
-        linkedDirectReadback_ = false;
-        linkedChain_.clear();
-    });
+    if (glTouched_) {
+        gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
+            for (auto& s : inputSrc_) {
+                if (s) s->RemoveAllSinks();
+                s.reset();
+            }
+            auto clearFb = [](const std::shared_ptr<gpupixel::Filter>& f) {
+                if (!f) return;
+                f->RemoveAllSinks();
+                f->ResetAndClean();
+                f->SetFramebuffer(nullptr);
+            };
+            clearFb(transform_.Shared());
+            clearFb(chroma_.Shared());
+            clearFb(warp_.Shared());
+            clearFb(freqSkin_.Shared());
+            clearFb(beauty_);
+            clearFb(makeup_.Shared());
+            clearFb(color_.Shared());
+            clearFb(brightness_);
+            clearFb(animFx_.Shared());
+            clearFb(overlay_.Shared());
+            chainFb_[0].reset();
+            chainFb_[1].reset();
+            chainFbW_ = chainFbH_ = 0;
+            linkedSrc_ = nullptr;
+            linkedDirectReadback_ = false;
+            linkedChain_.clear();
+            gpupixel::GPUPixelContext::GetInstance()->Clean();
+        });
+    }
     inputW_ = inputH_ = inputSlot_ = 0;
     chromaWasActive_ = false;
+    glTouched_ = false;
+    triedTransform_ = false;
+    triedChroma_ = triedWarp_ = triedFreqSkin_ = false;
+    triedMakeup_ = triedColor_ = triedAnimFx_ = triedOverlay_ = false;
     lastActivePassCount_ = 0;
     reshape_.reset();
     lipstick_.reset();
@@ -237,8 +317,13 @@ void BeautyEngine::Shutdown() {
     brightness_.reset();
     sink_.reset();
     rgbaScratch_.clear();
+    rgbaScratch_.shrink_to_fit();
     readbackScratch_.clear();
+    readbackScratch_.shrink_to_fit();
+    crop43Scratch_.clear();
+    crop43Scratch_.shrink_to_fit();
     portraitScratch_.clear();
+    portraitScratch_.shrink_to_fit();
     freqSkinActive_ = false;
     inited_ = false;
     outputBuffer_ = nullptr;
@@ -347,26 +432,30 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         toneStyleV = 0;
     }
 
-    // Zero-copy GPU BGRA->RGBA fast path: when TransformFilter and ColorEffectFilter
-    // are both ready and input rows are tightly packed, hand the BGRA frame straight
-    // to OpenGL and let TransformFilter do `.bgra` swizzle at zero CPU cost (saves
-    // an 8.3 MB/frame read + write loop on every 1080p frame).
+    // Lazily initialize FreqSkin before ruddyFixed so GPU swizzle stays active.
     const float ruddyMapped = MapRuddy(ruddy);
-    const int ruddyFixed = (freqSkinActive_ || color_.Ready()) ? 0 : (int)(ruddyMapped * 256.0f);
-    const bool useGpuSwizzle =
-        transform_.Ready() && (ruddyFixed == 0) && (in.stride == in.width * 4);
+    const bool wantSkin = !dynamicBypass_ || smooth > 0.001f || white > 0.001f ||
+                          ruddyMapped > 0.001f || faceLightV > 0.001f;
+    if (wantSkin && !reshape_) EnsureFreqSkin();
 
-    if (!useGpuSwizzle) {
+    // Front framing pass (zoom / pan / mirror / flip / rotation / 4:3 / free crop).
+    // Kept active during `bypass` so "hold to compare" compares beauty ON vs OFF
+    // at the exact same framing without violently jumping zoom/mirror.
+    TransformParams tp = Framing(params);
+    const bool needGpuTransformOnly =
+        !tp.FrameIdentity() || tp.zoom > 1.001f || tp.flipV || (tp.rotation & 3) != 0;
+    if (needGpuTransformOnly || !dynamicBypass_) EnsureTransform();
+
+    auto convertBgraToRgbaCpu = [&](bool cpuMirror, int ruddyFix) {
         const size_t needed = (size_t)in.width * in.height * 4;
         if (rgbaScratch_.size() != needed) rgbaScratch_.resize(needed);
 
         const int outStride = in.width * 4;
-        const bool cpuMirror = params.mirror && !transform_.Ready();
         auto swizzle32 = [](uint32_t p) -> uint32_t {
             return ((p & 0x00FF0000u) >> 16) | (p & 0x0000FF00u) | ((p & 0x000000FFu) << 16) |
                    (p & 0xFF000000u);
         };
-        if (ruddyFixed == 0) {
+        if (ruddyFix == 0) {
             if (!cpuMirror) {
                 for (int y = 0; y < in.height; ++y) {
                     const uint8_t* s = in.data.data() + (size_t)y * in.stride;
@@ -442,7 +531,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
                         d[1] = s[1];
                         d[2] = s[0];
                         d[3] = s[3];
-                        ApplyRuddy(d, ruddyFixed);
+                        ApplyRuddy(d, ruddyFix);
                     }
                 } else {
                     for (int x = 0; x < in.width; ++x) {
@@ -452,37 +541,50 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
                         d[1] = s[1];
                         d[2] = s[0];
                         d[3] = s[3];
-                        ApplyRuddy(d, ruddyFixed);
+                        ApplyRuddy(d, ruddyFix);
                     }
                 }
             }
         }
-    }
-
-    // Front framing pass (zoom / pan / mirror / flip / rotation / 4:3 / free crop).
-    // Kept active during `bypass` so "hold to compare" compares beauty ON vs OFF
-    // at the exact same framing without violently jumping zoom/mirror.
-    TransformParams tp = Framing(params);
-    tp.swapRB = useGpuSwizzle;
-    if (transform_.Ready()) {
-        transform_.SetImageSize(in.width, in.height);
-        transform_.SetParams(tp);
-    }
+    };
 
     // Smart Matting pass (AI Portrait Matting / Green-Blue Screen + Bokeh Blur).
     // Sits before skin smoothing & colour grading so hair edges remain sharp
     // and backdrop hue is unaffected by LUTs / warmth / tint.
-    const bool chromaActive = chroma_.Ready() && params.chromaEnabled && !params.bypass && !params.muteChroma;
+    const bool wantChroma = params.chromaEnabled && !params.bypass && !params.muteChroma;
+    if (wantChroma || !dynamicBypass_) EnsureChroma();
+    const bool chromaActive = chroma_.Ready() && wantChroma;
+    bool deferMaskUploadOnGl = false;
+    bool deferMaskClearOnGl = false;
+    bool purgeGlCache = false;
     if (chroma_.Ready()) {
         if (chromaActive || !dynamicBypass_) {
             chroma_.SetImageSize(in.width, in.height);
-            const bool bgOk = chroma_.SetBackgroundFile(params.chromaBgPath);
+            // Only load/keep the 1080p background texture (16.6 MB CPU+GPU) when
+            // bgMode == 1 (custom image); release it immediately in solid/blur modes.
+            const bool wantImageBg = (params.chromaBgMode == 1) && !params.chromaBgPath.empty();
+            const bool bgOk = wantImageBg ? chroma_.SetBackgroundFile(params.chromaBgPath) : false;
+            if (!wantImageBg && !params.bypass) chroma_.ReleaseBackground();
             const bool aiMode = (params.chromaKeyMode == 0);
             // Do not clear the live texture on the extra split-preview bypass pass.
             const bool protect = !aiMode && params.chromaProtectPerson;
             if (!params.bypass) {
-                if (chromaActive && (aiMode || protect)) chroma_.SetPortraitMask(portraitMask_);
-                else chroma_.SetPortraitMask({});
+                if (chromaActive && (aiMode || protect)) {
+                    const bool validNewMask =
+                        portraitMask_.valid && portraitMask_.width > 0 && portraitMask_.height > 0 &&
+                        portraitMask_.rgba.size() ==
+                            (size_t)portraitMask_.width * portraitMask_.height * 4;
+                    if (!reshape_ && validNewMask && chroma_.HasValidMask() &&
+                        chroma_.CanUploadMaskInPlace(portraitMask_)) {
+                        // Fast path: mask stays valid with same dims, so maskReady uniform is
+                        // unchanged; defer glTexSubImage2D into the batched GL render pass!
+                        deferMaskUploadOnGl = true;
+                    } else {
+                        chroma_.SetPortraitMask(portraitMask_);
+                    }
+                } else {
+                    chroma_.SetPortraitMask({});
+                }
             }
             ChromaKeyParams cp;
             cp.enabled = chromaActive;
@@ -509,8 +611,12 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
                                 : 0;
             chroma_.SetParams(cp);
         } else if (chromaWasActive_ && !params.bypass) {
-            chroma_.SetPortraitMask({});
+            chroma_.ReleasePortraitMask();
+            chroma_.ReleaseBackground();
             chroma_.ResetHistory();
+            purgeGlCache = true;
+        } else if (!chromaActive && !params.bypass && chroma_.HasLoadedBackground()) {
+            chroma_.ReleaseBackground();
         }
         if (!params.bypass) chromaWasActive_ = chromaActive;
     }
@@ -518,22 +624,23 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     // Dense 16-bit displacement-field face sculpting (40+ YY-grade controls + L/R sub-controls).
     // Syncs the 6 legacy sliders into FaceWarpParams and outputs warped screen-space 468
     // landmarks so downstream Makeup & Stickers stay locked onto sculpted features.
+    FaceWarpParams wp = (params.bypass || params.muteWarp) ? FaceWarpParams{} : params.sculpt;
+    if (!params.bypass && !params.muteWarp) {
+        wp.slimFace = MapFace(slimFaceV);
+        wp.bigEye = MapFace(bigEyeV);
+        wp.noseSlim = MapFace(noseV);
+        wp.chin = chinV < -5.0f ? -1.0f : (chinV > 5.0f ? 1.0f : chinV / 5.0f);
+        wp.smile = MapFace(smileV);
+        wp.forehead = foreheadV < -5.0f ? -1.0f : (foreheadV > 5.0f ? 1.0f : foreheadV / 5.0f);
+        // 窄脸 was removed from the UI (its effect overlapped 自然瘦脸). The
+        // field stays on FaceWarpParams so old presets / --config-probe keep
+        // parsing, but it is forced to zero here so a stale sc_narrow_face
+        // value in an existing scene JSON can never re-enter the field.
+        wp.narrowFace = 0.0f;
+    }
+    if (!dynamicBypass_ || (landmarks_.valid && wp.AnyActive())) EnsureWarp();
     if (warp_.Ready()) {
         warp_.SetImageSize(in.width, in.height);
-        FaceWarpParams wp = (params.bypass || params.muteWarp) ? FaceWarpParams{} : params.sculpt;
-        if (!params.bypass && !params.muteWarp) {
-            wp.slimFace = MapFace(slimFaceV);
-            wp.bigEye = MapFace(bigEyeV);
-            wp.noseSlim = MapFace(noseV);
-            wp.chin = chinV < -5.0f ? -1.0f : (chinV > 5.0f ? 1.0f : chinV / 5.0f);
-            wp.smile = MapFace(smileV);
-            wp.forehead = foreheadV < -5.0f ? -1.0f : (foreheadV > 5.0f ? 1.0f : foreheadV / 5.0f);
-            // 窄脸 was removed from the UI (its effect overlapped 自然瘦脸). The
-            // field stays on FaceWarpParams so old presets / --config-probe keep
-            // parsing, but it is forced to zero here so a stale sc_narrow_face
-            // value in an existing scene JSON can never re-enter the field.
-            wp.narrowFace = 0.0f;
-        }
         warp_.Update(landmarks_, tp, wp);
     }
     const FaceLandmarks& downstreamLm =
@@ -561,17 +668,17 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
             portraitDetail_.Reset();
         }
         freqSkin_.Update(in.width, in.height, fsp, skin);
-    } else {
+    } else if (beauty_) {
         beauty_->SetBlurAlpha(MapSmooth(smooth));
         beauty_->SetWhite(MapWhite(white));
         beauty_->SetSharpen(color_.Ready() ? 0.0f : MapSharpen(sharpen));
+    } else if (!params.bypass) {
+        portraitDetail_.Reset();
     }
-    if (brightnessActive_) brightness_->setBrightness(brightness);
 
     // Face-local material rendering uses the same post-sculpt geometry as skin.
     // Uses transformed landmarks so zoom / pan / mirror / rotation stay aligned.
-    if (makeup_.Ready()) {
-        makeup_.SetImageSize(in.width, in.height);
+    {
         const bool mkOn = !params.bypass && !params.muteMakeup;
         NaturalMakeupParams mp;
         mp.lipstick = MapFace(lipV);
@@ -594,7 +701,16 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         mp.eyebrow = MapFace(eyebrowV);
         mp.browColor = params.browColor;
         mp.browStyle = params.browStyle;
-        makeup_.Update(downstreamLm, downstreamTp, mp, in, landmarks_, params.bypass);
+        const bool anyMakeup =
+            mp.lipstick > 0.001f || mp.blusher > 0.001f || mp.contour > 0.001f ||
+            mp.eyeMakeup > 0.001f || mp.aegyoSal > 0.001f || mp.brightEye > 0.001f ||
+            mp.whitenTeeth > 0.001f || mp.darkCircle > 0.001f || mp.nasolabial > 0.001f ||
+            mp.eyebrow > 0.001f;
+        if (!dynamicBypass_ || (downstreamLm.valid && anyMakeup)) EnsureMakeup();
+        if (makeup_.Ready()) {
+            makeup_.SetImageSize(in.width, in.height);
+            makeup_.Update(downstreamLm, downstreamTp, mp, in, landmarks_, params.bypass);
+        }
     }
 
     // Colour / light / 3D LUT pass. Slider ranges are mapped here so the shader
@@ -603,12 +719,12 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         return v < -5.0f ? -1.0f : (v > 5.0f ? 1.0f : v / 5.0f);
     };
     bool needColor = false;
-    if (color_.Ready()) {
+    {
         ColorGradeParams gp;
         gp.sharpen = Clamp01(sharpen / 10.0f);
         gp.shadowLift = Clamp01(shadowLiftV / 10.0f);
         gp.highlightRoll = Clamp01(highlightRollV / 10.0f);
-        gp.faceLight = freqSkinActive_ ? 0.f : Clamp01(faceLightV / 10.0f);
+        gp.faceLight = (freqSkinActive_ || !triedFreqSkin_) ? 0.f : Clamp01(faceLightV / 10.0f);
         gp.softGlow = Clamp01(softGlowV / 10.0f);
         gp.contrast = clampSigned(contrastV);
         gp.vibrance = clampSigned(vibranceV);
@@ -616,22 +732,6 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         gp.tint = clampSigned(tintV);
         gp.toneStyle = (toneStyleV >= 0 && toneStyleV < kToneStyleCount) ? toneStyleV : 0;
         gp.toneStrength = Clamp01(toneStrengthV / 10.0f);
-        if (gp.toneStyle == 10 && gp.toneStrength > 0.001f) {
-            // Trim out specular lights and black bars with the median of a sparse grid.
-            int levels[64] = {};
-            for (int y = 0; y < 18; ++y) {
-                const auto* row = in.data.data() + size_t((2*y+1)*in.height/36)*in.stride;
-                for (int x = 0; x < 32; ++x) {
-                    const auto* pixel = row + ((2*x+1)*in.width/64)*4;
-                    ++levels[(77*pixel[2] + 150*pixel[1] + 29*pixel[0]) >> 10];
-                }
-            }
-            int count = 0, median = 0;
-            while (median < 63 && (count += levels[median]) < 288) ++median;
-            float measured = (median+0.5f)/64.0f;
-            sceneLight_ = sceneLight_ < 0 ? measured : sceneLight_ + 0.07f*(measured - sceneLight_);
-            gp.sceneLight = sceneLight_;
-        }
         // Custom .cube 3D LUT and smart auto-color alignment removed from UI;
         // keep disabled cleanly while preserving config/preset schema compatibility.
         gp.lutStrength = 0.0f;
@@ -640,7 +740,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         lightDiag_.tooDark = false;
         lightDiag_.strongBlueCast = false;
 
-        const float colorRuddy = freqSkinActive_ ? 0.f : ruddyMapped;
+        const float colorRuddy = (freqSkinActive_ || !triedFreqSkin_) ? 0.f : ruddyMapped;
         needColor = gp.autoAlign || gp.sharpen > 0.001f || colorRuddy > 0.001f ||
                     gp.faceLight > 0.001f || (gp.toneStyle > 0 && gp.toneStrength > 0.001f) ||
                     (gp.lutStrength > 0.001f && color_.HasLoadedLut()) ||
@@ -648,15 +748,40 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
                     gp.shadowLift > 0.001f || gp.highlightRoll > 0.001f ||
                     std::fabs(gp.contrast) > 0.001f || std::fabs(gp.vibrance) > 0.001f ||
                     gp.softGlow > 0.001f || (!brightnessActive_ && std::fabs(brightness) > 0.001f);
-        if (needColor || !dynamicBypass_) {
+        if (needColor || !dynamicBypass_) EnsureColor();
+        if (color_.Ready() && (needColor || !dynamicBypass_)) {
+            if (gp.toneStyle == 10 && gp.toneStrength > 0.001f) {
+                // Trim out specular lights and black bars with the median of a sparse grid.
+                int levels[64] = {};
+                for (int y = 0; y < 18; ++y) {
+                    const auto* row = in.data.data() + size_t((2*y+1)*in.height/36)*in.stride;
+                    for (int x = 0; x < 32; ++x) {
+                        const auto* pixel = row + ((2*x+1)*in.width/64)*4;
+                        ++levels[(77*pixel[2] + 150*pixel[1] + 29*pixel[0]) >> 10];
+                    }
+                }
+                int count = 0, median = 0;
+                while (median < 63 && (count += levels[median]) < 288) ++median;
+                float measured = (median+0.5f)/64.0f;
+                sceneLight_ = sceneLight_ < 0 ? measured : sceneLight_ + 0.07f*(measured - sceneLight_);
+                gp.sceneLight = sceneLight_;
+            }
             color_.SetImageSize(in.width, in.height);
             if (!brightnessActive_) color_.SetExposure(brightness);
             color_.SetRuddy(colorRuddy);
             color_.SetGrade(gp);
         }
     }
+    if (brightnessActive_ && brightness_) brightness_->setBrightness(brightness);
 
     // Animated FX pass (ambient particles, 468-pt expression bursts & face stickers).
+    const bool wantAnimFx =
+        !dynamicBypass_ ||
+        (!params.bypass &&
+         ((!params.muteAnim && (params.videoFxStyle > 0 || params.animStyle > 0)) ||
+          (!params.muteExpr && (params.exprSmile || params.exprMouth || params.exprWink ||
+                                params.exprBrow || !params.stickerPath.empty()))));
+    if (wantAnimFx) EnsureAnimFx();
     if (animFx_.Ready()) {
         animFx_.SetImageSize(in.width, in.height);
         const double nowMs = std::chrono::duration<double, std::milli>(
@@ -697,10 +822,11 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     // Tail overlay pass (PNG borders, glow masks, logos). Zeroed during bypass
     // so "hold to compare" always shows the true clean camera picture.
     bool needOverlay = false;
-    if (overlay_.Ready()) {
+    {
         const bool wantOv = !params.bypass && !params.muteOverlay &&
                             !params.overlayPath.empty() && params.overlayOpacity > 0.001f;
-        if (wantOv || !dynamicBypass_) {
+        if (wantOv || !dynamicBypass_) EnsureOverlay();
+        if (overlay_.Ready() && (wantOv || !dynamicBypass_)) {
             overlay_.SetImageSize(in.width, in.height);
             const bool ovOk = overlay_.SetOverlayFile(params.overlayPath);
             OverlayParams op;
@@ -817,13 +943,27 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         reshape_->SetEyeZoomLevel(MapFace(bigEyeV) * kEyeZoomScale * k);
     }
 
-    const uint8_t* uploadPtr = useGpuSwizzle ? in.data.data() : rgbaScratch_.data();
     const uint8_t* out = nullptr;
     int rawW = 0;
     int rawH = 0;
 
     if (reshape_) {
         // Legacy BEAUTY_FACE_FILTERS path: keep static chain unchanged.
+        const int ruddyFixed =
+            (ruddyMapped <= 0.001f || freqSkinActive_ || color_.Ready()) ? 0 : (int)(ruddyMapped * 256.0f);
+        const bool useGpuSwizzle =
+            transform_.Ready() && (ruddyFixed == 0) && (in.stride == in.width * 4);
+        tp.swapRB = useGpuSwizzle;
+        if (transform_.Ready()) {
+            transform_.SetImageSize(in.width, in.height);
+            transform_.SetParams(tp);
+        }
+        if (useGpuSwizzle) {
+            if (!rgbaScratch_.empty()) std::vector<uint8_t>().swap(rgbaScratch_);
+        } else {
+            convertBgraToRgbaCpu(params.mirror && !transform_.Ready(), ruddyFixed);
+        }
+        const uint8_t* uploadPtr = useGpuSwizzle ? in.data.data() : rgbaScratch_.data();
         auto src = gpupixel::SourceImage::CreateFromBuffer(in.width, in.height, 4, uploadPtr);
         if (!src) {
             lastError_ = "SourceImage::CreateFromBuffer failed";
@@ -854,15 +994,11 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         // Modern zero-loss GPU pipeline:
         // 1. Dynamic inactive-pass bypass: only link filters that actually modify pixels
         //    on this frame (100% bit-exact parity with full chain, saves 40-75% iGPU bandwidth).
-        // 2. Persistent ping-pong SourceImage updated via glTexSubImage2D (eliminates
-        //    per-frame 8.3 MB heap alloc, image_bytes_ copy, and glTexImage2D reallocation).
-        // 3. Single batched SyncRunWithContext + direct FBO glReadPixels readback (eliminates
-        //    SinkRawData's redundant 9th 1080p FBO copy pass + ~14 thread round-trips/frame).
-        const bool needTransform =
-            transform_.Ready() &&
-            (useGpuSwizzle || !tp.FrameIdentity() || tp.zoom > 1.001f || tp.mirror || tp.flipV ||
-             (tp.rotation & 3) != 0);
-        const bool inTransform = transform_.Ready() && (!dynamicBypass_ || needTransform);
+        //    When no GPU filter or non-mirror transform is active, run pure CPU BGRA->RGBA
+        //    passthrough so Original mode uses zero GPU textures, FBOs, or readback buffers!
+        // 2. Persistent zero-copy TextureSource updated via glTexSubImage2D (eliminates
+        //    SourceImage's permanent 8.3 MB CPU image_bytes_ copy & glTexImage2D churn).
+        // 3. Single batched SyncRunWithContext + 2-slot ping-pong FBO + direct glReadPixels.
         const bool inChroma = chroma_.Ready() && (!dynamicBypass_ || chromaActive);
         const bool inWarp = warp_.Ready() && (!dynamicBypass_ || warp_.IsActive());
         const bool inFreqSkin = freqSkinActive_ && (!dynamicBypass_ || freqSkin_.IsActive());
@@ -877,26 +1013,90 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         const bool inAnimFx = animFx_.Ready() && (!dynamicBypass_ || animFx_.IsActive());
         const bool inOverlay = overlay_.Ready() && (!dynamicBypass_ || needOverlay);
 
-        std::vector<std::shared_ptr<gpupixel::Filter>> chain;
-        chain.reserve(8);
-        if (inTransform) chain.push_back(transform_.Shared());
-        if (inChroma) chain.push_back(chroma_.Shared());
-        if (inWarp) chain.push_back(warp_.Shared());
-        if (inFreqSkin) chain.push_back(freqSkin_.Shared());
-        if (inBeauty) chain.push_back(beauty_);
-        if (inMakeup) chain.push_back(makeup_.Shared());
-        if (inColor) chain.push_back(color_.Shared());
-        if (inBrightness) chain.push_back(brightness_);
-        if (inAnimFx) chain.push_back(animFx_.Shared());
-        if (inOverlay) chain.push_back(overlay_.Shared());
-        lastActivePassCount_ = (int)chain.size();
+        const bool anyEffectPass = inChroma || inWarp || inFreqSkin || inBeauty || inMakeup ||
+                                   inColor || inBrightness || inAnimFx || inOverlay;
+        const bool pureCpuPassthrough = dynamicBypass_ && !anyEffectPass && !needGpuTransformOnly;
 
-        if (chain.empty() && !useGpuSwizzle) {
-            // Pure CPU RGBA passthrough: zero GPU passes needed!
+        if (pureCpuPassthrough) {
+            convertBgraToRgbaCpu(tp.mirror, 0);
+            lastActivePassCount_ = 0;
+            // Reclaim GPU input/FBO/readback buffers when user turns all effects off
+            // (skip during transient bypass split-compare pass so compare stays instant).
+            if (glTouched_ && !params.bypass &&
+                (inputSrc_[0] || inputSrc_[1] || chainFb_[0] || chainFb_[1])) {
+                gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
+                    for (auto& s : inputSrc_) {
+                        if (s) s->RemoveAllSinks();
+                        s.reset();
+                    }
+                    auto clearFb = [](const std::shared_ptr<gpupixel::Filter>& f) {
+                        if (!f) return;
+                        f->RemoveAllSinks();
+                        f->ResetAndClean();
+                        f->SetFramebuffer(nullptr);
+                    };
+                    clearFb(transform_.Shared());
+                    clearFb(chroma_.Shared());
+                    clearFb(warp_.Shared());
+                    clearFb(freqSkin_.Shared());
+                    clearFb(beauty_);
+                    clearFb(makeup_.Shared());
+                    clearFb(color_.Shared());
+                    clearFb(brightness_);
+                    clearFb(animFx_.Shared());
+                    clearFb(overlay_.Shared());
+                    chainFb_[0].reset();
+                    chainFb_[1].reset();
+                    chainFbW_ = chainFbH_ = 0;
+                    linkedSrc_ = nullptr;
+                    linkedDirectReadback_ = false;
+                    linkedChain_.clear();
+                    gpupixel::GPUPixelContext::GetInstance()->Clean();
+                });
+                if (!readbackScratch_.empty()) std::vector<uint8_t>().swap(readbackScratch_);
+            }
             out = rgbaScratch_.data();
             rawW = in.width;
             rawH = in.height;
         } else {
+            EnsureTransform();
+            const int ruddyFixed =
+                (ruddyMapped <= 0.001f || freqSkinActive_ || color_.Ready())
+                    ? 0
+                    : (int)(ruddyMapped * 256.0f);
+            const bool useGpuSwizzle =
+                transform_.Ready() && (ruddyFixed == 0) && (in.stride == in.width * 4);
+            tp.swapRB = useGpuSwizzle;
+            if (transform_.Ready()) {
+                transform_.SetImageSize(in.width, in.height);
+                transform_.SetParams(tp);
+            }
+            if (useGpuSwizzle) {
+                if (!rgbaScratch_.empty()) std::vector<uint8_t>().swap(rgbaScratch_);
+            } else {
+                convertBgraToRgbaCpu(params.mirror && !transform_.Ready(), ruddyFixed);
+            }
+            const uint8_t* uploadPtr = useGpuSwizzle ? in.data.data() : rgbaScratch_.data();
+
+            const bool needTransform =
+                transform_.Ready() &&
+                (useGpuSwizzle || needGpuTransformOnly || tp.mirror);
+            const bool inTransform = transform_.Ready() && (!dynamicBypass_ || needTransform);
+
+            std::vector<std::shared_ptr<gpupixel::Filter>> chain;
+            chain.reserve(8);
+            if (inTransform) chain.push_back(transform_.Shared());
+            if (inChroma) chain.push_back(chroma_.Shared());
+            if (inWarp) chain.push_back(warp_.Shared());
+            if (inFreqSkin) chain.push_back(freqSkin_.Shared());
+            if (inBeauty) chain.push_back(beauty_);
+            if (inMakeup) chain.push_back(makeup_.Shared());
+            if (inColor) chain.push_back(color_.Shared());
+            if (inBrightness) chain.push_back(brightness_);
+            if (inAnimFx) chain.push_back(animFx_.Shared());
+            if (inOverlay) chain.push_back(overlay_.Shared());
+            lastActivePassCount_ = (int)chain.size();
+
             if (chain.empty() && transform_.Ready()) {
                 chain.push_back(transform_.Shared());
                 lastActivePassCount_ = 1;
@@ -913,23 +1113,34 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
                 inputW_ = in.width;
                 inputH_ = in.height;
             }
-            // Pick a ping-pong slot not held by ChromaKeyFilter's previous-frame history.
-            int slot = inputSlot_;
-            if (chroma_.UsesSource(inputSrc_[slot])) slot ^= 1;
-            inputSlot_ = slot ^ 1;
+            // Only allocate a second ping-pong input texture (8.3 MB GPU) when
+            // green/blue screen temporal edge history actually holds the previous slot.
+            // In normal & AI matting modes, keep a single slot 0 and free slot 1!
+            const bool needHistoryPingPong = inChroma && (params.chromaKeyMode == 1);
+            int slot = 0;
+            if (needHistoryPingPong) {
+                slot = inputSlot_;
+                if (chroma_.UsesSource(inputSrc_[slot])) slot ^= 1;
+                inputSlot_ = slot ^ 1;
+            } else {
+                inputSlot_ = 0;
+                if (inputSrc_[1] && !chroma_.UsesSource(inputSrc_[1])) {
+                    gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
+                        if (linkedSrc_ == inputSrc_[1].get()) linkedSrc_ = nullptr;
+                        inputSrc_[1]->RemoveAllSinks();
+                        inputSrc_[1].reset();
+                    });
+                }
+            }
 
             const bool useDirectReadback =
                 dynamicBypass_ && glfast::Ready() && !chain.empty();
+            if (!useDirectReadback && !EnsureSink()) return false;
             const bool needCreateSrc = (!inputSrc_[slot] || !glfast::Ready());
-            if (needCreateSrc) {
+            if (needCreateSrc && !glfast::Ready()) {
                 inputSrc_[slot] =
                     gpupixel::SourceImage::CreateFromBuffer(in.width, in.height, 4, uploadPtr);
                 linkedSrc_ = nullptr;
-            }
-            auto& src = inputSrc_[slot];
-            if (!src) {
-                lastError_ = "SourceImage::CreateFromBuffer failed";
-                return false;
             }
 
             std::vector<gpupixel::Filter*> chainPtrs;
@@ -943,16 +1154,26 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
 
             bool uploadOk = true;
             bool readbackOk = false;
+            const bool canSharePingPongFb = !beauty_ && !chain.empty();
             gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
-                if (!needCreateSrc) {
-                    auto fb = src->GetFramebuffer();
+                if (needCreateSrc && glfast::Ready()) {
+                    inputSrc_[slot] =
+                        glfast::CreateTextureSourceOnGlThread(in.width, in.height, uploadPtr);
+                    linkedSrc_ = nullptr;
+                    uploadOk = (inputSrc_[slot] != nullptr);
+                } else if (!needCreateSrc) {
+                    auto fb = inputSrc_[slot] ? inputSrc_[slot]->GetFramebuffer() : nullptr;
                     uploadOk = fb && glfast::UploadRgbaSubImage(fb->GetTexture(), in.width,
                                                                 in.height, uploadPtr);
+                } else {
+                    uploadOk = (inputSrc_[slot] != nullptr);
                 }
                 if (!uploadOk) return;
+                auto& src = inputSrc_[slot];
 
                 if (linkedSrc_ != src.get() || linkedDirectReadback_ != useDirectReadback ||
-                    linkedChain_ != chainPtrs) {
+                    linkedChain_ != chainPtrs ||
+                    (canSharePingPongFb && (chainFbW_ != in.width || chainFbH_ != in.height))) {
                     for (auto& s : inputSrc_) {
                         if (s) s->RemoveAllSinks();
                     }
@@ -960,6 +1181,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
                         if (!f) return;
                         f->RemoveAllSinks();
                         f->ResetAndClean();
+                        f->SetFramebuffer(nullptr);
                     };
                     clearNode(transform_.Shared());
                     clearNode(chroma_.Shared());
@@ -971,6 +1193,37 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
                     clearNode(brightness_);
                     clearNode(animFx_.Shared());
                     clearNode(overlay_.Shared());
+
+                    if (canSharePingPongFb) {
+                        if (chainFbW_ != in.width || chainFbH_ != in.height) {
+                            chainFb_[0].reset();
+                            chainFb_[1].reset();
+                            chainFbW_ = in.width;
+                            chainFbH_ = in.height;
+                        }
+                        auto* factory = gpupixel::GPUPixelContext::GetInstance()->GetFramebufferFactory();
+                        // Pass explicit TextureAttributes so we never import GPUPixelFramebuffer's
+                        // static data symbol (which breaks /DELAYLOAD:gpupixel.dll).
+                        const gpupixel::TextureAttributes fbAttrs = {
+                            0x2601u, 0x2601u, 0x812Fu, 0x812Fu, 0x1908u, 0x1908u, 0x1401u};
+                        if (!chainFb_[0]) {
+                            chainFb_[0] = factory->CreateFramebuffer(in.width, in.height, false, fbAttrs);
+                        }
+                        if (chain.size() >= 2) {
+                            if (!chainFb_[1]) {
+                                chainFb_[1] = factory->CreateFramebuffer(in.width, in.height, false, fbAttrs);
+                            }
+                        } else {
+                            chainFb_[1].reset();
+                        }
+                        for (size_t i = 0; i < chain.size(); ++i) {
+                            chain[i]->SetFramebuffer(chainFb_[i & 1]);
+                        }
+                    } else {
+                        chainFb_[0].reset();
+                        chainFb_[1].reset();
+                        chainFbW_ = chainFbH_ = 0;
+                    }
 
                     src->AddSink(chain[0], 0);
                     for (size_t i = 0; i + 1 < chain.size(); ++i) {
@@ -988,9 +1241,14 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
                     linkedDirectReadback_ = useDirectReadback;
                     linkedChain_ = chainPtrs;
                 }
+                if (purgeGlCache) {
+                    gpupixel::GPUPixelContext::GetInstance()->Clean();
+                }
 
                 // Bind secondary texture inputs ONLY for filters present in this frame's chain.
                 if (inChroma) {
+                    if (deferMaskUploadOnGl) chroma_.SetPortraitMaskOnGlThread(portraitMask_);
+                    else if (deferMaskClearOnGl) chroma_.SetPortraitMaskOnGlThread({});
                     chroma_.PrepareEdgesOnGlThread(src, tp, landmarks_, in.captureTickMs,
                                                    params.bypass);
                     chroma_.BindBackgroundInputOnGlThread();
@@ -1019,7 +1277,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
                 out = readbackScratch_.data();
                 rawW = in.width;
                 rawH = in.height;
-            } else {
+            } else if (sink_) {
                 out = sink_->GetRgbaBuffer();
                 rawW = sink_->GetWidth();
                 rawH = sink_->GetHeight();
@@ -1105,6 +1363,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         stageH = rawH;
     } else if (!params.bypass) {
         crop43TrackInit_ = false;
+        if (!crop43Scratch_.empty()) std::vector<uint8_t>().swap(crop43Scratch_);
     }
 
     if (portraitOutput_) {
@@ -1114,6 +1373,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         outputWidth_ = stageH;
         outputHeight_ = stageW;
     } else {
+        if (!portraitScratch_.empty()) std::vector<uint8_t>().swap(portraitScratch_);
         outputBuffer_ = stagePtr;
         outputWidth_ = stageW;
         outputHeight_ = stageH;

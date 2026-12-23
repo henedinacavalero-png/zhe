@@ -59,6 +59,7 @@ add_executable(beauty_vcam
   src/ui/popup_preview.cc
   src/ui/ui_theme.cc
   src/ui/jelly_widgets.cc
+  src/face/ort_shared_env.cc
   src/face/face_tracker.cc
   src/face/person_segmenter.cc
   src/app.manifest

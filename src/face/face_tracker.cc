@@ -32,6 +32,7 @@
 
 #include "onnxruntime_cxx_api.h"
 
+#include "face/ort_shared_env.h"
 #include "log.h"
 
 namespace {
@@ -73,34 +74,77 @@ MeshCrop MakeCrop(float x, float y, float bw, float bh, int w, int h) {
 }
 
 // The slot owns source pixels. Keep full-frame geometry even when only a native
-// resolution crop (including the bilinear neighbours) was copied into the slot.
+// resolution crop (or a 640px-wide full-frame downscale for YuNet) was copied.
 struct InputFrame {
     std::vector<uint8_t> pixels;
     int w = 0, h = 0, left = 0, top = 0, cols = 0, rows = 0;
+    bool isFullFrame = false;
+    bool downscaled = false;
     uint64_t seq = 0;
     double sourceMs = 0;
 
     void Copy(const uint8_t* src, int width, int height, int stride, const MeshCrop& crop) {
         w = width;
         h = height;
-        left = top = 0;
-        cols = w;
-        rows = h;
         if (crop.side > 0) {
+            isFullFrame = false;
+            downscaled = false;
             left = std::clamp((int)std::floor(crop.x) - 1, 0, w - 1);
             top = std::clamp((int)std::floor(crop.y) - 1, 0, h - 1);
             cols = std::clamp((int)std::ceil(crop.x + crop.side) + 1, left + 1, w) - left;
             rows = std::clamp((int)std::ceil(crop.y + crop.side) + 1, top + 1, h) - top;
+            const size_t pitch = (size_t)cols * 4;
+            const size_t bytes = pitch * rows;
+            if (bytes <= 1536u * 1024u && pixels.capacity() > 3u * 1024u * 1024u) {
+                std::vector<uint8_t>().swap(pixels);
+            }
+            if (pixels.size() < bytes) pixels.resize(bytes);
+            src += (size_t)top * stride + (size_t)left * 4;
+            if (pitch == (size_t)stride) {
+                std::memcpy(pixels.data(), src, bytes);
+            } else {
+                for (int y = 0; y < rows; ++y)
+                    std::memcpy(pixels.data() + y * pitch, src + (size_t)y * stride, pitch);
+            }
+            return;
         }
-        const size_t pitch = (size_t)cols * 4;
-        const size_t bytes = pitch * rows;
-        if (pixels.size() < bytes) pixels.resize(bytes);
-        src += (size_t)top * stride + (size_t)left * 4;
-        if (pitch == (size_t)stride) {
-            std::memcpy(pixels.data(), src, bytes);
+
+        // Full-frame acquisition for YuNet (640x640) + initial FaceMesh (192x192):
+        // downscale >640px inputs to 640px wide (~0.9 MB instead of 8.3 MB!) so
+        // FaceTracker never holds two 8.3 MB 1080p buffers in RAM.
+        isFullFrame = true;
+        left = top = 0;
+        if (w > 640) {
+            downscaled = true;
+            cols = 640;
+            rows = std::max(1, (int)std::lround((double)h * 640.0 / (double)w));
+            const size_t bytes = (size_t)cols * (size_t)rows * 4;
+            if (pixels.capacity() > 3u * 1024u * 1024u) std::vector<uint8_t>().swap(pixels);
+            pixels.resize(bytes);
+            const float sx = (float)w / (float)cols;
+            const float sy = (float)h / (float)rows;
+            for (int y = 0; y < rows; ++y) {
+                const int srcY = std::min(h - 1, (int)((y + 0.5f) * sy));
+                const uint8_t* sRow = src + (size_t)srcY * stride;
+                uint8_t* dRow = pixels.data() + (size_t)y * cols * 4;
+                for (int x = 0; x < cols; ++x) {
+                    const int srcX = std::min(w - 1, (int)((x + 0.5f) * sx));
+                    std::memcpy(dRow + (size_t)x * 4, sRow + (size_t)srcX * 4, 4);
+                }
+            }
         } else {
-            for (int y = 0; y < rows; ++y)
-                std::memcpy(pixels.data() + y * pitch, src + (size_t)y * stride, pitch);
+            downscaled = false;
+            cols = w;
+            rows = h;
+            const size_t pitch = (size_t)cols * 4;
+            const size_t bytes = pitch * rows;
+            if (pixels.size() < bytes) pixels.resize(bytes);
+            if (pitch == (size_t)stride) {
+                std::memcpy(pixels.data(), src, bytes);
+            } else {
+                for (int y = 0; y < rows; ++y)
+                    std::memcpy(pixels.data() + y * pitch, src + (size_t)y * stride, pitch);
+            }
         }
     }
 };
@@ -170,8 +214,9 @@ struct FaceBox {
 }  // namespace
 
 struct FaceTracker::Impl {
-    Ort::Env env;
-    Ort::SessionOptions opts;
+    std::shared_ptr<OrtSharedState> ortState;
+    Ort::SessionOptions detOpts;
+    Ort::SessionOptions meshOpts;
     std::unique_ptr<Ort::Session> det;
     std::unique_ptr<Ort::Session> mesh;
 
@@ -240,7 +285,8 @@ struct FaceTracker::Impl {
 
     // Worker-private tracking state, including all writable ORT buffers.
     Snapshot track;
-    std::vector<float> detBuf, meshBuf;
+    std::vector<float> meshBuf;
+    uint64_t meshRunCount = 0;
     float lmScaleX = 0.0f;
     OneEuro fx[FaceLandmarks::kCount];
     OneEuro fy[FaceLandmarks::kCount];
@@ -389,7 +435,7 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
     const uint8_t* bgra = input.pixels.data();
     const double timestamp = input.sourceMs;
     bool usedRoiTrack = CanReuseRoi();
-    if (!usedRoiTrack && (input.cols != w || input.rows != h)) return false;
+    if (!usedRoiTrack && !input.isFullFrame) return false;
     // One-shot diagnostic (YUNET_PROBE=1): the export does not document its input
     // convention. OpenCV feeds BGR 0..255 after padding to a multiple of 32, so
     // measure all four conventions and report cls/obj maxima.
@@ -444,7 +490,10 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
     } else {
         const bool rawProbe = getenv("YUNET_RAW") != nullptr;
         float bestRank = 0.0f;
-        const Letterbox lb = FillLetterbox(bgra, w, h, stride, 640, 640, detBuf);
+        // Local 4.9 MB YuNet input buffer: freed immediately after 1 Hz detection
+        // instead of sitting permanently in RAM during the 29 ROI-tracked frames.
+        std::vector<float> detBuf;
+        const Letterbox lb = FillLetterbox(bgra, input.cols, input.rows, stride, 640, 640, detBuf);
         (void)lb;
         if (getenv("DUMP_DET") && !dumpDone) {
             dumpDone = true;
@@ -637,13 +686,17 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
     // distorting landmarks when half the face is off-screen).
     const float stepY = (float)rh / (float)mh;
     const float stepX = (float)rw / (float)mw;
+    const float mapScaleX = input.downscaled ? ((float)input.cols / (float)w) : 1.0f;
+    const float mapScaleY = input.downscaled ? ((float)input.rows / (float)h) : 1.0f;
     for (int y = 0; y < mh; ++y) {
         const float gy = ry + (y + 0.5f) * stepY - 0.5f;
         if (gy < 0.0f || gy > (float)(h - 1)) {
             std::memset(meshBuf.data() + (size_t)y * mw * 3, 0, (size_t)mw * 3 * sizeof(float));
             continue;
         }
-        const float fy = std::clamp(gy - input.top, 0.0f, (float)(input.rows - 1));
+        const float fy =
+            std::clamp(input.downscaled ? (gy * mapScaleY) : (gy - input.top), 0.0f,
+                       (float)(input.rows - 1));
         const int y0 = (int)fy;
         const int y1 = std::min(input.rows - 1, y0 + 1);
         const float wy = fy - (float)y0;
@@ -657,7 +710,9 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
                 d[0] = d[1] = d[2] = 0.0f;
                 continue;
             }
-            const float fx = std::clamp(gx - input.left, 0.0f, (float)(input.cols - 1));
+            const float fx =
+                std::clamp(input.downscaled ? (gx * mapScaleX) : (gx - input.left), 0.0f,
+                           (float)(input.cols - 1));
             const int x0 = (int)fx;
             const int x1 = std::min(input.cols - 1, x0 + 1);
             const float wx = fx - (float)x0;
@@ -719,7 +774,11 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
         }
     }
     const double tMesh0 = NowMs();
-    auto meshOuts = mesh->Run(Ort::RunOptions{nullptr}, mIn.data(), &meshIn, 1, mOut.data(),
+    Ort::RunOptions meshRunOpts{nullptr};
+    if ((++meshRunCount % 120u) == 0u) {
+        meshRunOpts = ort_shared::MakeShrinkRunOptions();
+    }
+    auto meshOuts = mesh->Run(meshRunOpts, mIn.data(), &meshIn, 1, mOut.data(),
                               mOut.size());
     if (debug && timingLogs < 4) {
         ++timingLogs;
@@ -1056,27 +1115,27 @@ bool FaceTracker::Init(const std::string& modelDir, std::string& err) {
     }
 
     try {
-        impl_->env = Ort::Env(ORT_LOGGING_LEVEL_WARNING, "beauty_vcam");
-        // 36 ms/frame with 2 threads was the bottleneck on the 8 s live probe;
-        // the machine has plenty of cores and inference runs off the render thread.
-        // 8 spinning intra-op workers starved the render thread: measured
-        // 7 ms -> 25 ms per frame in BeautyEngine::Process once tracking kicked
-        // in, which made both the preview and the virtual camera stutter.
-        // Four workers with spinning disabled keeps latency but stops the
-        // busy-wait from eating the whole CPU.
+        impl_->ortState = ort_shared::Acquire(err);
+        if (!impl_->ortState || !impl_->ortState->env) return false;
         unsigned hw = std::thread::hardware_concurrency();
         if (hw == 0) hw = 4;
-        impl_->opts.SetIntraOpNumThreads((int)(hw >= 8 ? 4u : 2u));
-        impl_->opts.AddConfigEntry("session.intra_op.allow_spinning", "0");
-        impl_->opts.AddConfigEntry("session.inter_op.allow_spinning", "0");
-        impl_->opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+        const int fallbackThreads = (int)(hw >= 8 ? 4u : 2u);
+        // YuNet runs at ~1 Hz (every 30th frame) on 640x640: disable CPU arena so its
+        // ~25 MB activation peak returns immediately to Windows after detection.
+        ort_shared::ConfigureSessionOptions(*impl_->ortState, impl_->detOpts,
+                                            /*useSharedArena=*/false, fallbackThreads);
+        // FaceMesh runs at 30 Hz on 192x192: share the process-wide kSameAsRequested arena.
+        ort_shared::ConfigureSessionOptions(*impl_->ortState, impl_->meshOpts,
+                                            /*useSharedArena=*/true, fallbackThreads);
     } catch (const std::exception& e) {
         err = std::string("ort env: ") + e.what();
         return false;
     }
 
-    if (!Impl::MakeSession(impl_->env, impl_->opts, detPath, impl_->det, err)) return false;
-    if (!Impl::MakeSession(impl_->env, impl_->opts, meshPath, impl_->mesh, err)) return false;
+    if (!Impl::MakeSession(*impl_->ortState->env, impl_->detOpts, detPath, impl_->det, err))
+        return false;
+    if (!Impl::MakeSession(*impl_->ortState->env, impl_->meshOpts, meshPath, impl_->mesh, err))
+        return false;
 
     Impl::Collect(*impl_->det, impl_->detInNames, impl_->detOutNames, impl_->detInShape);
     Impl::Collect(*impl_->mesh, impl_->meshInNames, impl_->meshOutNames, impl_->meshInShape);
@@ -1090,14 +1149,22 @@ bool FaceTracker::Init(const std::string& modelDir, std::string& err) {
 }
 
 void FaceTracker::Shutdown() {
-    if (!impl_ || !impl_->worker.joinable()) return;
-    {
-        std::lock_guard<std::mutex> lk(impl_->mu);
-        impl_->quit = true;
-        impl_->pending = false;
+    if (!impl_) return;
+    if (impl_->worker.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(impl_->mu);
+            impl_->quit = true;
+            impl_->pending = false;
+        }
+        impl_->cv.notify_all();
+        impl_->worker.join();
     }
-    impl_->cv.notify_all();
-    impl_->worker.join();
+    impl_->det.reset();
+    impl_->mesh.reset();
+    impl_->ortState.reset();
+    std::vector<uint8_t>().swap(impl_->frame.pixels);
+    std::vector<float>().swap(impl_->meshBuf);
+    ort_shared::TrimHeap();
 }
 
 void FaceTracker::ResetTemporal() {
@@ -1228,14 +1295,20 @@ bool FaceTracker::DescribeModels(const std::string& modelDir, std::string& out) 
         return false;
     }
     try {
-        Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "describe");
+        std::string acquireErr;
+        auto state = ort_shared::Acquire(acquireErr);
+        if (!state || !state->env) {
+            out = acquireErr + "\n";
+            return false;
+        }
         Ort::SessionOptions opts;
+        ort_shared::ConfigureSessionOptions(*state, opts, /*useSharedArena=*/false, 2);
         Ort::AllocatorWithDefaultOptions alloc;
 
         const std::wstring dir = NarrowPathToWide(modelDir);
         auto describe = [&](const wchar_t* file) {
             const std::wstring full = dir + L"\\" + file;
-            Ort::Session s(env, full.c_str(), opts);
+            Ort::Session s(*state->env, full.c_str(), opts);
             out += toUtf8(file) + ": 1 input, " + std::to_string(s.GetOutputCount()) + " outputs\n";
             auto elem = [](ONNXTensorElementDataType t) -> const char* {
                 switch (t) {

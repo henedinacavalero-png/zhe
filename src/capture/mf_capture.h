@@ -99,4 +99,5 @@ private:
 
     std::string             deviceName_;
     std::string             lastError_;
+    Frame                   reuseFrame_;  // recycled across frames (zero 8.3 MB/frame heap churn)
 };

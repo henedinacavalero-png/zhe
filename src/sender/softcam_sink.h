@@ -78,6 +78,7 @@ private:
     std::vector<uint8_t> slot_;
     FrameInfo slotInfo_{};
     bool hasNew_ = false;
+    bool slotIsBgr_ = false;
     SoftcamStats stats_;
     std::vector<Timing> history_;
 };

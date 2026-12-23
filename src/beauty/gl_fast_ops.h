@@ -19,12 +19,19 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <memory>
+#include "core/gpupixel_context.h"
 #include "core/gpupixel_framebuffer.h"
+#include "gpupixel/source/source.h"
 
 namespace glfast {
 
 struct Procs {
     using PfnBindTexture = void(APIENTRY*)(unsigned int target, unsigned int texture);
+    using PfnTexImage2D = void(APIENTRY*)(unsigned int target, int level, int internalformat,
+                                          int width, int height, int border,
+                                          unsigned int format, unsigned int type,
+                                          const void* pixels);
     using PfnTexSubImage2D = void(APIENTRY*)(unsigned int target, int level, int xoffset,
                                              int yoffset, int width, int height,
                                              unsigned int format, unsigned int type,
@@ -34,6 +41,7 @@ struct Procs {
     using PfnPixelStorei = void(APIENTRY*)(unsigned int pname, int param);
 
     PfnBindTexture bindTexture = nullptr;
+    PfnTexImage2D texImage2D = nullptr;
     PfnTexSubImage2D texSubImage2D = nullptr;
     PfnReadPixels readPixels = nullptr;
     PfnPixelStorei pixelStorei = nullptr;
@@ -48,13 +56,16 @@ inline const Procs& GetProcs() {
         if (!mod) return out;
         out.bindTexture =
             reinterpret_cast<Procs::PfnBindTexture>(GetProcAddress(mod, "glBindTexture"));
+        out.texImage2D =
+            reinterpret_cast<Procs::PfnTexImage2D>(GetProcAddress(mod, "glTexImage2D"));
         out.texSubImage2D =
             reinterpret_cast<Procs::PfnTexSubImage2D>(GetProcAddress(mod, "glTexSubImage2D"));
         out.readPixels =
             reinterpret_cast<Procs::PfnReadPixels>(GetProcAddress(mod, "glReadPixels"));
         out.pixelStorei =
             reinterpret_cast<Procs::PfnPixelStorei>(GetProcAddress(mod, "glPixelStorei"));
-        out.ready = (out.bindTexture && out.texSubImage2D && out.readPixels && out.pixelStorei);
+        out.ready = (out.bindTexture && out.texImage2D && out.texSubImage2D && out.readPixels &&
+                     out.pixelStorei);
         return out;
     }();
     return p;
@@ -68,6 +79,38 @@ constexpr unsigned int kGlRgba = 0x1908u;
 constexpr unsigned int kGlUnsignedByte = 0x1401u;
 constexpr unsigned int kGlUnpackAlignment = 0x0CF5u;
 constexpr unsigned int kGlPackAlignment = 0x0D05u;
+
+// Creates a GPUPixel Source backed by a texture-only framebuffer with ZERO
+// redundant CPU image_bytes_ copy (unlike SourceImage::CreateFromBuffer, which
+// permanently keeps an extra 8.3 MB CPU copy per 1080p texture).
+// MUST be called on the GPUPixel GL thread.
+inline std::shared_ptr<gpupixel::Source> CreateTextureSourceOnGlThread(int w, int h,
+                                                                       const uint8_t* rgba) {
+    const Procs& p = GetProcs();
+    if (!p.ready || w <= 0 || h <= 0 || !rgba) return nullptr;
+    // Pass explicit TextureAttributes so we never import GPUPixelFramebuffer's
+    // static data symbol (which breaks /DELAYLOAD:gpupixel.dll).
+    const gpupixel::TextureAttributes attrs = {
+        0x2601u, 0x2601u, 0x812Fu, 0x812Fu, 0x1908u, 0x1908u, 0x1401u};
+    auto fb = gpupixel::GPUPixelContext::GetInstance()
+                  ->GetFramebufferFactory()
+                  ->CreateFramebuffer(w, h, true /* only_texture */, attrs);
+    if (!fb || fb->GetTexture() == 0) return nullptr;
+    p.pixelStorei(kGlUnpackAlignment, 4);
+    p.bindTexture(kGlTexture2D, fb->GetTexture());
+    p.texImage2D(kGlTexture2D, 0, kGlRgba, w, h, 0, kGlRgba, kGlUnsignedByte, rgba);
+    p.bindTexture(kGlTexture2D, 0);
+    auto src = std::make_shared<gpupixel::Source>();
+    src->SetFramebuffer(fb);
+    return src;
+}
+
+inline std::shared_ptr<gpupixel::Source> CreateTextureSource(int w, int h, const uint8_t* rgba) {
+    std::shared_ptr<gpupixel::Source> src;
+    gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext(
+        [&] { src = CreateTextureSourceOnGlThread(w, h, rgba); });
+    return src;
+}
 
 // Updates an existing RGBA8 2D texture in-place on the active GL context.
 inline bool UploadRgbaSubImage(uint32_t texId, int w, int h, const uint8_t* rgba) {

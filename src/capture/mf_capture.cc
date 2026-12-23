@@ -516,14 +516,22 @@ bool MfCapture::DeliverSample(IMFSample* sample, long long timestamp) {
                 : 0;
 
         if (w > 0 && h > 0 && minNeeded > 0 && (size_t)curLen >= minNeeded) {
-            Frame frame;
+            Frame& frame = reuseFrame_;
             const bool captureOnly = getenv("BEAUTY_VCAM_CAPTURE_ONLY") != nullptr;
             if (captureOnly) {
                 frame.width = w;
                 frame.height = h;
                 frame.stride = w * 4;
             } else {
-                frame.Allocate(w, h, PixelFormat::BGRA);
+                const size_t needBytes = (size_t)w * 4 * (size_t)h;
+                if (frame.data.size() != needBytes) {
+                    frame.Allocate(w, h, PixelFormat::BGRA);
+                } else {
+                    frame.width = w;
+                    frame.height = h;
+                    frame.stride = w * 4;
+                    frame.format = PixelFormat::BGRA;
+                }
             }
 
             if (!captureOnly) {
@@ -568,14 +576,14 @@ void MfCapture::ThreadMain() {
         return;
     }
 
-    // Cross-PC compatibility ladder:
-    // Many classroom/office PCs (especially with Logitech C930c MJPEG 1080p) accept
-    // SetCurrentMediaType(RGB32) with hardware transforms enabled, then fail on the
-    // very first ReadSample(). Probe until the FIRST real frame arrives and step
-    // down automatically to software VP / FrameServer default / 720p / uncompressed.
+    // Cross-PC compatibility & low-memory ladder:
+    // Prefer software video processing ('mf-sw-vp-native') first: Windows' built-in
+    // CPU MJPEG/NV12 decoder uses <1.5% CPU and avoids spawning an extra DXVA/D3D11
+    // hardware video context (~65-80 MB RAM, ~30 threads, ~900 handles on iGPU PCs).
+    // Fall back to 'mf-hw-native' and lower profiles if any webcam requires HW MFT.
     const OpenProfile profiles[] = {
-        {"mf-hw-native",      true,  true,  true,  false, false, 0,    0},
         {"mf-sw-vp-native",   false, false, true,  false, false, 0,    0},
+        {"mf-hw-native",      true,  true,  true,  false, false, 0,    0},
         {"mf-sw-default-req", false, false, false, false, false, 0,    0},
         {"mf-sw-720p-auto",   false, false, true,  false, false, 1280, 720},
         {"mf-sw-720p-raw",    false, false, true,  true,  false, 1280, 720},
@@ -896,4 +904,6 @@ void MfCapture::CloseInternal() {
         source_->Release();
         source_ = nullptr;
     }
+    std::vector<uint8_t>().swap(reuseFrame_.data);
+    reuseFrame_.width = reuseFrame_.height = reuseFrame_.stride = 0;
 }

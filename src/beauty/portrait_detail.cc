@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <system_error>
 #include <thread>
+#include "face/ort_shared_env.h"
 #include "log.h"
 
 namespace {
@@ -157,12 +158,8 @@ struct PortraitDetail::Worker {
 
     void Run() try {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "qingyan_skin");
+        std::shared_ptr<OrtSharedState> ortState;
         Ort::SessionOptions opts;
-        opts.SetIntraOpNumThreads(2);
-        opts.SetInterOpNumThreads(1);
-        opts.AddConfigEntry("session.intra_op.allow_spinning", "0");
-        opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
         std::unique_ptr<Ort::Session> session;
         const std::vector<int64_t> dims = {1,3,kNet,kNet};
         auto mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
@@ -170,12 +167,32 @@ struct PortraitDetail::Worker {
         bool first = true;
         for (;;) {
             std::unique_lock<std::mutex> lock(mu);
-            wake.wait(lock, [&] { return busy || unload || stop; });
-            if (stop) return;
-            if (unload) {
-                unload = false;
+            if (session) {
+                // Auto-unload the 53.5 MB retouch model after 3 seconds idle so it
+                // never stays resident when smooth drops <= 3.0 or no face is visible.
+                wake.wait_for(lock, std::chrono::seconds(3), [&] { return busy || unload || stop; });
+            } else {
+                wake.wait(lock, [&] { return busy || unload || stop; });
+            }
+            if (stop) {
                 lock.unlock();
-                session.reset();  // Never wait for in-flight inference or ORT teardown on the UI thread.
+                session.reset();
+                ortState.reset();
+                ort_shared::TrimHeap();
+                return;
+            }
+            if (unload || (!busy && session)) {
+                unload = false;
+                if (!busy) {
+                    std::vector<float>().swap(input);
+                }
+                lock.unlock();
+                if (session) {
+                    session.reset();  // Never wait for in-flight inference or ORT teardown on the UI thread.
+                    ortState.reset();
+                    ort_shared::TrimHeap();
+                    Logf("[SKIN] local blend model unloaded to reclaim RAM");
+                }
                 first = true;
                 continue;
             }
@@ -187,7 +204,14 @@ struct PortraitDetail::Worker {
             auto result = std::make_shared<Correction>(job);
             lock.unlock();
             if (!session) {
-                session = std::make_unique<Ort::Session>(env, RetouchPath().c_str(), opts);
+                std::string ortErr;
+                ortState = ort_shared::Acquire(ortErr);
+                if (!ortState || !ortState->env) throw std::runtime_error(ortErr);
+                opts = Ort::SessionOptions{};
+                // Runs at <=5 Hz with 53.5 MB weights: disable CPU arena & mem pattern so
+                // peak activation buffers return immediately to Windows after every run.
+                ort_shared::ConfigureSessionOptions(*ortState, opts, /*useSharedArena=*/false, 2);
+                session = std::make_unique<Ort::Session>(*ortState->env, RetouchPath().c_str(), opts);
                 if (session->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape() != dims ||
                     session->GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape() != dims)
                     throw std::runtime_error("unexpected retouch model geometry");
@@ -391,6 +415,8 @@ const PortraitMap& PortraitDetail::Update(const Frame& f, const FaceLandmarks& r
         ++worker_->generation;
         worker_->latest.reset();
         worker_->next = 0;
+        if (!offline_) worker_->unload = true;
+        worker_->wake.notify_all();
         correction_.clear();
         smoothGain_ = 0;
     }

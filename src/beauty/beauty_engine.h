@@ -29,6 +29,8 @@
 
 namespace gpupixel {
 class Filter;
+class GPUPixelFramebuffer;
+class Source;
 class SourceImage;
 class SourceRawData;
 class SinkRawData;
@@ -266,7 +268,9 @@ public:
     int OutputHeight() const { return outputHeight_; }
 
     const std::string& LastError() const { return lastError_; }
-    bool HasFaceFilters() const { return warp_.Ready() || makeup_.Ready() || reshape_ != nullptr; }
+    bool HasFaceFilters() const {
+        return warp_.Ready() || makeup_.Ready() || reshape_ != nullptr || (inited_ && !triedWarp_);
+    }
 
     // Exposed for the UI / tests so the displayed value matches the shader.
     static float MapSmooth(float sliderValue);   // 0..10 -> blurAlpha 0..1
@@ -276,6 +280,16 @@ public:
     static float MapFace(float sliderValue);     // 0..10 -> 0..1 for face effects
 
 private:
+    void EnsureTransform();
+    void EnsureChroma();
+    void EnsureWarp();
+    void EnsureFreqSkin();
+    void EnsureMakeup();
+    void EnsureColor();
+    void EnsureAnimFx();
+    void EnsureOverlay();
+    bool EnsureSink();
+
     std::shared_ptr<gpupixel::SinkRawData> sink_;
     std::shared_ptr<gpupixel::BeautyFaceFilter> beauty_;
     std::shared_ptr<gpupixel::BrightnessFilter> brightness_;
@@ -299,7 +313,10 @@ private:
     std::vector<uint8_t> rgbaScratch_;
     std::vector<uint8_t> readbackScratch_;
     std::vector<uint8_t> crop43Scratch_;
-    std::shared_ptr<gpupixel::SourceImage> inputSrc_[2];
+    std::shared_ptr<gpupixel::Source> inputSrc_[2];
+    std::shared_ptr<gpupixel::GPUPixelFramebuffer> chainFb_[2];
+    int chainFbW_ = 0;
+    int chainFbH_ = 0;
     int inputW_ = 0;
     int inputH_ = 0;
     int inputSlot_ = 0;
@@ -308,6 +325,15 @@ private:
     std::vector<gpupixel::Filter*> linkedChain_;
     bool dynamicBypass_ = true;
     bool chromaWasActive_ = false;
+    bool glTouched_ = false;
+    bool triedTransform_ = false;
+    bool triedChroma_ = false;
+    bool triedWarp_ = false;
+    bool triedFreqSkin_ = false;
+    bool triedMakeup_ = false;
+    bool triedColor_ = false;
+    bool triedAnimFx_ = false;
+    bool triedOverlay_ = false;
     int lastActivePassCount_ = 0;
     float crop43SmoothX_ = 0.5f;
     bool crop43TrackInit_ = false;

@@ -20,6 +20,7 @@
 
 #include "onnxruntime_cxx_api.h"
 
+#include "face/ort_shared_env.h"
 #include "log.h"
 
 namespace {
@@ -363,7 +364,7 @@ void WarpPortraitMaskToCanvas(const PortraitMask& raw, const TransformParams& xf
 
 struct PersonSegmenter::Impl {
     std::string modelDir;
-    std::unique_ptr<Ort::Env> env;
+    std::shared_ptr<OrtSharedState> ortState;
 
     // Fast MediaPipe session (256x144)
     std::unique_ptr<Ort::Session> fastSess;
@@ -373,14 +374,16 @@ struct PersonSegmenter::Impl {
     int fastW = PortraitMask::kDefaultWidth;
     int fastH = PortraitMask::kDefaultHeight;
 
-    // RVM HD Hair session (448x252, lazy-loaded when selected)
+    // RVM HD Hair session (448x252 / 320x180, lazy-loaded when selected,
+    // auto-unloaded when switched to FastMediaPipe or matting disabled)
     std::unique_ptr<Ort::Session> rvmSess;
     bool rvmAvailableOnDisk = false;
-    bool rvmLoadAttempted = false;
+    bool rvmLoadFailed = false;
     std::vector<float> rvmRec[4];
     std::vector<int64_t> rvmRecShape[4];
+    int lastRvmW = 0, lastRvmH = 0;
 
-    std::atomic<int> requestedEngine{0};  // 0 = FastMediaPipe, 1 = RvmHairHd
+    std::atomic<int> requestedEngine{0};  // 0 = FastMediaPipe, 1 = RvmHairHd, 2 = RvmBalanced
     std::atomic<float> recentMs{0.0f};
 
     // One lock orders reset, enqueue and publication, never inference or scaling.
@@ -394,6 +397,8 @@ struct PersonSegmenter::Impl {
     double pendingSourceMs = 0;
     FrameFit pendingFit;
     bool hasPending = false;
+    bool unloadRvmRequested = false;
+    bool shrinkArenaPending = false;
     bool busy = false;
     bool stop = false;
     PortraitMask latest;
@@ -428,17 +433,31 @@ struct PersonSegmenter::Impl {
     std::thread worker;
     std::atomic<bool> ready{false};
 
-    void ResetRvmRecurrent() {
+    void ResetRvmRecurrent(bool releaseMemory = false) {
         for (int i = 0; i < 4; ++i) {
+            if (releaseMemory) {
+                std::vector<float>().swap(rvmRec[i]);
+            }
             rvmRec[i].assign(1, 0.0f);
             rvmRecShape[i] = {1, 1, 1, 1};
         }
     }
 
+    void UnloadRvmOnWorker() {
+        if (!rvmSess && lastRvmW == 0) return;
+        const bool hadSession = (rvmSess != nullptr);
+        rvmSess.reset();
+        ResetRvmRecurrent(true);
+        lastRvmW = lastRvmH = 0;
+        if (hadSession) {
+            ort_shared::TrimHeap();
+            Logf("[SEG] RVM model unloaded to reclaim RAM");
+        }
+    }
+
     bool EnsureRvmLoaded() {
         if (rvmSess) return true;
-        if (rvmLoadAttempted || !rvmAvailableOnDisk) return false;
-        rvmLoadAttempted = true;
+        if (rvmLoadFailed || !rvmAvailableOnDisk || !ortState || !ortState->env) return false;
         const std::string path = modelDir + "\\rvm_mobilenetv3_fp32.onnx";
         const std::wstring wpath = NarrowPathToWide(path);
         try {
@@ -446,17 +465,16 @@ struct PersonSegmenter::Impl {
             if (hw == 0) hw = 4;
             const int rvmThreads = (hw >= 12) ? 4 : ((hw >= 8) ? 3 : 2);
             Ort::SessionOptions opt;
-            opt.SetIntraOpNumThreads(rvmThreads);
-            opt.SetInterOpNumThreads(1);
-            opt.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-            opt.AddConfigEntry("session.intra_op.allow_spinning", "0");
-            rvmSess = std::make_unique<Ort::Session>(*env, wpath.c_str(), opt);
+            ort_shared::ConfigureSessionOptions(*ortState, opt, /*useSharedArena=*/true, rvmThreads);
+            rvmSess = std::make_unique<Ort::Session>(*ortState->env, wpath.c_str(), opt);
             ResetRvmRecurrent();
-            Logf("[SEG] RVM HD Hair model ready (%dx%d, downsample=%.2f, threads=%d)", kRvmWidth,
-                 kRvmHeight, kRvmDownsampleRatio, rvmThreads);
+            Logf("[SEG] RVM HD Hair model ready (%dx%d, downsample=%.2f, global_threads=%d)",
+                 kRvmWidth, kRvmHeight, kRvmDownsampleRatio,
+                 ortState->hasGlobalPool ? ortState->globalThreads : rvmThreads);
             return true;
         } catch (const std::exception& e) {
             Logf("[SEG] failed to load RVM HD model: %s", e.what());
+            rvmLoadFailed = true;
             rvmSess.reset();
             return false;
         }
@@ -464,11 +482,14 @@ struct PersonSegmenter::Impl {
 
     void RunLoop() {
         auto mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+        Ort::RunOptions normalRunOpts{nullptr};
+        Ort::RunOptions shrinkRunOpts = ort_shared::MakeShrinkRunOptions();
         std::vector<float> localIn;
         std::vector<float> rawMask;
         std::vector<float> nhwcScratch;
         std::vector<uint8_t> rgbaOut;
         uint64_t historyGeneration = 0;
+        uint64_t runCounter = 0;
         bool loggedErr = false;
 
         const char* fastInNames[1] = {fastInName.c_str()};
@@ -482,24 +503,82 @@ struct PersonSegmenter::Impl {
         const int64_t dsDims[1] = {1};
 
         for (;;) {
-            uint64_t seq, epoch;
-            double sourceMs;
-            MatteEngine engine;
+            uint64_t seq = 0, epoch = 0;
+            double sourceMs = 0;
+            MatteEngine engine = MatteEngine::FastMediaPipe;
             FrameFit fit;
-            float srcAspect;
+            float srcAspect = 1.0f;
+            bool doUnloadRvm = false;
+            bool doShrink = false;
+            bool haveJob = false;
             {
                 std::unique_lock<std::mutex> lk(mu);
-                cv.wait(lk, [&] { return stop || hasPending; });
+                cv.wait(lk, [&] { return stop || hasPending || unloadRvmRequested; });
                 if (stop) break;
-                localIn.swap(pendingInput);
-                engine = (MatteEngine)requestedEngine.load();
-                epoch = generation;
-                seq = pendingSeq;
-                sourceMs = pendingSourceMs;
-                fit = pendingFit;
-                srcAspect = (float)sourceW / (float)sourceH;
-                hasPending = false;
-                busy = true;
+                if (unloadRvmRequested) {
+                    unloadRvmRequested = false;
+                    doUnloadRvm = true;
+                    if (!hasPending) {
+                        std::vector<float>().swap(pendingInput);
+                        latest = {};
+                        busy = true;
+                    }
+                }
+                if (hasPending) {
+                    localIn.swap(pendingInput);
+                    engine = (MatteEngine)requestedEngine.load();
+                    epoch = generation;
+                    seq = pendingSeq;
+                    sourceMs = pendingSourceMs;
+                    fit = pendingFit;
+                    srcAspect = (float)sourceW / (float)sourceH;
+                    hasPending = false;
+                    doShrink = shrinkArenaPending;
+                    shrinkArenaPending = false;
+                    haveJob = true;
+                    busy = true;
+                }
+            }
+
+            if (doUnloadRvm && !haveJob) {
+                const bool hadRvm = (rvmSess != nullptr);
+                UnloadRvmOnWorker();
+                std::vector<float>().swap(localIn);
+                std::vector<float>().swap(rawMask);
+                std::vector<float>().swap(nhwcScratch);
+                std::vector<uint8_t>().swap(rgbaOut);
+                std::vector<float>().swap(emaAlpha);
+                emaPrimed = false;
+                if (hadRvm && fastSess) {
+                    // Run one lightweight 256x144 pass (~1.5 ms) with arena shrinkage
+                    // so RVM's ~30-50 MB activation chunks in the shared CPU arena
+                    // return immediately to Windows instead of waiting for next matting use.
+                    try {
+                        std::vector<float> zeroIn((size_t)fastW * fastH * 3, 0.0f);
+                        const auto& dims = fastInputNchw ? fastNchwDims : fastNhwcDims;
+                        Ort::Value tIn = Ort::Value::CreateTensor<float>(
+                            mem, zeroIn.data(), zeroIn.size(), dims.data(), dims.size());
+                        fastSess->Run(shrinkRunOpts, fastInNames, &tIn, 1, fastOutNames, 1);
+                    } catch (...) {}
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    shrinkArenaPending = !hadRvm;
+                    busy = false;
+                }
+                ort_shared::TrimHeap();
+                cv.notify_all();
+                continue;
+            }
+            if (doUnloadRvm) {
+                UnloadRvmOnWorker();
+                doShrink = true;
+            }
+            if (!haveJob) {
+                std::lock_guard<std::mutex> lk(mu);
+                busy = false;
+                cv.notify_all();
+                continue;
             }
 
             if (epoch != historyGeneration) {
@@ -507,9 +586,26 @@ struct PersonSegmenter::Impl {
                 ResetRvmRecurrent();
             }
             const bool wantsRvm = IsRvmEngine(engine);
+            if (!wantsRvm && rvmSess) {
+                // Switching down to FastMediaPipe: immediately release RVM model & recurrent tensors.
+                UnloadRvmOnWorker();
+                doShrink = true;
+            }
             const int w = wantsRvm ? RvmWidthFor(engine) : fastW;
             const int h = wantsRvm ? RvmHeightFor(engine) : fastH;
+            if (wantsRvm && lastRvmW > 0 && (w < lastRvmW || h < lastRvmH)) {
+                // Stepping down RVM HD (448x252) -> Balanced (320x180): shrink arena on this run.
+                ResetRvmRecurrent(true);
+                doShrink = true;
+            }
             const bool useRvm = wantsRvm && EnsureRvmLoaded();
+            if (useRvm) {
+                lastRvmW = w;
+                lastRvmH = h;
+            }
+            ++runCounter;
+            if (runCounter == 2u || (runCounter % 60u) == 0u) doShrink = true;
+            const Ort::RunOptions& runOpts = doShrink ? shrinkRunOpts : normalRunOpts;
 
             const double t0 = NowMs();
             bool ok = false;
@@ -529,8 +625,7 @@ struct PersonSegmenter::Impl {
                     }
                     ins.push_back(Ort::Value::CreateTensor<float>(mem, &dsVal, 1, dsDims, 1));
 
-                    auto outs = rvmSess->Run(Ort::RunOptions{nullptr}, rvmInNames, ins.data(), 6,
-                                             rvmOutNames, 6);
+                    auto outs = rvmSess->Run(runOpts, rvmInNames, ins.data(), 6, rvmOutNames, 6);
 
                     // Save recurrent states r1o..r4o -> r1..r4 for the next frame.
                     for (int r = 0; r < 4; ++r) {
@@ -580,8 +675,7 @@ struct PersonSegmenter::Impl {
                     Ort::Value inTensor = Ort::Value::CreateTensor<float>(
                         mem, tensorPtr, (size_t)fastW * fastH * 3, dimsPtr->data(),
                         dimsPtr->size());
-                    auto outs = fastSess->Run(Ort::RunOptions{nullptr}, fastInNames, &inTensor, 1,
-                                              fastOutNames, 1);
+                    auto outs = fastSess->Run(runOpts, fastInNames, &inTensor, 1, fastOutNames, 1);
 
                     const auto& info = outs[0].GetTensorTypeAndShapeInfo();
                     const size_t total = info.GetElementCount();
@@ -696,17 +790,16 @@ bool PersonSegmenter::Init(const std::string& modelDir, std::string& err) {
     impl->ResetRvmRecurrent();
 
     try {
+        impl->ortState = ort_shared::Acquire(err);
+        if (!impl->ortState || !impl->ortState->env) return false;
         unsigned hw = std::thread::hardware_concurrency();
         if (hw == 0) hw = 4;
         const int fastThreads = (hw >= 8) ? 3 : 2;
-        impl->env = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "beauty_vcam_seg");
         Ort::SessionOptions opt;
-        opt.SetIntraOpNumThreads(fastThreads);
-        opt.SetInterOpNumThreads(1);
-        opt.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-        opt.AddConfigEntry("session.intra_op.allow_spinning", "0");
+        ort_shared::ConfigureSessionOptions(*impl->ortState, opt, /*useSharedArena=*/true,
+                                            fastThreads);
 
-        impl->fastSess = std::make_unique<Ort::Session>(*impl->env, wFastPath.c_str(), opt);
+        impl->fastSess = std::make_unique<Ort::Session>(*impl->ortState->env, wFastPath.c_str(), opt);
         Ort::AllocatorWithDefaultOptions alloc;
         impl->fastInName = impl->fastSess->GetInputNameAllocated(0, alloc).get();
         impl->fastOutName = impl->fastSess->GetOutputNameAllocated(0, alloc).get();
@@ -746,7 +839,11 @@ void PersonSegmenter::Shutdown() {
         impl_->ResetLocked();
     }
     if (impl_->worker.joinable()) impl_->worker.join();
+    impl_->rvmSess.reset();
+    impl_->fastSess.reset();
+    impl_->ortState.reset();
     impl_.reset();
+    ort_shared::TrimHeap();
 }
 
 bool PersonSegmenter::Ready() const {
@@ -760,7 +857,23 @@ bool PersonSegmenter::HasRvmModel() const {
 void PersonSegmenter::SetEngine(MatteEngine engine) {
     if (!impl_) return;
     std::lock_guard<std::mutex> lk(impl_->mu);
-    if (impl_->requestedEngine.exchange((int)engine) != (int)engine) impl_->ResetLocked();
+    if (impl_->requestedEngine.exchange((int)engine) != (int)engine) {
+        impl_->ResetLocked();
+        if (!IsRvmEngine(engine)) {
+            impl_->unloadRvmRequested = true;
+            impl_->cv.notify_all();
+        }
+    }
+}
+
+void PersonSegmenter::ReleaseHeavyResources() {
+    if (!impl_) return;
+    std::vector<float>().swap(impl_->submitScratch);
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (impl_->stop) return;
+    impl_->ResetLocked();
+    impl_->unloadRvmRequested = true;
+    impl_->cv.notify_all();
 }
 
 MatteEngine PersonSegmenter::Engine() const {
@@ -852,7 +965,7 @@ PortraitMask PersonSegmenter::WaitLatest(uint64_t targetSeq, int maxWaitMs, int 
 void PersonSegmenter::WaitIdle() {
     if (!impl_) return;
     std::unique_lock<std::mutex> lk(impl_->mu);
-    impl_->cv.wait(lk, [&] { return !impl_->hasPending && !impl_->busy; });
+    impl_->cv.wait(lk, [&] { return !impl_->hasPending && !impl_->busy && !impl_->unloadRvmRequested; });
 }
 
 PersonSegmenter::Stats PersonSegmenter::TakeStats() {

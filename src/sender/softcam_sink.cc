@@ -185,8 +185,12 @@ bool SoftcamSink::Start(int width, int height, int targetFps, std::string& error
     try {
         std::lock_guard<std::mutex> lock(mutex_);
         const size_t pixels = size_t(width) * height;
-        slot_.resize(pixels * 4);
-        sendRgba_.resize(pixels * 4);
+        // Fast matching-size path stores packed BGR24 directly (5.9 MB instead of two
+        // 8.3 MB RGBA buffers -> saves ~10.4 MB RAM at 1080p!). sendRgba_ allocates
+        // lazily only if scaling/letterboxing is requested.
+        slot_.resize(pixels * 3);
+        slotIsBgr_ = true;
+        std::vector<uint8_t>().swap(sendRgba_);
         sendBuf_.resize(pixels * 3);
         history_.reserve(kHistory);
         width_ = width;
@@ -232,8 +236,19 @@ void SoftcamSink::Push(const uint8_t* rgba, int width, int height, int64_t captu
     if (!rgba || width < 1 || height < 1 || width > 16384 || height > 16384) return;
     std::lock_guard<std::mutex> lock(mutex_);
     if (!running_) return;
-    slot_.resize(size_t(width) * height * 4);
-    std::memcpy(slot_.data(), rgba, slot_.size());
+    if (width == width_ && height == height_) {
+        const size_t bgrBytes = size_t(width) * height * 3;
+        if (slot_.size() != bgrBytes) {
+            if (slot_.capacity() > bgrBytes + 1024u * 1024u) std::vector<uint8_t>().swap(slot_);
+            slot_.resize(bgrBytes);
+        }
+        RgbaToBgr(rgba, slot_.data(), width, height, width_);
+        slotIsBgr_ = true;
+    } else {
+        slot_.resize(size_t(width) * height * 4);
+        std::memcpy(slot_.data(), rgba, slot_.size());
+        slotIsBgr_ = false;
+    }
     if (hasNew_) ++stats_.dropped;
     ++stats_.pushed;
     slotInfo_ = {width, height, captureTickMs, frameSeq ? frameSeq : stats_.pushed, Clock::now()};
@@ -280,9 +295,10 @@ void SoftcamSink::ThreadMain() {
     const auto period = duration_cast<Clock::duration>(duration<double>(1.0 / targetFps_));
     // One grace per fresh frame; no grace accumulation while idle. Keep the
     // exact fractional period (e.g. 33.333ms) instead of flooring to 33ms.
-    // Some 30 Hz UVC sources alternate 16/49 ms. Allow that jitter before
-    // the first repeat, without delaying a single fresh frame.
-    const auto grace = std::min(period * 3 / 5, duration_cast<Clock::duration>(milliseconds(22)));
+    // Many 30 Hz UVC cameras exhibit occasional 16/54-56 ms USB transfer jitter;
+    // allowing ~26.7 ms grace (60 ms total before repeating) prevents false
+    // repeat frames during live 30 fps streaming without delaying fresh frames.
+    const auto grace = std::min(period * 4 / 5, duration_cast<Clock::duration>(milliseconds(28)));
     const int width = width_, height = height_;
     HANDLE handles[] = {wake_, timer_};
     StreamFit fit;
@@ -291,12 +307,19 @@ void SoftcamSink::ThreadMain() {
     bool primed = false;
     for (;;) {
         bool fresh = false;
+        bool freshIsBgr = false;
         bool wait = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (!running_) break;
             if (hasNew_) {
-                sendRgba_.swap(slot_);
+                if (slotIsBgr_) {
+                    sendBuf_.swap(slot_);
+                    freshIsBgr = true;
+                } else {
+                    sendRgba_.swap(slot_);
+                    freshIsBgr = false;
+                }
                 frame = slotInfo_;
                 hasNew_ = false;
                 fresh = true;
@@ -325,7 +348,9 @@ void SoftcamSink::ThreadMain() {
         }
 
         const auto begin = Clock::now();
-        if (fresh) fit.Convert(sendRgba_.data(), frame.width, frame.height, sendBuf_, width, height);
+        if (fresh && !freshIsBgr) {
+            fit.Convert(sendRgba_.data(), frame.width, frame.height, sendBuf_, width, height);
+        }
         const int64_t tick = int64_t(GetTickCount64());
         const auto sending = Clock::now();
         if (probeSend_) probeSend_(context_, sendBuf_.data());

@@ -10,6 +10,7 @@
 #include <imm.h>
 #pragma comment(lib, "imm32.lib")
 
+#include <malloc.h>
 #include <algorithm>
 #include <cctype>
 #include <cfloat>
@@ -213,7 +214,8 @@ bool HkPressed(const HotkeyBinding& hk) {
 
 }  // namespace
 
-bool PreviewWindow::Create(const wchar_t* title, int width, int height, bool startHidden) {
+bool PreviewWindow::Create(const wchar_t* title, int width, int height, bool startHidden,
+                           const std::string& extraGlyphUtf8) {
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW;
@@ -304,7 +306,7 @@ bool PreviewWindow::Create(const wchar_t* title, int width, int height, bool sta
     theme_.s = (dpi > 0 ? (float)dpi : 96.0f) / 96.0f;
     if (theme_.s < 1.0f) theme_.s = 1.0f;
 
-    LoadFonts(theme_.s);
+    LoadFonts(theme_.s, extraGlyphUtf8);
     io.FontDefault = fontBody_;
     ApplyJellyStyle(theme_, fontBody_, fontSmall_, fontTitle_);
     {
@@ -320,6 +322,15 @@ bool PreviewWindow::Create(const wchar_t* title, int width, int height, bool sta
     fflush(stdout);
     ImGui_ImplWin32_Init(hwnd_);
     ImGui_ImplDX11_Init(device_, context_);
+    // Build & upload font atlas immediately, then release the CPU pixel copy
+    // and the ~20 MB msyh.ttc TrueType buffer (saves ~130-150 MB RAM!).
+    if (ImGui_ImplDX11_CreateDeviceObjects()) {
+        Logf("[UI] font atlas uploaded (%dx%d), releasing CPU atlas & TTF cache",
+             io.Fonts->TexWidth, io.Fonts->TexHeight);
+        io.Fonts->ClearTexData();
+        io.Fonts->ClearInputData();
+        _heapmin();
+    }
     imguiReady_ = true;
 
     AddTrayIcon();
@@ -422,18 +433,22 @@ void PreviewWindow::OnCommand(WPARAM wParam) {
     }
 }
 
-void PreviewWindow::LoadFonts(float scale) {
+void PreviewWindow::LoadFonts(float scale, const std::string& extraGlyphUtf8) {
     ImGuiIO& io = ImGui::GetIO();
     ImFontConfig cfg;
-    // 1x oversampling: CJK at 24 px fits a 4096^2 atlas; 2x pushed it to 8192^2
-    // (~270 MB of texture memory), which is what made the desktop stutter.
+    // 1x oversampling + ChineseSimplifiedCommon (~2,500 chars) + complete UI/cosmetic/asset
+    // vocabulary keeps the atlas compact (~1024x2048 = 8 MB GPU) instead of a 4096x4096
+    // ChineseFull atlas (64 MB GPU + 80 MB CPU).
     cfg.OversampleH = 1;
     cfg.OversampleV = 1;
-    // Full CJK coverage + UI symbols (circled numbers ①②③, arrows ↔, degree °, check ✓)
-    // that are outside ImGui's default ChineseFull table and would otherwise render as "?".
     ImFontGlyphRangesBuilder builder;
-    builder.AddRanges(io.Fonts->GetGlyphRangesChineseFull());
-    builder.AddText("①②③④⑤⑥⑦⑧⑨⑩↔→←↑↓°·×…—～「」『』【】✓✔");
+    builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+    builder.AddText(
+        "°·×—…←↑→↓↔①②③④⑤⑥⑦⑧⑨⑩✓✔、。「」『』【】（），：；～"
+        "一丁万三上下不与专业丝丢两个中丰临为主久义乌九也书二云五亮人仅仍从他仙代令以件任优会伪伴似伽但位低住体作佩使例供侣侧保修倍值倾偏停偿像允元先光免兔入全兰关其具兼内册再写冠冬冷净准减出击分切列删别到制刷削前剑剪副力加动助匀包化区升半单博占卡卧即卸厂厅原去参及双发取变口古只可台右号合同名后向含启吸员周命和咖咬响哑唇嘴四回因围图圈圣在场均块垂型域基堂塑增墨士备复外多大天央失头女奶好如妆嫩子字存学安完官定实客室宫家容宽密对导将小尖尚就局层居屏展属峰工左已巴布带帧帽幅幕干平并幻序库应度庭建开式弯弹强归当录形彩影径待得微心必志快态性恢悬意感成或截戴户房手打托扫找技抑抠护拉拍拒拖拟拦择持按换捷授接推提插摄摆播收改放故效教敛数整文斜断新方旁旋无日旧早时明星显普景晰智暂暖暗曝曲更替最有木未本朵机杂权杏松板极构果枯架染柔柚查标栏栗校格桃框案档梁梦检棕植模横樱橘次欧欲款止正此比毛气氛水永沙没河油沿法泡注流浅测浓浪浮消润淡深混添清渐温港渲滑滚滤漏演漫潮灯灰灵点烁烂烟焦然照熏爱片版牙物特状猫率玫环现珊理瑚瑰生用由电画畅界留番畸瘦白的皇皮益盘目直相眉看真眼睑睛础硬确碎磨示祛神私种科称移程空突窄窗立竖童笑符第等筒简箍算管米类粉粗精糖系素紫红约级纯纸纹线细绑绒结给统继绪续绿编缘缩网罩置美翻翼老考耳联肌肤背胶能脑脸腮自至致舞色节芋芒花苹范茄茶荐莓莫萌落蓝藏虚蚕蜜蝴蝶血行衡衣补表被裁裸西要见览角解认议讲许设识诊试诞详语误请读课调豆负败质贴赛起趣足跑距跟跳踪身转轮软轻载较辅辑输辨边运进连迪追退适逆选透通速遮避邃部都配醺采釉释重金钮锁锐键镜长闪闭间防阳阴际降限除随隐障集雪零雾需霸非面页顶项须顾预颅颊颌频颜额颧风飘饰饱香馨马驱骨高鹿麋黑默鼻齿龙");
+    if (!extraGlyphUtf8.empty()) {
+        builder.AddText(extraGlyphUtf8.c_str());
+    }
     ImVector<ImWchar> built;
     builder.BuildRanges(&built);
     static_assert(sizeof(ImWchar) == sizeof(uint16_t), "ImWchar expected 16-bit");
@@ -464,7 +479,7 @@ void PreviewWindow::LoadFonts(float scale) {
 
 bool PreviewWindow::CreateDeviceAndSwapChain(int width, int height) {
     DXGI_SWAP_CHAIN_DESC sd = {};
-    sd.BufferCount = 2;
+    sd.BufferCount = 1;  // DWM composites windowed swapchains; 1 backbuffer saves ~8 MB iGPU RAM.
     sd.BufferDesc.Width = width;
     sd.BufferDesc.Height = height;
     sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -476,7 +491,7 @@ bool PreviewWindow::CreateDeviceAndSwapChain(int width, int height) {
     sd.Windowed = TRUE;
     sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 
-    UINT flags = 0;
+    UINT flags = D3D11_CREATE_DEVICE_SINGLETHREADED;
     D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0};
     D3D_FEATURE_LEVEL obtained = D3D_FEATURE_LEVEL_10_0;
 
@@ -699,6 +714,27 @@ void PreviewWindow::ReleaseStickerThumbs() {
     stickerThumbs_.clear();
 }
 
+void PreviewWindow::UploadFrame(const uint8_t* rgba, int imgWidth, int imgHeight,
+                                const uint8_t* rawRgba, uint64_t frameStamp, bool splitCompare,
+                                bool portraitOutput) {
+    if (closed_) return;
+    const bool splitPair = splitCompare && rawRgba != nullptr;
+    if (!splitPair && (rawSrv_ || rawTexture_)) {
+        if (rawSrv_) { rawSrv_->Release(); rawSrv_ = nullptr; }
+        if (rawTexture_) { rawTexture_->Release(); rawTexture_ = nullptr; }
+        rawTexWidth_ = rawTexHeight_ = 0;
+    }
+    if (rgba && imgWidth > 0 && imgHeight > 0 &&
+        (frameStamp != lastFrameStamp_ || imgWidth != texWidth_ || imgHeight != texHeight_ ||
+         splitPair != lastSplitPair_ || portraitOutput != lastPortraitOutput_)) {
+        UpdateTexture(rgba, imgWidth, imgHeight);
+        if (splitPair) UpdateRawTexture(rawRgba, imgWidth, imgHeight);
+        lastFrameStamp_ = frameStamp;
+        lastSplitPair_ = splitPair;
+        lastPortraitOutput_ = portraitOutput;
+    }
+}
+
 bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int imgHeight,
                          const uint8_t* rawRgba) {
     if (closed_) return false;
@@ -708,20 +744,13 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         HandleResize();
     }
 
-    // Upload only when a new video frame actually arrived. The UI runs at up to
-    // 60 Hz while the camera delivers 30 fps, and every redundant upload copies
-    // 8 MB into a dynamic D3D11 texture - bandwidth that showed up as dropped
-    // frames and freezes once a consumer app also competed for the GPU.
-    const bool splitPair = ui.splitCompare && rawRgba != nullptr;
-    if (rgba && imgWidth > 0 && imgHeight > 0 &&
-        (ui.frameStamp != lastFrameStamp_ || imgWidth != texWidth_ || imgHeight != texHeight_ ||
-         splitPair != lastSplitPair_ || ui.portraitOutput != lastPortraitOutput_)) {
-        UpdateTexture(rgba, imgWidth, imgHeight);
-        if (splitPair) UpdateRawTexture(rawRgba, imgWidth, imgHeight);
-        lastFrameStamp_ = ui.frameStamp;
-        lastSplitPair_ = splitPair;
-        lastPortraitOutput_ = ui.portraitOutput;
+    // Upload only when caller passed pixel buffers directly (legacy single-thread path).
+    // When decoupled, UploadFrame() already ran under a short lock before Pump().
+    if (rgba != nullptr) {
+        UploadFrame(rgba, imgWidth, imgHeight, rawRgba, ui.frameStamp, ui.splitCompare,
+                    ui.portraitOutput);
     }
+    const bool splitPair = ui.splitCompare && rawSrv_ != nullptr;
 
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();

@@ -94,20 +94,40 @@ bool DecodeImageWicRgba(const std::string& utf8Path, std::vector<uint8_t>& outRg
         UINT w = 0, h = 0;
         if (SUCCEEDED(hr)) hr = frame->GetSize(&w, &h);
         if (SUCCEEDED(hr) && w > 0 && h > 0 && w <= 4096 && h <= 4096) {
+            // Cap virtual background decode at 1280x720 (aspect-preserved Fant scaler):
+            // saves ~15 MB CPU+GPU+GL shadow memory per background image with zero
+            // visible loss on studio backdrops.
+            ComPtr<IWICBitmapSource> src = frame;
+            UINT dstW = w, dstH = h;
+            constexpr UINT kMaxBgW = 1280, kMaxBgH = 720;
+            if (w > kMaxBgW || h > kMaxBgH) {
+                const double s = std::min((double)kMaxBgW / (double)w, (double)kMaxBgH / (double)h);
+                dstW = std::max(1u, (UINT)std::lround((double)w * s));
+                dstH = std::max(1u, (UINT)std::lround((double)h * s));
+                ComPtr<IWICBitmapScaler> scaler;
+                if (SUCCEEDED(factory->CreateBitmapScaler(&scaler)) && scaler &&
+                    SUCCEEDED(scaler->Initialize(src.Get(), dstW, dstH,
+                                                 WICBitmapInterpolationModeFant))) {
+                    src = scaler;
+                } else {
+                    dstW = w;
+                    dstH = h;
+                }
+            }
             ComPtr<IWICFormatConverter> conv;
             hr = factory->CreateFormatConverter(&conv);
             if (SUCCEEDED(hr)) {
-                hr = conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA,
+                hr = conv->Initialize(src.Get(), GUID_WICPixelFormat32bppRGBA,
                                       WICBitmapDitherTypeNone, nullptr, 0.0,
                                       WICBitmapPaletteTypeCustom);
             }
             if (SUCCEEDED(hr)) {
-                const UINT stride = w * 4;
-                outRgba.resize((size_t)stride * h);
+                const UINT stride = dstW * 4;
+                outRgba.resize((size_t)stride * dstH);
                 hr = conv->CopyPixels(nullptr, stride, (UINT)outRgba.size(), outRgba.data());
                 if (SUCCEEDED(hr)) {
-                    outW = (int)w;
-                    outH = (int)h;
+                    outW = (int)dstW;
+                    outH = (int)dstH;
                     ok = true;
                 }
             }
@@ -468,7 +488,11 @@ void ChromaKeyFilter::SetImageSize(int width, int height) {
 
 bool ChromaKeyFilter::UploadBgRgba(const uint8_t* rgba, int w, int h) {
     if (!filter_ || !rgba || w <= 0 || h <= 0) return false;
-    auto src = gpupixel::SourceImage::CreateFromBuffer(w, h, 4, rgba);
+    std::shared_ptr<gpupixel::Source> src =
+        glfast::Ready()
+            ? glfast::CreateTextureSource(w, h, rgba)
+            : std::static_pointer_cast<gpupixel::Source>(
+                  gpupixel::SourceImage::CreateFromBuffer(w, h, 4, rgba));
     if (!src) return false;
     src->AddSink(filter_, 1);
     bgSource_ = src;
@@ -510,6 +534,70 @@ bool ChromaKeyFilter::SetBackgroundFile(const std::string& utf8Path) {
     return true;
 }
 
+void ChromaKeyFilter::ReleaseBackground() {
+    if (!bgSource_ && loadedPath_.empty()) return;
+    auto bg = std::move(bgSource_);
+    bgLoaded_ = false;
+    bgWidth_ = bgHeight_ = 1;
+    loadedPath_.clear();
+    if (dummySource_ && filter_) dummySource_->AddSink(filter_, 1);
+    if (bg) {
+        gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] { bg.reset(); });
+    }
+}
+
+void ChromaKeyFilter::ReleasePortraitMask() {
+    if (!maskSource_ && !maskValid_) return;
+    auto ms = std::move(maskSource_);
+    maskValid_ = false;
+    maskWidth_ = maskHeight_ = 0;
+    lastMaskRevision_ = lastMaskGeneration_ = 0;
+    if (dummyMaskSource_ && filter_) dummyMaskSource_->AddSink(filter_, 2);
+    if (ms) {
+        gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] { ms.reset(); });
+    }
+}
+
+bool ChromaKeyFilter::CanUploadMaskInPlace(const PortraitMask& mask) const {
+    if (!filter_ || !maskSource_ || !glfast::Ready()) return false;
+    const int mw = mask.width;
+    const int mh = mask.height;
+    const size_t expected = (mw > 0 && mh > 0) ? (size_t)mw * mh * 4 : 0;
+    const bool hasPixels = mask.valid && expected && mask.rgba.size() == expected;
+    if (!hasPixels) return true;  // clearing mask is pure pointer/flag swap
+    return maskWidth_ == mw && maskHeight_ == mh;
+}
+
+void ChromaKeyFilter::SetPortraitMaskOnGlThread(const PortraitMask& mask) {
+    if (!filter_) return;
+    const int mw = mask.width;
+    const int mh = mask.height;
+    const size_t expected = (mw > 0 && mh > 0) ? (size_t)mw * mh * 4 : 0;
+    const uint64_t revision = mask.uploadSeq ? mask.uploadSeq : mask.seq;
+    if (mask.valid && expected && mask.rgba.size() == expected && maskValid_ && maskSource_ &&
+        revision == lastMaskRevision_ && mask.generation == lastMaskGeneration_) return;
+
+    const bool hasPixels = mask.valid && expected && mask.rgba.size() == expected;
+    if (!hasPixels) {
+        if (maskValid_) {
+            maskValid_ = false;
+            lastMaskRevision_ = lastMaskGeneration_ = 0;
+            if (dummyMaskSource_) dummyMaskSource_->AddSink(filter_, 2);
+        }
+        return;
+    }
+
+    if (maskSource_ && maskWidth_ == mw && maskHeight_ == mh && glfast::Ready()) {
+        auto fb = maskSource_->GetFramebuffer();
+        if (fb && fb->GetTexture() != 0 &&
+            glfast::UploadRgbaSubImage(fb->GetTexture(), mw, mh, mask.rgba.data())) {
+            maskValid_ = true;
+            lastMaskRevision_ = revision;
+            lastMaskGeneration_ = mask.generation;
+        }
+    }
+}
+
 void ChromaKeyFilter::SetPortraitMask(const PortraitMask& mask) {
     if (!filter_) return;
     const int mw = mask.width;
@@ -548,7 +636,11 @@ void ChromaKeyFilter::SetPortraitMask(const PortraitMask& mask) {
         }
     }
 
-    auto src = gpupixel::SourceImage::CreateFromBuffer(mw, mh, 4, mask.rgba.data());
+    std::shared_ptr<gpupixel::Source> src =
+        glfast::Ready()
+            ? glfast::CreateTextureSource(mw, mh, mask.rgba.data())
+            : std::static_pointer_cast<gpupixel::Source>(
+                  gpupixel::SourceImage::CreateFromBuffer(mw, mh, 4, mask.rgba.data()));
     // An upload failure must not silently keep a previous person's silhouette.
     if (!src) {
         if (maskValid_) {
@@ -644,7 +736,7 @@ void ChromaKeyFilter::ResetHistory() {
     previousMs_ = 0;
 }
 
-void ChromaKeyFilter::PrepareEdgesOnGlThread(const std::shared_ptr<gpupixel::SourceImage>& source,
+void ChromaKeyFilter::PrepareEdgesOnGlThread(const std::shared_ptr<gpupixel::Source>& source,
                                              const TransformParams& framing,
                                              const FaceLandmarks& face, int64_t captureMs,
                                              bool bypass) {
@@ -694,7 +786,7 @@ void ChromaKeyFilter::PrepareEdgesOnGlThread(const std::shared_ptr<gpupixel::Sou
     }
 }
 
-void ChromaKeyFilter::PrepareEdges(const std::shared_ptr<gpupixel::SourceImage>& source,
+void ChromaKeyFilter::PrepareEdges(const std::shared_ptr<gpupixel::Source>& source,
                                    const TransformParams& framing, const FaceLandmarks& face,
                                    int64_t captureMs, bool bypass) {
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
@@ -704,10 +796,12 @@ void ChromaKeyFilter::PrepareEdges(const std::shared_ptr<gpupixel::SourceImage>&
 
 void ChromaKeyFilter::RenderBackgroundInput() {
     if (!filter_) return;
-    auto& bgSrc = (bgLoaded_ && bgSource_) ? bgSource_ : dummySource_;
-    if (bgSrc) bgSrc->Render();
-    auto& mSrc = (maskValid_ && maskSource_) ? maskSource_ : dummyMaskSource_;
-    if (mSrc) mSrc->Render();
+    gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
+        auto& bgSrc = (bgLoaded_ && bgSource_) ? bgSource_ : dummySource_;
+        if (bgSrc) bgSrc->DoRender();
+        auto& mSrc = (maskValid_ && maskSource_) ? maskSource_ : dummyMaskSource_;
+        if (mSrc) mSrc->DoRender();
+    });
 }
 
 void ChromaKeyFilter::BindBackgroundInputOnGlThread() {
