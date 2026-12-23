@@ -3483,7 +3483,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
 
                 if (accordion("##acc_ck_fine", "精细调节", &accChromaFine,
                               false)) {
-                    slider("##s_cksim", "前景范围", &ui.params.chromaSimilarity, 0.0f,
+                    slider("##s_cksim", "边缘收紧", &ui.params.chromaSimilarity, 0.0f,
                            10.0f, "%.1f", !ui.params.chromaEnabled, 4.0f);
                     slider("##s_cksmo", "边缘柔化", &ui.params.chromaSmoothness, 0.0f,
                            10.0f, "%.1f", !ui.params.chromaEnabled, 2.5f);

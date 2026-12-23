@@ -70,6 +70,95 @@ static bool RunMaskRegression(const std::string& root) {
           pixel(canvas, 115, 72) < pixel(canvas, 75, 72));
     xf = {};
 
+    // High-frequency asymmetric pattern: a resample, row reversal or byte-wise
+    // mirror must not pass as an exact horizontal pixel flip.
+    {
+        PortraitMask raw;
+        raw.valid = raw.rawSpace = true;
+        raw.engine = MatteEngine::RvmHairHd;
+        raw.width = 448;
+        raw.height = 252;
+        raw.srcAspect = 16.0f / 9.0f;
+        raw.seq = 73;
+        raw.generation = 5;
+        raw.sourceMs = 123.5;
+        raw.rgba.resize((size_t)raw.width * raw.height * 4);
+        for (int y = 0; y < raw.height; ++y) for (int x = 0; x < raw.width; ++x) {
+            auto* p = raw.rgba.data() + ((size_t)y * raw.width + x) * 4;
+            p[0] = p[1] = p[2] = (uint8_t)(97 * x + 31 * y);
+            p[3] = 255;
+        }
+        auto exactNative = [&](TransformParams t) {
+            if (!CanUseNativePortraitMask(raw, t)) return false;
+            auto snapshot = raw;
+            const auto* storage = snapshot.rgba.data();
+            PreparePortraitMaskForRender(std::move(snapshot), t, 288, canvas);
+            if (!canvas.valid || canvas.rawSpace || canvas.width != raw.width ||
+                canvas.height != raw.height || canvas.rgba.size() != raw.rgba.size() ||
+                canvas.rgba.data() != storage || canvas.seq != raw.seq ||
+                canvas.generation != raw.generation || canvas.sourceMs != raw.sourceMs ||
+                canvas.engine != raw.engine || canvas.srcAspect != raw.srcAspect || canvas.uploadSeq != 0)
+                return false;
+            for (int y = 0; y < raw.height; ++y) for (int x = 0; x < raw.width; ++x) {
+                const int sx = t.mirror ? raw.width - 1 - x : x;
+                const size_t row = (size_t)y * raw.width;
+                if (std::memcmp(canvas.rgba.data() + (row + x) * 4,
+                                raw.rgba.data() + (row + sx) * 4, 4) != 0) return false;
+            }
+            return true;
+        };
+        check("native HD exact + moved storage", exactNative({}));
+        TransformParams t;
+        t.mirror = true;
+        t.zoom = 1.001f;
+        check("native HD exact mirror at zoom limit", exactNative(t));
+
+        auto fallsBack = [&](const PortraitMask& m, const TransformParams& transform) {
+            PortraitMask expected;
+            WarpPortraitMaskToCanvas(m, transform, 512, 384, expected);
+            PreparePortraitMaskForRender(m, transform, 384, canvas);
+            return !CanUseNativePortraitMask(m, transform) && canvas.valid && !canvas.rawSpace &&
+                   canvas.width == 512 && canvas.height == 384 && canvas.rgba == expected.rgba;
+        };
+        t.zoom = 1.002f;
+        check("HD zoom warp", fallsBack(raw, t));
+        t = {}; t.crop43 = true;
+        check("HD 4:3 warp", fallsBack(raw, t));
+        t = {}; t.cropL = 0.1f;
+        check("HD crop warp", fallsBack(raw, t));
+        t = {}; t.canvasScale = 0.8f;
+        check("HD scale warp", fallsBack(raw, t));
+        t = {}; t.canvasOffY = 0.1f;
+        check("HD offset warp", fallsBack(raw, t));
+        t = {}; t.flipV = true;
+        check("HD vertical flip warp", fallsBack(raw, t));
+        t = {}; t.rotation = 1;
+        check("HD rotation warp", fallsBack(raw, t));
+        raw.fitX0 = 0.125f; raw.fitW = 0.75f;
+        check("HD pillarbox warp", fallsBack(raw, {}));
+        raw.fitX0 = 0; raw.fitW = 1;
+        raw.fitY0 = 0.125f; raw.fitH = 0.75f;
+        check("HD letterbox warp", fallsBack(raw, {}));
+        raw.fitY0 = 0; raw.fitH = 1;
+        raw.engine = MatteEngine::FastMediaPipe;
+        check("Fast always warps", fallsBack(raw, {}));
+        raw.engine = MatteEngine::RvmBalanced;
+        check("Balanced always warps", fallsBack(raw, {}));
+        auto smallMask = ramp(256, 144);
+        smallMask.engine = MatteEngine::RvmHairHd;
+        check("non-native HD dimensions warp", fallsBack(smallMask, {}));
+        raw.engine = MatteEngine::RvmHairHd;
+        raw.valid = false;
+        check("invalid HD rejected", !CanUseNativePortraitMask(raw, {}));
+        raw.valid = true;
+        raw.rawSpace = false;
+        check("canvas cannot use native HD", !CanUseNativePortraitMask(raw, {}));
+        raw.rawSpace = true;
+        raw.rgba.pop_back();
+        PreparePortraitMaskForRender(raw, {}, 288, canvas);
+        check("truncated HD rejected", !CanUseNativePortraitMask(raw, {}) && !canvas.valid);
+    }
+
     const char* fixture = std::getenv("BEAUTY_MASK_PROBE_BMP");
     bool portrait = fixture && *fixture;
     int w = 640, h = 480, stride = w * 4;

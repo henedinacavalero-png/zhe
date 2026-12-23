@@ -16,6 +16,7 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "onnxruntime_cxx_api.h"
@@ -360,6 +361,33 @@ void WarpPortraitMaskToCanvas(const PortraitMask& raw, const TransformParams& xf
     out.generation = raw.generation;
     out.engine = raw.engine;
     out.srcAspect = raw.srcAspect;
+}
+
+bool CanUseNativePortraitMask(const PortraitMask& raw, const TransformParams& xf) {
+    return raw.valid && raw.rawSpace && raw.engine == MatteEngine::RvmHairHd &&
+           raw.width == kRvmWidth && raw.height == kRvmHeight &&
+           raw.rgba.size() == (size_t)kRvmWidth * kRvmHeight * 4 &&
+           raw.fitX0 == 0.0f && raw.fitY0 == 0.0f && raw.fitW == 1.0f && raw.fitH == 1.0f &&
+           !xf.crop43 && xf.FrameIdentity() && xf.zoom <= 1.001f && !xf.flipV && xf.rotation == 0;
+}
+
+void PreparePortraitMaskForRender(PortraitMask raw, const TransformParams& xf, int outH,
+                                  PortraitMask& out) {
+    if (!CanUseNativePortraitMask(raw, xf)) {
+        WarpPortraitMaskToCanvas(raw, xf, 512, outH, out);
+        return;
+    }
+    if (xf.mirror) {
+        for (int y = 0; y < raw.height; ++y) {
+            auto* row = raw.rgba.data() + (size_t)y * raw.width * 4;
+            for (int x = 0; x < raw.width / 2; ++x) {
+                auto* left = row + x * 4;
+                std::swap_ranges(left, left + 4, row + (raw.width - 1 - x) * 4);
+            }
+        }
+    }
+    raw.rawSpace = false;
+    out = std::move(raw);
 }
 
 struct PersonSegmenter::Impl {

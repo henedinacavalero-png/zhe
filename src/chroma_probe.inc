@@ -236,6 +236,70 @@ static bool RunChromaRegression(BeautyEngine& engine) {
                isBlue ? "blue" : "green", pass ? "OK" : "FAIL");
         ok &= pass;
     }
+    // Same inference, three GPU texture sizes in succession. A ramp exercises
+    // fractional alpha at the user's tightest edge setting, not just opaque pixels.
+    {
+        Frame flat;
+        flat.Allocate(896, 504, PixelFormat::BGRA);
+        std::fill(flat.data.begin(), flat.data.end(), 255);
+        PortraitMask raw;
+        raw.valid = raw.rawSpace = true;
+        raw.width = 448; raw.height = 252;
+        raw.engine = MatteEngine::RvmHairHd;
+        raw.seq = 78; raw.generation = 8;
+        raw.rgba.assign(size_t(raw.width)*raw.height*4, 255);
+        for (int y = 0; y < raw.height; ++y) for (int x = 0; x < raw.width; ++x) {
+            auto* q = raw.rgba.data() + (size_t(y)*raw.width+x)*4;
+            q[0] = q[1] = q[2] = uint8_t(std::clamp((x-134)*2, 0, 255));
+        }
+        BeautyParams ai;
+        ai.chromaEnabled = true;
+        ai.chromaKeyMode = ai.chromaBgMode = 0;
+        ai.chromaSimilarity = 9.62f;
+        ai.chromaSmoothness = ai.chromaSpill = 0.0f;
+        auto sample = [&](int x) { return alpha((size_t(240)*flat.width+x)*4); };
+        Pixels reference;
+        bool pass = true;
+        int maxDelta = 0, soft = 0;
+        for (int step = 0; step < 3; ++step) {
+            TransformParams xf;
+            if (step == 1) { xf.mirror = true; xf.zoom = 1.05f; }
+            PortraitMask pm;
+            PreparePortraitMaskForRender(raw, xf, 288, pm);
+            if (!pm.valid || pm.width != (step == 1 ? 512 : 448)) return false;
+            pm.uploadSeq = 91 + step;
+            engine.SetPortraitMask(pm);
+            if (!pair(flat, ai)) return false;
+            pass &= sample(xf.mirror ? 840 : 50) < 0.01f && sample(xf.mirror ? 50 : 840) > 0.99f;
+            if (step == 0) {
+                reference = dark;
+                for (int x = 0; x < flat.width; ++x)
+                    soft += sample(x) > 0.05f && sample(x) < 0.95f;
+                pass &= soft >= 16 && soft <= 32;
+            } else if (step == 2) pass &= reference == dark;
+        }
+        ai.chromaSolidIndex = 4;
+        engine.SetDynamicBypassEnabled(false);
+        Pixels full;
+        if (!render(flat, ai, full)) return false;
+        engine.SetDynamicBypassEnabled(true);
+        Pixels dynamic;
+        if (!render(flat, ai, dynamic)) return false;
+        for (size_t i = 0; i < full.size(); ++i)
+            maxDelta = std::max(maxDelta, std::abs(int(full[i])-int(dynamic[i])));
+        pass &= maxDelta == 0;
+        ai.chromaSimilarity = 0;
+        ai.chromaSmoothness = 10;
+        if (!pair(flat, ai)) return false;
+        pass &= std::fabs(sample(50)) < 0.01f;
+        ai.chromaSimilarity = ai.chromaSpill = 10;
+        if (!pair(flat, ai)) return false;
+        pass &= dark[(size_t(240)*flat.width+840)*4] == 255;
+        printf("[chroma] AI solid 448->512->448 soft=%d dynamicBypass maxDelta=%d %s\n",
+               soft, maxDelta, pass ? "OK" : "FAIL");
+        ok &= pass;
+        engine.SetPortraitMask({});
+    }
     BeautyParams legacy = keyParams({});
     legacy.chromaKeyR = legacy.chromaKeyG = legacy.chromaKeyB = 126.0f / 255;
     if (!pair(chart, legacy)) return false;

@@ -294,7 +294,15 @@ struct FaceTracker::Impl {
     float roiX = 0.0f, roiY = 0.0f, roiW = 0.0f, roiH = 0.0f;  // unclamped smoothed full-face ROI
     float lastMinX = 0.0f, lastMinY = 0.0f;  // previous raw mesh corner, for crop lead
     bool hasRoi = false;
-    int framesSinceDetect = 0;
+    // Successful ROI-only updates between YuNet attempts. A missed detector
+    // with a good mesh has its own short cadence, independent of stability.
+    static constexpr int kNormalRoiFrames = 30;
+    static constexpr int kStableRoiFrames = 90;
+    static constexpr int kRetryRoiFrames = 5;
+    static constexpr int kStableStreak = 12;
+    int roiFrames = 0;
+    int stableFrames = 0;
+    bool retryDetection = false;
     float frameMaxScore = 0.0f;
     int frameBad = 0;
     bool diagDone = false;
@@ -370,18 +378,27 @@ struct FaceTracker::Impl {
         return face;
     }
 
+    // Both nextCrop publication and RunOnce consult the same completed frame.
+    // Never advance a counter here: a pending full frame can also reuse the ROI.
     bool CanReuseRoi() const {
-        return track.face.valid && hasRoi && !track.face.held && framesSinceDetect < 30 &&
+        const int limit = retryDetection ? kRetryRoiFrames
+                         : stableFrames >= kStableStreak ? kStableRoiFrames : kNormalRoiFrames;
+        return track.face.valid && hasRoi && !track.face.held && roiFrames < limit &&
                roiW > 0.04f && roiH > 0.04f &&
                !getenv("YUNET_PROBE") && !getenv("DUMP_DET") && !getenv("DUMP_CLS") &&
                !getenv("YUNET_RAW");
+    }
+
+    void ResetDetectionCadence() {
+        roiFrames = stableFrames = 0;
+        retryDetection = false;
     }
 
     void ResetTrack() {
         track = {};
         hasRoi = false;
         roiX = roiY = roiW = roiH = 0.0f;
-        framesSinceDetect = 0;
+        ResetDetectionCadence();
         for (auto& f : fx) f.Reset();
         for (auto& f : fy) f.Reset();
     }
@@ -434,8 +451,9 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
     const int w = input.w, h = input.h, stride = input.cols * 4;
     const uint8_t* bgra = input.pixels.data();
     const double timestamp = input.sourceMs;
-    bool usedRoiTrack = CanReuseRoi();
-    if (!usedRoiTrack && !input.isFullFrame) return false;
+    const bool runDetector = !CanReuseRoi();
+    if (runDetector && !input.isFullFrame) return false;
+    bool usedRoiTrack = !runDetector;
     // One-shot diagnostic (YUNET_PROBE=1): the export does not document its input
     // convention. OpenCV feeds BGR 0..255 after padding to a multiple of 32, so
     // measure all four conventions and report cls/obj maxima.
@@ -444,7 +462,7 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
         static const char* names[4] = {"RGB 0..255", "BGR 0..255", "RGB 0..1", "BGR 0..1"};
         for (int v = 0; v < 4; ++v) {
             std::vector<float> buf;
-            FillLetterbox(bgra, w, h, stride, 640, 640, buf);
+            FillLetterbox(bgra, input.cols, input.rows, stride, 640, 640, buf);
             const size_t plane = 640u * 640u;
             const float mul = (v >= 2) ? 1.0f : 255.0f;
             for (size_t p = 0; p < plane; ++p) { buf[p] *= mul; buf[plane + p] *= mul; buf[2 * plane + p] *= mul; }
@@ -475,8 +493,8 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
     }
 
     // ---------------- 1. YuNet detection OR fast previous-ROI tracking ----------------
-    // Reuse a clean unclamped ROI for up to 30 frames (~1s) to prevent periodic
-    // YuNet-vs-Mesh crop jumps on partial/edge faces.
+    // Partial/edge faces retain the normal cadence. Only a sustained run of
+    // stable, confident full-face meshes can extend it.
     FaceLandmarks& face = track.face;
     float fx0 = hasRoi ? roiX : face.boxX;
     float fy0 = hasRoi ? roiY : face.boxY;
@@ -485,13 +503,10 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
     double tDetMs = 0.0;
     FaceBox best;
 
-    if (usedRoiTrack) {
-        ++framesSinceDetect;
-    } else {
+    if (runDetector) {
         const bool rawProbe = getenv("YUNET_RAW") != nullptr;
         float bestRank = 0.0f;
-        // Local 4.9 MB YuNet input buffer: freed immediately after 1 Hz detection
-        // instead of sitting permanently in RAM during the 29 ROI-tracked frames.
+        // Release the 4.9 MB YuNet input buffer between detections.
         std::vector<float> detBuf;
         const Letterbox lb = FillLetterbox(bgra, input.cols, input.rows, stride, 640, 640, detBuf);
         (void)lb;
@@ -628,12 +643,8 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
         if (best.score <= 0.0f) {
             // YuNet often misses half-faces that FaceMesh can still track cleanly.
             // Fall back to the existing unclamped ROI before giving up on the frame.
-            if (face.valid && hasRoi) {
-                usedRoiTrack = true;
-                ++framesSinceDetect;
-            } else {
-                return false;
-            }
+            if (!face.valid || !hasRoi) return false;
+            usedRoiTrack = true;
         } else {
             const float detX = best.x / 640.0f;
             const float detY = best.y / 640.0f;
@@ -661,7 +672,6 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
                 fw = detW;
                 fh = detH;
             }
-            framesSinceDetect = 0;
         }
     }
 
@@ -686,6 +696,8 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
     // distorting landmarks when half the face is off-screen).
     const float stepY = (float)rh / (float)mh;
     const float stepX = (float)rw / (float)mw;
+    // gx/gy are pixel indices; invert Copy's centre mapping only when
+    // sampling a downscale. YuNet boxes and mesh outputs stay normalised.
     const float mapScaleX = input.downscaled ? ((float)input.cols / (float)w) : 1.0f;
     const float mapScaleY = input.downscaled ? ((float)input.rows / (float)h) : 1.0f;
     for (int y = 0; y < mh; ++y) {
@@ -695,8 +707,8 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
             continue;
         }
         const float fy =
-            std::clamp(input.downscaled ? (gy * mapScaleY) : (gy - input.top), 0.0f,
-                       (float)(input.rows - 1));
+            std::clamp(input.downscaled ? (gy + 0.5f) * mapScaleY - 0.5f : gy - input.top,
+                       0.0f, (float)(input.rows - 1));
         const int y0 = (int)fy;
         const int y1 = std::min(input.rows - 1, y0 + 1);
         const float wy = fy - (float)y0;
@@ -711,8 +723,8 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
                 continue;
             }
             const float fx =
-                std::clamp(input.downscaled ? (gx * mapScaleX) : (gx - input.left), 0.0f,
-                           (float)(input.cols - 1));
+                std::clamp(input.downscaled ? (gx + 0.5f) * mapScaleX - 0.5f : gx - input.left,
+                           0.0f, (float)(input.cols - 1));
             const int x0 = (int)fx;
             const int x1 = std::min(input.cols - 1, x0 + 1);
             const float wx = fx - (float)x0;
@@ -848,6 +860,7 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
     // One-Euro smoothing.
     float motionAlpha = 0.0f;
     bool resetFiltersForRelock = false;
+    bool stableMotion = false;
     if (face.valid) {
         const float dxEye = (prevRawPts[263 * 2] - prevRawPts[33 * 2]) * w;
         const float dyEye = (prevRawPts[263 * 2 + 1] - prevRawPts[33 * 2 + 1]) * h;
@@ -872,6 +885,9 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
         if (nVis > 0) {
             std::sort(anchorDisp, anchorDisp + nVis);
             const float medDisp = anchorDisp[nVis / 2];
+            // Use the filter's quiet zone, but don't let opposing motions
+            // cancel out or count a relock as a stable pair.
+            stableMotion = !face.held && nVis >= 6 && medDisp <= 0.014f * iod;
             if (medDisp > 0.45f * iod) {
                 if (!face.held || usedRoiTrack) return false;
                 resetFiltersForRelock = true;
@@ -998,6 +1014,18 @@ bool FaceTracker::Impl::RunOnce(const InputFrame& input) {
         face.pts[i * 2] = fx[i].Filter(nx, timestamp, motionAlpha, cutoffScale, betaScale);
         face.pts[i * 2 + 1] = fy[i].Filter(ny, timestamp, motionAlpha, cutoffScale, betaScale);
     }
+    // Commit once, only after mesh validation, before Loop publishes nextCrop.
+    // A YuNet miss followed by a good old-ROI mesh starts a short retry window;
+    // no later stable mesh can promote that window to the normal/long cadence.
+    if (runDetector) {
+        roiFrames = 0;
+        retryDetection = usedRoiTrack;
+    } else {
+        ++roiFrames;
+    }
+    const bool stable = !retryDetection && stableMotion && !partialFace &&
+                        score && faceScore >= 0.90f && face.weight > 0.90f;
+    stableFrames = stable ? std::min(stableFrames + 1, kStableStreak) : 0;
     return true;
 }
 
@@ -1038,6 +1066,7 @@ void FaceTracker::Impl::Loop() {
             // so every missed frame runs full-frame YuNet to re-lock immediately.
             const double missMs = local.sourceMs - track.face.sourceMs;
             if (attempted && track.face.valid && missMs <= 480.0 && track.face.weight > 0.03f) {
+                ResetDetectionCadence();
                 track.face.held = true;
                 if (missMs <= 200.0) {
                     // Grace hold: practically steady across 1..6 frame detector flickers.
@@ -1120,7 +1149,7 @@ bool FaceTracker::Init(const std::string& modelDir, std::string& err) {
         unsigned hw = std::thread::hardware_concurrency();
         if (hw == 0) hw = 4;
         const int fallbackThreads = (int)(hw >= 8 ? 4u : 2u);
-        // YuNet runs at ~1 Hz (every 30th frame) on 640x640: disable CPU arena so its
+        // YuNet runs intermittently on 640x640: disable CPU arena so its
         // ~25 MB activation peak returns immediately to Windows after detection.
         ort_shared::ConfigureSessionOptions(*impl_->ortState, impl_->detOpts,
                                             /*useSharedArena=*/false, fallbackThreads);

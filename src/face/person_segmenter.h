@@ -50,6 +50,13 @@ struct PortraitMask {
 void WarpPortraitMaskToCanvas(const PortraitMask& raw, const TransformParams& xf, int outW,
                               int outH, PortraitMask& out);
 
+// Full-frame HD can stay on its native grid, including a lossless horizontal mirror.
+bool CanUseNativePortraitMask(const PortraitMask& raw, const TransformParams& xf);
+// Pass a moved snapshot to reuse its pixels. Other cases warp to 512 x outH.
+// The caller owns the texture upload revision (uploadSeq).
+void PreparePortraitMaskForRender(PortraitMask raw, const TransformParams& xf, int outH,
+                                  PortraitMask& out);
+
 class PersonSegmenter {
 public:
     PersonSegmenter();

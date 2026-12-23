@@ -27,6 +27,27 @@ static bool RunClassroomRegression() {
     chroma::Preview rotated(p,1920,1080,0,1920,false);
     check(!rotated(.125f,.5f,x,y) && hit(rotated,.5f,.7f,.7f,.5f) &&
           rotated.Pick(f,true,0,0).status==chroma::Status::Ok, "rotation padding");
+    {
+        MatteMotion motion;
+        check(!motion.Still(f, 0) && motion.Still(f, 33) && !motion.Still(f, 42),
+              "static matte refresh");
+        f.data[5*f.stride + 5*4 + 1] = 70;
+        check(!motion.Still(f, 33), "local motion despite small global mean");
+        PendingVideoFrame prev;
+        f.captureTickMs = 1000;
+        const auto* buffer = f.data.data();
+        prev.Exchange(f, 12, 10.0, true, false);
+        check(!f.Valid() && prev.frame.data.data() == buffer && prev.seq == 12 &&
+              prev.face && !prev.seg, "warmup retains submitted frame");
+        f.Allocate(320,180,PixelFormat::BGRA);
+        f.captureTickMs = 1066;
+        prev.Exchange(f, 14, 76.0, false, true);
+        check(f.data.data() == buffer && f.captureTickMs == 1000 && prev.frame.captureTickMs == 1066 &&
+              prev.seq == 14 && !prev.face && prev.seg, "frame swap across skipped capture");
+        prev = {};
+        check(!prev.frame.Valid() && !prev.face && !prev.seg && prev.frame.data.capacity() == 0,
+              "release delayed frame on source reset");
+    }
     AutoFluentGuard g;
     auto overload = [&]() { return g.Observe(true,true,1,30,30,18,18,51); };
     for (int i=0;i<10;++i) {

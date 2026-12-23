@@ -281,14 +281,14 @@ const std::string kChromaKeyFragmentShader = std::string(R"(
                 float aSum = 0.0;
                 for (int dy = -1; dy <= 1; ++dy) {
                     for (int dx = -1; dx <= 1; ++dx) {
-                        vec2 off = vec2(float(dx), float(dy)) * mstep * 0.95;
+                        vec2 off = vec2(float(dx), float(dy)) * mstep * 0.90;
                         vec2 suv = clamp(textureCoordinate + off, vec2(0.0), vec2(1.0));
                         vec2 smuv = clamp(muv + off, vec2(0.0), vec2(1.0));
                         vec3 colQ = texture2D(inputImageTexture, suv).rgb;
                         float aQ = texture2D(inputImageTexture2, smuv).r;
                         vec3 dc = colQ - fg.rgb;
                         float r2 = float(dx * dx + dy * dy);
-                        float w = exp(-r2 * 0.45 - dot(dc, dc) * 22.0);
+                        float w = exp(-r2 * 0.55 - dot(dc, dc) * 12.0);
                         aSum += aQ * w;
                         wSum += w;
                     }
@@ -298,22 +298,25 @@ const std::string kChromaKeyFragmentShader = std::string(R"(
                     vec2 dir = (k == 0) ? vec2(1.0, 0.0) :
                                (k == 1) ? vec2(-1.0, 0.0) :
                                (k == 2) ? vec2(0.0, 1.0) : vec2(0.0, -1.0);
-                    vec2 off = dir * mstep * 1.75;
+                    vec2 off = dir * mstep * 1.45;
                     vec2 suv = clamp(textureCoordinate + off, vec2(0.0), vec2(1.0));
                     vec2 smuv = clamp(muv + off, vec2(0.0), vec2(1.0));
                     vec3 colQ = texture2D(inputImageTexture, suv).rgb;
                     float aQ = texture2D(inputImageTexture2, smuv).r;
                     vec3 dc = colQ - fg.rgb;
-                    float w = exp(-1.55 - dot(dc, dc) * 22.0);
+                    float w = exp(-1.65 - dot(dc, dc) * 12.0);
                     aSum += aQ * w;
                     wSum += w;
                 }
-                alphaRef = aSum / max(wSum, 0.0001);
+                float fivePoint = (mC * 2.0 + mL + mR + mU + mD) / 6.0;
+                alphaRef = mix(aSum / max(wSum, 0.0001), fivePoint, 0.22);
             }
 
             float thr = clamp(0.18 + similarity * 0.56 + spill * 0.055, 0.14, 0.84);
-            float fea = max(0.04, smoothness * 0.38);
-            alpha = smoothstep(thr - fea * 0.5, thr + fea * 0.5, alphaRef);
+            float fea = 0.12 + smoothness * 0.32;
+            float lo = clamp(thr - fea * 0.5, 0.0, 1.0);
+            float hi = clamp(thr + fea * 0.5, 0.0, 1.0);
+            alpha = smoothstep(lo, hi, alphaRef);
 
             // White-wall / bright-backdrop edge halo decontamination:
             // pull semi-transparent hair/collar fringe colour from interior foreground
@@ -575,6 +578,7 @@ void ChromaKeyFilter::SetPortraitMaskOnGlThread(const PortraitMask& mask) {
     const size_t expected = (mw > 0 && mh > 0) ? (size_t)mw * mh * 4 : 0;
     const uint64_t revision = mask.uploadSeq ? mask.uploadSeq : mask.seq;
     if (mask.valid && expected && mask.rgba.size() == expected && maskValid_ && maskSource_ &&
+        maskWidth_ == mw && maskHeight_ == mh &&
         revision == lastMaskRevision_ && mask.generation == lastMaskGeneration_) return;
 
     const bool hasPixels = mask.valid && expected && mask.rgba.size() == expected;
@@ -605,6 +609,7 @@ void ChromaKeyFilter::SetPortraitMask(const PortraitMask& mask) {
     const size_t expected = (mw > 0 && mh > 0) ? (size_t)mw * mh * 4 : 0;
     const uint64_t revision = mask.uploadSeq ? mask.uploadSeq : mask.seq;
     if (mask.valid && expected && mask.rgba.size() == expected && maskValid_ && maskSource_ &&
+        maskWidth_ == mw && maskHeight_ == mh &&
         revision == lastMaskRevision_ && mask.generation == lastMaskGeneration_) return;
 
     const bool hasPixels = mask.valid && expected && mask.rgba.size() == expected;

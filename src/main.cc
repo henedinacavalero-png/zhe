@@ -16,6 +16,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -1046,6 +1047,91 @@ static bool SaveBmpBgra(const std::string& path, const std::vector<uint8_t>& img
     fclose(fp);
     return true;
 }
+
+struct AlignmentStats {
+    int faces = 0, faceExact = 0, held = 0, faceLate = 0;
+    int masks = 0, maskExact = 0, maskLate = 0;
+    int still = 0, busy = 0, duplicate = 0;
+};
+
+// Submit the camera frame before swapping it into this one-slot delay. The old
+// buffer then stays in work for both render passes and the next eyedropper pick.
+struct PendingVideoFrame {
+    Frame frame;
+    uint64_t seq = 0;
+    double sourceMs = 0;
+    bool face = false, seg = false;
+
+    // Neither worker has seen the next frame yet. Wait only for submitted jobs,
+    // sharing a single deadline, and never relabel a fallback as an exact match.
+    double Collect(FaceTracker& tracker, PersonSegmenter& segmenter, bool segReady,
+                   MatteEngine engine, bool protect, FaceLandmarks& lm, PortraitMask& raw,
+                   AlignmentStats& stats) const {
+        const double start = NowMs();
+        if (face) {
+            lm = tracker.WaitLatest(seq, 8);
+            ++stats.faces;
+            if (lm.valid && lm.held) ++stats.held;
+            else if (lm.valid && lm.seq == seq) ++stats.faceExact;
+            else if (lm.valid) ++stats.faceLate;
+            // Confirmed misses already have a separate hold/fade policy. For a
+            // stalled worker taper only after 120 ms, not a one-frame hard cut.
+            if (lm.valid && lm.seq > seq) lm = {};
+            if (lm.valid && !lm.held && lm.seq != seq) {
+                const double lag = sourceMs - lm.sourceMs;
+                if (lag >= 240.0) lm = {};
+                else if (lag > 120.0) lm.weight *= float((240.0 - lag) / 120.0);
+            }
+        }
+        if (segReady) {
+            const int remaining = std::clamp(int(8.0 - (NowMs() - start)), 0, 6);
+            const int maxAge = protect ? 120 : 450;
+            raw = seg ? segmenter.WaitLatest(seq, remaining, maxAge)
+                      : segmenter.LatestFresh(maxAge);
+            ++stats.masks;
+            if (raw.valid && raw.seq == seq) ++stats.maskExact;
+            else if (seg) ++stats.maskLate;
+            if (raw.valid && (raw.seq > seq || raw.engine != engine ||
+                sourceMs - raw.sourceMs > 120.0)) raw = {};
+        }
+        return NowMs() - start;
+    }
+
+    void Exchange(Frame& work, uint64_t workSeq, double workMs, bool sentFace, bool sentSeg) {
+        std::swap(frame, work);
+        seq = workSeq;
+        sourceMs = workMs;
+        face = sentFace;
+        seg = sentSeg;
+    }
+};
+
+struct MatteMotion {
+    std::array<uint8_t, 32 * 18> grid{};
+    bool primed = false;
+
+    // Compare against the last submission, not the last skipped camera frame.
+    bool Still(const Frame& input, double elapsedMs) {
+        std::array<uint8_t, 32 * 18> cur{};
+        int sum = 0, peak = 0;
+        for (int y = 0; y < 18; ++y) {
+            const auto* row = input.data.data() + (size_t)((2*y+1)*input.height/36)*input.stride;
+            for (int x = 0; x < 32; ++x) {
+                const auto* px = row + (size_t)((2*x+1)*input.width/64)*4;
+                const int i = y*32+x;
+                cur[i] = (uint8_t)((77*px[2] + 150*px[1] + 29*px[0]) >> 8);
+                const int diff = std::abs(int(cur[i]) - int(grid[i]));
+                sum += diff;
+                peak = std::max(peak, diff);
+            }
+        }
+        // A single moving hair/shoulder edge can disappear in the global mean.
+        if (primed && elapsedMs < 42.0 && sum < 0.7f * grid.size() && peak < 12) return true;
+        grid = cur;
+        primed = true;
+        return false;
+    }
+};
 
 // --face-probe --image=<bmp>: deterministic single-image check (no camera).
 #include "chroma_probe.inc"
@@ -3349,7 +3435,87 @@ int RunBeautyProbe(const std::string& root) {
                : 3;
 }
 
-int RunMatteImageProbe(const std::string& root, const std::string& imagePath) {
+// Optional --matte-probe --scene=<preset.json>: move a portrait horizontally at
+// 30 Hz. Exercise the live wait/swap order with both real workers and GPU effects.
+static bool ProbeAlignedPortrait(const std::string& scene, const Frame& sample,
+                                 PersonSegmenter& seg, BeautyEngine& engine) {
+    BeautyParams look;
+    const auto path = scene.size() >= 5 && scene.substr(scene.size()-5) == ".json"
+        ? scene : ExeDirUtf8() + "\\presets\\" + scene + ".json";
+    if (!LoadUserPresetFile(path, look) || !look.chromaEnabled || look.chromaKeyMode != 0) {
+        printf("[align] expected an AI portrait preset\n");
+        return false;
+    }
+    FaceTracker tracker;
+    std::string error;
+    if (!tracker.Init(ExeDirUtf8() + "\\models", error)) return false;
+    const auto xf = BeautyEngine::Framing(look);
+    const int w = sample.width, h = sample.height;
+    const int outH = std::clamp(int(std::lround(512.0*h/w)), 8, 1024);
+    PendingVideoFrame prev;
+    AlignmentStats stats;
+    MatteMotion motion;
+    double lastSubmit = 0;
+    Frame work;
+    std::vector<double> waits;
+    double begin = 0, next = NowMs();
+    int paired = 0;
+    for (int i = 0; i <= 132; ++i) {
+        work.Allocate(w, h, PixelFormat::BGRA);
+        const int dx = int(w * 0.055 * std::sin(i * 0.18));
+        for (int y = 0; y < h; ++y) {
+            auto* dst = work.data.data() + size_t(y)*work.stride;
+            const auto* src = sample.data.data() + size_t(y)*sample.stride;
+            std::memset(dst, 0, work.stride);
+            std::memcpy(dst + 4*std::max(0,dx), src + 4*std::max(0,-dx), (w-std::abs(dx))*4);
+        }
+        const double delay = next - NowMs();
+        if (delay > 0) precise::SleepMs(delay);
+        const double now = NowMs();
+        next = std::max(next + 1000.0/30, now);
+        if (i == 13) { stats = {}; begin = now; }
+        const uint64_t seq = 100 + i;
+        work.captureTickMs = (int64_t)GetTickCount64();
+        FaceLandmarks lm;
+        PortraitMask raw;
+        const auto target = prev.seq;
+        if (prev.frame.Valid()) {
+            const double wait = prev.Collect(tracker, seg, true, MatteEngine::RvmHairHd,
+                                             false, lm, raw, stats);
+            if (i >= 13) waits.push_back(wait);
+            if ((lm.valid && lm.seq > target) || (raw.valid && raw.seq > target)) return false;
+            if (i >= 13 && lm.valid && raw.valid && lm.seq == target && raw.seq == target) ++paired;
+        }
+        bool submit = false;
+        if (seg.IsBusy()) ++stats.busy;
+        else if (motion.Still(work, now - lastSubmit)) ++stats.still;
+        else {
+            seg.Submit(work.data.data(), w, h, work.stride, seq, xf, now);
+            lastSubmit = now;
+            submit = true;
+        }
+        tracker.Submit(work.data.data(), w, h, work.stride, seq, now);
+        prev.Exchange(work, seq, now, true, submit);
+        if (!work.Valid()) continue;
+        PortraitMask pm;
+        PreparePortraitMaskForRender(std::move(raw), xf, outH, pm);
+        engine.SetPortraitMask(pm);
+        engine.SetLandmarks(lm);
+        if (!engine.Process(work, look)) return false;
+    }
+    const double elapsed = NowMs() - begin;
+    std::sort(waits.begin(), waits.end());
+    printf("[align] simulated RGB %dx%d HD face=%d/120 mask=%d/120 paired=%d/120 busy=%d "
+           "still=%d held=%d waitP50/P95=%.2f/%.2fms elapsed=%.2fs\n", w,h,stats.faceExact,stats.maskExact,
+           paired,stats.busy,stats.still,stats.held,waits[59],waits[113],elapsed/1000);
+    engine.SetLandmarks({});
+    seg.WaitIdle();
+    seg.TakeStats();
+    // Allow occasional timeouts and identical frames at direction reversals.
+    return paired >= 108 && stats.faces == 120 && stats.masks == 120;
+}
+
+int RunMatteImageProbe(const std::string& root, const std::string& imagePath, const std::string& scene) {
     std::vector<uint8_t> bgra;
     int w = 0, h = 0, stride = 0;
     if (!LoadBmpBgra(imagePath, bgra, w, h, stride)) {
@@ -3381,7 +3547,8 @@ int RunMatteImageProbe(const std::string& root, const std::string& imagePath) {
     const PortraitMask pm = seg.Latest();
     const auto st = seg.TakeStats();
     PortraitMask warped;
-    WarpPortraitMaskToCanvas(pm, tp, 512, std::clamp(int(std::lround(512.0*h/w)), 8, 1024), warped);
+    const int maskH = std::clamp(int(std::lround(512.0*h/w)), 8, 1024);
+    PreparePortraitMaskForRender(pm, tp, maskH, warped);
     engine.SetPortraitMask(warped);
 
     CreateDirectoryA((root + "\\logs").c_str(), nullptr);
@@ -3409,7 +3576,7 @@ int RunMatteImageProbe(const std::string& root, const std::string& imagePath) {
     if (ok2) ok2 = SaveSnapshotBmp((root + "\\logs\\matte_blur.bmp").c_str(), engine.Output(), w, h);
 
     p.chromaBgMode = 1;
-    p.chromaBgPath = ExeDirUtf8() + "\\backgrounds\\演播室科技蓝.png";
+    p.chromaBgPath = ExeDirUtf8() + "\\backgrounds\\现代简约教室.jpg";
     bool ok3 = engine.Process(f, p);
     if (ok3) ok3 = SaveSnapshotBmp((root + "\\logs\\matte_bg.bmp").c_str(), engine.Output(), w, h);
 
@@ -3425,7 +3592,8 @@ int RunMatteImageProbe(const std::string& root, const std::string& imagePath) {
         }
         const PortraitMask rvmPm = seg.Latest();
         const auto rst = seg.TakeStats();
-        WarpPortraitMaskToCanvas(rvmPm, tp, 512, std::clamp(int(std::lround(512.0*h/w)), 8, 1024), warped);
+        PreparePortraitMaskForRender(rvmPm, tp, maskH, warped);
+        printf("[matte-probe] HD upload %dx%d\n", warped.width, warped.height);
         engine.SetPortraitMask(warped);
         p.chromaBgMode = 0;
         p.chromaSolidIndex = 4;
@@ -3435,6 +3603,10 @@ int RunMatteImageProbe(const std::string& root, const std::string& imagePath) {
         printf("[matte-probe] RVM HD %dx%d  rvmAvg=%.2fms  fg=%.1f%% -> %s\n", rvmPm.width,
                rvmPm.height, rst.avgMs, rst.avgFgRatio * 100.0, okRvm ? "OK" : "FAIL");
 
+        if (!scene.empty()) {
+            seg.ResetTemporal();
+            okRvm = ProbeAlignedPortrait(scene, f, seg, engine) && okRvm;
+        }
         seg.SetEngine(MatteEngine::RvmBalanced);
         for (int i = 20; i <= 24; ++i) {
             seg.Submit(f.data.data(), f.width, f.height, f.stride, (uint64_t)i, tp);
@@ -3442,7 +3614,7 @@ int RunMatteImageProbe(const std::string& root, const std::string& imagePath) {
         }
         const PortraitMask balPm = seg.Latest();
         const auto bst = seg.TakeStats();
-        WarpPortraitMaskToCanvas(balPm, tp, 512, std::clamp(int(std::lround(512.0*h/w)), 8, 1024), warped);
+        PreparePortraitMaskForRender(balPm, tp, maskH, warped);
         engine.SetPortraitMask(warped);
         const bool okBal = warped.valid && balPm.valid && balPm.engine == MatteEngine::RvmBalanced &&
                            balPm.width == 320 && balPm.height == 180 && engine.Process(f, p);
@@ -4463,7 +4635,8 @@ int main(int argc, char** argv) {
                              argWhite ? argParams.white : -1.0f,
                              clipSlim, clipEye, clipNose, clipVFace, clipNarrow, clipRealtime, cfg.fluentMode);
     }
-    if (matteProbe && !faceImage.empty()) return RunMatteImageProbe(root, faceImage);
+    if (matteProbe && !faceImage.empty())
+        return RunMatteImageProbe(root, faceImage, sceneSpecified ? clipScene : "");
     if (engineColorProbe) return RunEngineColorProbe(root);
     if (faceProbe && !faceImage.empty()) return RunFaceImageProbe(root, faceImage);
     if (faceProbe) return RunFaceProbe(root, deviceIndex, seconds);
@@ -5099,6 +5272,12 @@ int main(int argc, char** argv) {
             return true;
         }
         Logf("[CAM] attaching [%d] %s", idx, devices[idx].c_str());
+        // Fence the old source before the new device can deliver even a same-size frame.
+        {
+            std::lock_guard<std::mutex> lk(ctrlMu);
+            sharedCtrl.cameraAdded = false;
+            ++sharedCtrl.resetSourceEpoch;
+        }
         capture.Stop();
         {
             std::lock_guard<std::mutex> lock(frameMutex);
@@ -5154,13 +5333,16 @@ int main(int argc, char** argv) {
     };
 
     // ---- Launch dedicated Video Processing Thread ----
-    // Handles: frame consumption -> 0ms async FaceTracker & PersonSegmenter ->
+    // Handles: collect previous AI results -> submit new input -> render matched RGB ->
     // GPUPixel BeautyEngine::Process -> SoftcamSink::Push -> preview publish.
     // Completely decoupled from Win32 WndProc, DX11 Present(1,0) VSync, and ImGui!
     std::thread videoThread([&]() {
         Frame work;
+        PendingVideoFrame prev;
         double workMs = 0;
-        uint64_t workSeq = 0;
+        uint64_t workSeq = 0, lastPushedSeq = 0;
+        AlignmentStats alignment;
+        std::vector<double> aiWaitTimes;
         chroma::Preview pickView;
         AutoFluentGuard guard;
         MatteEngine autoAiEngine = initialAutoAiEngine;
@@ -5173,12 +5355,8 @@ int main(int argc, char** argv) {
         double mattingOffSinceMs = 0.0;
         bool segHeavyReleased = false;
         PortraitMask cachedWarpedMask;
-        uint64_t cachedMaskSeq = 0, cachedMaskGen = 0;
-        int cachedMaskW = 0, cachedMaskH = 0, cachedMaskOutH = 0;
         TransformParams cachedMaskXf{};
-        bool cachedMaskValid = false;
-        std::array<uint8_t, 32 * 18> segMotionGrid{};
-        bool segMotionPrimed = false;
+        MatteMotion segMotion;
         uint64_t lastResetSourceEpoch = 0;
         uint64_t lastResetColorEpoch = 0;
         uint64_t lastResetStatsEpoch = 0;
@@ -5246,6 +5424,8 @@ int main(int argc, char** argv) {
             chainTotal = 0;
             waitTimes.clear();
             chainTimes.clear();
+            aiWaitTimes.clear();
+            alignment = {};
             inputBase = captureCount.load();
             freshBase = sink.Stats().fresh;
             fpsStart = std::chrono::steady_clock::now();
@@ -5258,11 +5438,9 @@ int main(int argc, char** argv) {
             segMode = 0;
             engine.SetLandmarks({});
             engine.SetPortraitMask({});
-            std::vector<uint8_t>().swap(cachedWarpedMask.rgba);
+            prev = {};
             cachedWarpedMask = {};
-            cachedMaskValid = false;
-            cachedMaskSeq = cachedMaskGen = 0;
-            segMotionPrimed = false;
+            segMotion.primed = false;
             lastSegSubmit = lastInput = missingSince = 0;
             pickView = {};
             clearStats();
@@ -5352,8 +5530,9 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (doPick) {
-                    const auto res = (localHasLive && !ctrl.cameraReconnecting && work.Valid())
-                                         ? pickView.Pick(work, pickAuto, pu, pv)
+                    const Frame& displayed = work.Valid() ? work : prev.frame;
+                    const auto res = (localHasLive && !ctrl.cameraReconnecting && displayed.Valid())
+                                         ? pickView.Pick(displayed, pickAuto, pu, pv)
                                          : chroma::Result{};
                     std::lock_guard<std::mutex> lk(pickMu);
                     sharedPick.result = res;
@@ -5375,7 +5554,7 @@ int main(int argc, char** argv) {
             bool gotFrame = false;
             {
                 std::unique_lock<std::mutex> lk(frameMutex);
-                if (!hasNew && !videoStop.load()) {
+                if ((!hasNew || !ctrl.cameraAdded) && !videoStop.load()) {
                     frameCv.wait_for(lk, std::chrono::milliseconds(16), [&] {
                         return videoStop.load() || (ctrl.cameraAdded && hasNew);
                     });
@@ -5425,6 +5604,10 @@ int main(int argc, char** argv) {
             }
 
             if (gotFrame) {
+                {
+                    std::lock_guard<std::mutex> lk(ctrlMu);
+                    if (ctrl.resetSourceEpoch != sharedCtrl.resetSourceEpoch) continue;
+                }
                 const double chainStart = NowMs();
                 if (work.width != sourceW || work.height != sourceH) {
                     resetSourceLocal();
@@ -5457,10 +5640,10 @@ int main(int argc, char** argv) {
                 const bool needSkinGate =
                     (!bp0.muteSkin && (bp0.smooth > 0.01f || bp0.white > 0.01f || bp0.ruddy > 0.01f)) ||
                     (!bp0.muteFilter && bp0.faceLight > 0.01f);
-                const bool needFace =
-                    needWarp || needSkinFace || needMakeup || needExpr || needSkinGate ||
-                    (bp0.chromaEnabled && bp0.chromaKeyMode == 1 && !bp0.bypass &&
-                     !bp0.muteChroma && bp0.chromaProtectPerson && !ctrl.fluentMode);
+                const bool needFace = !bp0.bypass &&
+                    (needWarp || needSkinFace || needMakeup || needExpr || needSkinGate ||
+                     (bp0.chromaEnabled && bp0.chromaKeyMode == 1 && !bp0.muteChroma &&
+                      bp0.chromaProtectPerson && !ctrl.fluentMode));
                 if (needFace) {
                     int expected = 0;
                     if (trackerState.compare_exchange_strong(expected, 1)) {
@@ -5496,8 +5679,9 @@ int main(int argc, char** argv) {
                     missingSince = 0;
                     segMode = mode;
                     lastSegSubmit = 0;
-                    cachedMaskValid = false;
-                    segMotionPrimed = false;
+                    cachedWarpedMask = {};
+                    prev.seg = false;
+                    segMotion.primed = false;
                 }
                 if (needSeg) {
                     int expected = 0;
@@ -5532,107 +5716,74 @@ int main(int argc, char** argv) {
                 const bool segReady = needSeg && ss == 2;
                 segAiActiveWindow = ai && segReady;
                 const bool protectThrottled = protect && segReady && localAutoFluent;
+                if (segReady && personSegmenter.Engine() != desiredEngine) {
+                    personSegmenter.SetEngine(desiredEngine);
+                    cachedWarpedMask = {};
+                    prev.seg = false;
+                    segMotion.primed = false;
+                    lastSegSubmit = 0;
+                }
+                const int ts = trackerState.load();
+                const bool faceReady = needFace && ts == 2;
+                if (tracking && !faceReady) {
+                    faceTracker.ResetTemporal();
+                    prev.face = false;
+                }
+                tracking = faceReady;
+                const bool align = faceReady || segReady;
+                if (!align && prev.frame.Valid()) prev = {};
+                const bool priming = align && !prev.frame.Valid();
+                const uint64_t renderSeq = prev.frame.Valid() ? prev.seq : workSeq;
+
+                FaceLandmarks lm;
+                PortraitMask raw;
+                if (prev.frame.Valid()) {
+                    aiWaitTimes.push_back(prev.Collect(faceTracker, personSegmenter, segReady,
+                                                       desiredEngine, protect, lm, raw, alignment));
+                }
+
+                bool sentSeg = false;
                 if (segReady) {
-                    if (personSegmenter.Engine() != desiredEngine) {
-                        personSegmenter.SetEngine(desiredEngine);
-                        cachedMaskValid = false;
-                        segMotionPrimed = false;
-                        lastSegSubmit = 0;
-                    }
-                    bool shouldSubmit = true;
+                    const double elapsed = workMs - lastSegSubmit;
                     if (ai && personSegmenter.IsBusy()) {
-                        shouldSubmit = false;
-                    } else if (protectThrottled) {
-                        shouldSubmit = (!lastSegSubmit || workMs - lastSegSubmit >= 60.0);
-                    } else if (ai && lastSegSubmit > 0.0) {
-                        std::array<uint8_t, 32 * 18> curGrid{};
-                        int sad = 0;
-                        for (int gy = 0; gy < 18; ++gy) {
-                            const uint8_t* row =
-                                work.data.data() +
-                                (size_t)((2 * gy + 1) * work.height / 36) * work.stride;
-                            for (int gx = 0; gx < 32; ++gx) {
-                                const uint8_t* px =
-                                    row + (size_t)((2 * gx + 1) * work.width / 64) * 4;
-                                const uint8_t lum =
-                                    (uint8_t)((77 * px[2] + 150 * px[1] + 29 * px[0]) >> 8);
-                                const size_t idx = (size_t)gy * 32 + gx;
-                                curGrid[idx] = lum;
-                                if (segMotionPrimed)
-                                    sad += std::abs((int)lum - (int)segMotionGrid[idx]);
-                            }
-                        }
-                        const float meanDiff = segMotionPrimed ? (float)sad / (32.0f * 18.0f) : 999.0f;
-                        if (meanDiff < 2.6f && (workMs - lastSegSubmit) < 55.0) {
-                            shouldSubmit = false;
-                        } else {
-                            segMotionGrid = curGrid;
-                            segMotionPrimed = true;
-                        }
-                    }
-                    if (shouldSubmit) {
+                        ++alignment.busy;
+                    } else if (ai && segMotion.Still(work, elapsed)) {
+                        ++alignment.still;
+                    } else if (!protectThrottled || !lastSegSubmit || elapsed >= 60.0) {
                         personSegmenter.Submit(work.data.data(), work.width, work.height,
                                                work.stride, workSeq, framing, workMs);
                         lastSegSubmit = workMs;
+                        sentSeg = true;
                     }
                 }
-
-                // 0 ms ZERO-BLOCKING ASYNC FaceTracker: never stall the video thread
-                // waiting on YuNet/FaceMesh inference; One-Euro smoothing keeps tracking steady.
-                if (tracking && !needFace && trackerState.load() == 2) faceTracker.ResetTemporal();
-                tracking = needFace;
-                const int ts = trackerState.load();
-                int faceSt = 0;
-                if (ts == 2 && needFace) {
+                if (faceReady) {
                     faceTracker.Submit(work.data.data(), work.width, work.height, work.stride,
                                        workSeq, workMs);
-                    const auto lm = faceTracker.Latest();
-                    engine.SetLandmarks(lm);
-                    faceSt = (lm.valid && lm.weight > 0.05f) ? 2 : 3;
-                } else {
-                    engine.SetLandmarks(FaceLandmarks{});
-                    if (!needFace) faceSt = 0;
-                    else if (ts == 1) faceSt = 1;
-                    else if (ts == 3) faceSt = 4;
                 }
+                if (align) prev.Exchange(work, workSeq, workMs, faceReady, sentSeg);
+                // Preview the first frame immediately, but only send it once, with its AI.
+                Frame& renderFrame = priming ? prev.frame : work;
+                engine.SetLandmarks(lm);
+                const int faceSt = !needFace ? 0 : ts == 1 ? 1 : ts == 3 ? 4 :
+                                   (lm.valid && lm.weight > 0.05f) ? 2 : 3;
 
-                // 0 ms ZERO-BLOCKING ASYNC PersonSegmenter: ALWAYS fetch the latest
-                // completed matte with 0 ms wait so frame time stays flat (zero 14/28ms jitter).
-                PortraitMask pm;
-                if (segReady) {
-                    const auto raw = personSegmenter.LatestFresh(ai ? 450 : 120);
-                    if (raw.valid) {
-                        const int maskH =
-                            std::clamp(int(std::lround(512.0 * work.height / work.width)), 8, 1024);
-                        const bool cacheHit =
-                            cachedMaskValid && cachedMaskSeq == raw.seq &&
-                            cachedMaskGen == raw.generation && cachedMaskW == raw.width &&
-                            cachedMaskH == raw.height && cachedMaskOutH == maskH &&
-                            sameMaskFraming(cachedMaskXf, framing);
-                        if (cacheHit) {
-                            pm = cachedWarpedMask;
-                        } else {
-                            WarpPortraitMaskToCanvas(raw, framing, 512, maskH, pm);
-                            pm.uploadSeq = ++uploadSeq;
-                            cachedWarpedMask = pm;
-                            cachedMaskSeq = raw.seq;
-                            cachedMaskGen = raw.generation;
-                            cachedMaskW = raw.width;
-                            cachedMaskH = raw.height;
-                            cachedMaskOutH = maskH;
-                            cachedMaskXf = framing;
-                            cachedMaskValid = pm.valid;
-                        }
-                    } else {
-                        cachedMaskValid = false;
+                if (raw.valid) {
+                    const int maskH = std::clamp(int(std::lround(
+                        512.0 * renderFrame.height / renderFrame.width)), 8, 1024);
+                    const bool native = CanUseNativePortraitMask(raw, framing);
+                    if (!cachedWarpedMask.valid || cachedWarpedMask.seq != raw.seq ||
+                        cachedWarpedMask.generation != raw.generation ||
+                        cachedWarpedMask.width != (native ? raw.width : 512) ||
+                        cachedWarpedMask.height != (native ? raw.height : maskH) ||
+                        !sameMaskFraming(cachedMaskXf, framing)) {
+                        PreparePortraitMaskForRender(std::move(raw), framing, maskH, cachedWarpedMask);
+                        cachedWarpedMask.uploadSeq = ++uploadSeq;
+                        cachedMaskXf = framing;
                     }
                 } else {
-                    if (cachedMaskValid || !cachedWarpedMask.rgba.empty()) {
-                        std::vector<uint8_t>().swap(cachedWarpedMask.rgba);
-                        cachedWarpedMask = {};
-                        cachedMaskValid = false;
-                    }
+                    cachedWarpedMask = {};
                 }
+                const auto& pm = cachedWarpedMask;
                 engine.SetPortraitMask(pm);
                 if (pm.valid || !segReady) missingSince = 0;
                 else if (!missingSince) missingSince = chainStart;
@@ -5643,18 +5794,27 @@ int main(int argc, char** argv) {
                 displayParams.chromaProtectPerson = protectAct;
                 reducible = !bp0.bypass && ((ts == 2 && needFace) || ((protect || ai) && segReady));
 
-                const bool procOk = engine.Process(work, displayParams);
+                const bool procOk = engine.Process(renderFrame, displayParams);
                 if (procOk) {
+                    {
+                        std::lock_guard<std::mutex> lk(ctrlMu);
+                        if (ctrl.resetSourceEpoch != sharedCtrl.resetSourceEpoch) continue;
+                    }
                     localHasLive = true;
                     framesInWindow++;
                     ++localProcessed;
                     const int ow = engine.OutputWidth(), oh = engine.OutputHeight();
-                    pickView = chroma::Preview(framing, work.width, work.height,
+                    pickView = chroma::Preview(framing, renderFrame.width, renderFrame.height,
                                                engine.Crop43Origin(),
                                                ctrl.portraitOutput ? oh : ow, ctrl.portraitOutput);
 
-                    if (ctrl.pushEnabled) {
-                        sink.Push(engine.Output(), ow, oh, work.captureTickMs, workSeq);
+                    if (ctrl.pushEnabled && !priming) {
+                        if (renderSeq <= lastPushedSeq) {
+                            ++alignment.duplicate;
+                        } else {
+                            sink.Push(engine.Output(), ow, oh, renderFrame.captureTickMs, renderSeq);
+                            lastPushedSeq = renderSeq;
+                        }
                     }
                     waitTimes.push_back(chainStart - workMs);
                     chainTimes.push_back(NowMs() - chainStart);
@@ -5702,7 +5862,7 @@ int main(int argc, char** argv) {
                         BeautyParams rawP = displayParams;
                         rawP.bypass = true;
                         int rawPvW = 0, rawPvH = 0;
-                        bool rawOk = engine.Process(work, rawP) && engine.OutputWidth() == ow &&
+                        bool rawOk = engine.Process(renderFrame, rawP) && engine.OutputWidth() == ow &&
                                      engine.OutputHeight() == oh;
                         if (rawOk) {
                             fillPreviewRgba(engine.Output(), ow, oh, splitRawStage, rawPvW, rawPvH);
@@ -5760,9 +5920,18 @@ int main(int argc, char** argv) {
                             p95 = times.empty() ? -1 : times[(times.size() * 95 - 1) / 100];
                             times.clear();
                         };
-                        double w50, w95, c50, c95;
+                        double w50, w95, c50, c95, a50, a95;
                         quantiles(waitTimes, w50, w95);
                         quantiles(chainTimes, c50, c95);
+                        quantiles(aiWaitTimes, a50, a95);
+                        Logf("[ALIGN] tier=%d mask=%dx%d faceExact=%d/%d held=%d faceLate=%d "
+                             "maskExact=%d/%d maskLate=%d stillSkip=%d busySkip=%d duplicate=%d "
+                             "aiWaitP50/P95=%.2f/%.2fms renderSeq=%llu",
+                             segReady ? (int)desiredEngine : -1, pm.width, pm.height,
+                             alignment.faceExact, alignment.faces, alignment.held, alignment.faceLate,
+                             alignment.maskExact, alignment.masks, alignment.maskLate, alignment.still,
+                             alignment.busy, alignment.duplicate, a50, a95, renderSeq);
+                        alignment = {};
 
                         if (segAiActiveWindow && ctrl.aiMatteQuality == 0 && !ctrl.fluentMode &&
                             ctrl.cameraAdded && localHasLive && !ctrl.cameraReconnecting) {
