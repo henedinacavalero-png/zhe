@@ -48,6 +48,126 @@ static bool RunClassroomRegression() {
         check(!prev.frame.Valid() && !prev.face && !prev.seg && prev.frame.data.capacity() == 0,
               "release delayed frame on source reset");
     }
+    {
+        using E = MatteEngine;
+        using S = MatteContinuity::State;
+        MatteContinuity history;
+        PortraitMask mask;
+        mask.valid = true;
+        mask.seq = 10;
+        mask.engine = E::RvmHairHd;
+        mask.sourceMs = 100;
+        auto classify = [&](double lag, double inference, bool protect = false) {
+            return history.Check(mask, lag ? 20 : 10, 100+lag, 133+lag,
+                                 E::RvmHairHd, inference, 33.33, protect);
+        };
+        check(classify(0,80)==S::Exact && classify(166,80)==S::Reused &&
+              classify(166,80,true)==S::Expired && classify(251,200)==S::Expired,
+              "slow AI holds briefly; screen and absolute expiry stay bounded");
+        check(history.Check(mask,9,133,166,E::RvmHairHd,80,33,false)==S::Rejected &&
+              history.Check(mask,11,133,166,E::RvmBalanced,80,33,false)==S::Rejected &&
+              history.Check(mask,11,133,550,E::RvmHairHd,80,33,false)==S::Expired,
+              "future, wrong engine, wall age");
+        check(!history.Cut(f,10), "first observation is not a cut");
+        std::fill(f.data.begin(), f.data.end(), 255);
+        check(history.Cut(f,11) && classify(33,80)==S::Rejected, "same-size scene cut fences old result");
+        history.Reset();
+        {
+            FaceLandmarks face;
+            face.valid = true; face.weight = 1; face.seq = mask.seq;
+            face.boxX = .3f; face.boxY = .2f; face.boxW = face.boxH = .2f;
+            auto shifted = mask;
+            shifted.rawSpace = true;
+            shifted.width = shifted.height = 100;
+            shifted.rgba.assign(100*100*4, 0);
+            shifted.rgba[(30*100+40)*4] = 255;
+            shifted.rgba[(80*100+40)*4] = 255;
+            check(!history.FollowHead(shifted,face,10), "exact mask stays unchanged");
+            face.seq = 11; face.boxX += .05f; face.boxY -= .02f;
+            check(history.FollowHead(shifted,face,11) && shifted.rgba[(28*100+45)*4]==255 &&
+                  shifted.rgba[(30*100+40)*4]==0 && shifted.rgba[(80*100+40)*4]==255 &&
+                  shifted.seq==10, "late mask follows head, not shoulders");
+            face.seq = 12; face.boxX += .005f;
+            shifted.seq = 11;
+            check(history.FollowHead(shifted,face,12) &&
+                  std::abs(int(shifted.rgba[(28*100+45)*4])-128)<=1 &&
+                  std::abs(int(shifted.rgba[(28*100+46)*4])-128)<=1,
+                  "sub-texel mask motion");
+            history.Reset();
+            check(!history.FollowHead(shifted,face,12), "no motion across reset");
+        }
+        int trials = 0;
+        for (int fps : {5,10,15,24,25,30,60}) for (int ms : {15,30,45,80,120,200}) {
+            // Simulate one worker, no pending queue. Collect N-1 before submitting N.
+            const double dt = 1000.0/fps;
+            PortraitMask last, pending;
+            int valid = 0, expired = 0;
+            for (int n=1; n<=300; ++n) {
+                const double now = n*dt;
+                if (pending.valid && now >= pending.sourceMs + ms) { last=pending; pending={}; }
+                const auto state = history.Check(last,n-1,(n-1)*dt,now,E::RvmHairHd,ms,dt,false);
+                if (n>20) {
+                    valid += state==S::Exact || state==S::Reused;
+                    expired += state==S::Expired;
+                }
+                if (!pending.valid) { pending=mask; pending.seq=n; pending.sourceMs=now; }
+            }
+            check(valid+expired==280 && valid>0, "bounded slow worker simulation");
+            if (ms<=120) check(expired==0, "no periodic background dropout through 120ms");
+            ++trials;
+        }
+        printf("[classroom] simulated input/inference combinations=%d\n", trials);
+    }
+    {
+        using E = MatteEngine;
+        AdaptivePerformance policy;
+        PerformanceWindow w;
+        w.seconds=1; w.target=30; w.masks=30; w.pushing=true; w.reducible=true;
+        w.input=w.processed=w.fresh=30;
+        w.inferenceMs=12; w.chainMs=14; w.chainP95=18;
+        auto run = [&](int n) { for (int i=0;i<n;++i) policy.Observe(w); };
+        policy.Configure(true,0,true,false);
+        check(policy.Engine()==E::RvmBalanced, "auto starts balanced");
+        run(24);
+        check(policy.Engine()==E::RvmBalanced, "no early promotion");
+        run(1);
+        check(policy.Engine()==E::RvmHairHd, "auto recovers HD");
+        w.input=w.processed=w.fresh=10; w.inferenceMs=35;
+        run(30);
+        check(policy.Engine()==E::RvmHairHd && !policy.Fluent(), "low source is not overload");
+        w.input=w.processed=30; w.fresh=20; w.convertMs=40; w.inferenceMs=14;
+        run(12);
+        check(policy.Engine()==E::RvmHairHd && !policy.Fluent() && policy.ReducePreview(),
+              "sender bottleneck does not lower AI quality");
+        w.convertMs=1; w.fresh=30; w.inferenceMs=80; w.busy=18;
+        run(2);
+        check(policy.Engine()==E::RvmHairHd, "ignore short inference spikes");
+        run(1);
+        check(policy.Engine()==E::RvmBalanced, "sustained overload steps down");
+        w.busy=0; w.inferenceMs=12; run(25);
+        check(policy.Engine()==E::RvmHairHd && !policy.ReducePreview(), "quiet recovery");
+        policy.Configure(true,1,true,false);
+        w.inferenceMs=80; w.busy=18; run(15);
+        check(policy.Engine()==E::RvmHairHd, "preserve manual HD when still usable");
+        w.failures=3; run(1);
+        check(policy.Engine()==E::FastMediaPipe, "failed RVM falls back");
+        w.failures=w.busy=0; w.inferenceMs=9; run(55);
+        check(policy.Engine()==E::RvmHairHd, "manual preference restored");
+        policy.Configure(true,2,true,false); run(90);
+        check(policy.Engine()==E::RvmBalanced, "balanced ceiling");
+        policy.Configure(true,1,false,false); run(90);
+        check(policy.Engine()==E::FastMediaPipe, "missing RVM");
+        w.processed=w.fresh=18; w.chainMs=51; w.chainP95=60; run(12);
+        check(policy.Fluent() && policy.ReducePreview(), "render pressure");
+        w.processed=w.fresh=30; w.chainMs=14; w.chainP95=18; run(45);
+        check(!policy.Fluent() && !policy.ReducePreview(), "restore render quality");
+        for (int i=0;i<100;++i) {
+            policy.Configure(true,1,true,false);
+            policy.Configure(false,1,true,false);
+            check(policy.Engine()==E::FastMediaPipe, "screen protection always Fast");
+            policy.Reset();
+        }
+    }
     AutoFluentGuard g;
     auto overload = [&]() { return g.Observe(true,true,1,30,30,18,18,51); };
     for (int i=0;i<10;++i) {

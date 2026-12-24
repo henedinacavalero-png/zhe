@@ -103,11 +103,74 @@ void BuildAxis(std::vector<Tap>& axis, int source, int dest) {
     }
 }
 
+// One 8-byte load per output pixel gathers its two adjacent RGBA samples.
+// Keep all eight fractional bits until the final vertical rounding. Biasing
+// horizontal Q8 by -32768 lets signed PMADDWD do the vertical blend exactly.
+struct PairTap {
+    int offset[2];
+    int16_t frac[8];
+};
+
+void Horizontal(const uint8_t* src, const std::vector<PairTap>& taps, __m128i* row) {
+    const __m128i left = _mm_setr_epi8(0,-1,1,-1,2,-1,3,-1, 8,-1,9,-1,10,-1,11,-1);
+    const __m128i right = _mm_setr_epi8(4,-1,5,-1,6,-1,7,-1, 12,-1,13,-1,14,-1,15,-1);
+    for (const PairTap& t : taps) {
+        const __m128i a = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + t.offset[0]));
+        const __m128i b = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + t.offset[1]));
+        const __m128i pixels = _mm_unpacklo_epi64(a, b);
+        const __m128i l = _mm_shuffle_epi8(pixels, left);
+        const __m128i r = _mm_shuffle_epi8(pixels, right);
+        const __m128i f = _mm_loadu_si128(reinterpret_cast<const __m128i*>(t.frac));
+        // Modular 16-bit arithmetic is exact here: the final signed result
+        // 256*(l-128) + (r-l)*f is always in [-32768, 32512].
+        const __m128i base = _mm_slli_epi16(_mm_sub_epi16(l, _mm_set1_epi16(128)), 8);
+        *row++ = _mm_add_epi16(base, _mm_mullo_epi16(_mm_sub_epi16(r, l), f));
+    }
+}
+
+inline __m128i BlendPair(__m128i a, __m128i b, __m128i weights) {
+    const __m128i bias = _mm_set1_epi32((128 << 16) + 32768);
+    const __m128i p = _mm_madd_epi16(_mm_unpacklo_epi16(a, b), weights);
+    const __m128i q = _mm_madd_epi16(_mm_unpackhi_epi16(a, b), weights);
+    return _mm_packs_epi32(_mm_srli_epi32(_mm_add_epi32(p, bias), 16),
+                           _mm_srli_epi32(_mm_add_epi32(q, bias), 16));
+}
+
+void Vertical(const __m128i* a, const __m128i* b, int frac, uint8_t* dst, int width) {
+    const __m128i weights = _mm_set1_epi32((frac << 16) | (256 - frac));
+    const __m128i pack = _mm_setr_epi8(2,1,0, 6,5,4, 10,9,8, 14,13,12, -1,-1,-1,-1);
+    for (int x = 0; x < width; x += 4, a += 2, b += 2) {
+        const __m128i rgba = _mm_packus_epi16(BlendPair(a[0], b[0], weights),
+                                             BlendPair(a[1], b[1], weights));
+        const __m128i bgr = _mm_shuffle_epi8(rgba, pack);
+        // Overlap stores only inside the active rectangle, never into bars.
+        if (width - x >= 6) _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + x * 3), bgr);
+        else std::memcpy(dst + x * 3, &bgr, std::min(4, width - x) * 3);
+    }
+}
+
 struct StreamFit {
     int srcW = 0, srcH = 0, left = 0, top = 0;
     std::vector<Tap> xs, ys;
+    std::vector<PairTap> pairs;
+    std::vector<__m128i> rows[2];
 
-    void Convert(const uint8_t* rgba, int w, int h, std::vector<uint8_t>& bgr, int dw, int dh) {
+    void PreparePairs() {
+        // Pad only the scratch rows to four pixels. For the clamped last
+        // source pixel use the *preceding* pair at weight 256 (no overread).
+        pairs.resize(((xs.size() + 3) / 4) * 2);
+        for (size_t i = 0; i < pairs.size(); ++i) {
+            for (int j = 0; j < 2; ++j) {
+                const Tap t = xs[std::min(i * 2 + j, xs.size() - 1)];
+                pairs[i].offset[j] = (t.hi - 1) * 4;
+                std::fill_n(pairs[i].frac + j * 4, 4, int16_t(t.lo == t.hi ? 256 : t.frac));
+            }
+        }
+        for (auto& row : rows) row.resize(pairs.size());
+    }
+
+    void Convert(const uint8_t* rgba, int w, int h, std::vector<uint8_t>& bgr, int dw, int dh,
+                 bool reference) {
         // A 4:3 scene in a 16:9 stream often only needs padding (e.g.
         // 1440x1080 in 1920x1080). Avoid identity bilinear interpolation.
         if ((w == dw && h <= dh) || (h == dh && w <= dw)) {
@@ -118,6 +181,7 @@ struct StreamFit {
             srcW = w; srcH = h;
             return;
         }
+        const bool simd = !reference && w >= 2 && CpuHasSsse3();
         if (srcW != w || srcH != h) {
             srcW = w; srcH = h;
             const double scale = std::min(double(dw) / w, double(dh) / h);
@@ -127,8 +191,30 @@ struct StreamFit {
             top = (dh - fh) / 2;
             BuildAxis(xs, w, fw);
             BuildAxis(ys, h, fh);
-            std::fill(bgr.begin(), bgr.end(), uint8_t(0));  // clear newly exposed bars once
+            if (simd) PreparePairs();
+            if (fw != dw || fh != dh) std::fill(bgr.begin(), bgr.end(), uint8_t(0));
         }
+        if (simd) {
+            // Adjacent source rows always have opposite parity. Reuse horizontal
+            // results across destination lines, never across source frames.
+            int cached[2] = {-1, -1};
+            const auto getRow = [&](int index) {
+                const int slot = index & 1;
+                if (cached[slot] != index) {
+                    Horizontal(rgba + size_t(index) * w * 4, pairs, rows[slot].data());
+                    cached[slot] = index;
+                }
+                return rows[slot].data();
+            };
+            for (size_t y = 0; y < ys.size(); ++y) {
+                const Tap t = ys[y];
+                const auto* a = getRow(t.frac == 256 ? t.hi : t.lo);
+                const auto* b = t.frac ? getRow(t.hi) : a;
+                Vertical(a, b, t.frac, bgr.data() + ((top + y) * dw + left) * 3, int(xs.size()));
+            }
+            return;
+        }
+        // Original scalar reference, also handles one-column sources and non-SSSE3 CPUs.
         for (size_t y = 0; y < ys.size(); ++y) {
             const Tap ty = ys[y];
             const uint8_t* a = rgba + size_t(ty.lo) * w * 4;
@@ -236,13 +322,16 @@ void SoftcamSink::Push(const uint8_t* rgba, int width, int height, int64_t captu
     if (!rgba || width < 1 || height < 1 || width > 16384 || height > 16384) return;
     std::lock_guard<std::mutex> lock(mutex_);
     if (!running_) return;
+    Clock::duration packed{};
     if (width == width_ && height == height_) {
         const size_t bgrBytes = size_t(width) * height * 3;
         if (slot_.size() != bgrBytes) {
             if (slot_.capacity() > bgrBytes + 1024u * 1024u) std::vector<uint8_t>().swap(slot_);
             slot_.resize(bgrBytes);
         }
+        const auto begin = Clock::now();
         RgbaToBgr(rgba, slot_.data(), width, height, width_);
+        packed = Clock::now() - begin;
         slotIsBgr_ = true;
     } else {
         slot_.resize(size_t(width) * height * 4);
@@ -251,7 +340,7 @@ void SoftcamSink::Push(const uint8_t* rgba, int width, int height, int64_t captu
     }
     if (hasNew_) ++stats_.dropped;
     ++stats_.pushed;
-    slotInfo_ = {width, height, captureTickMs, frameSeq ? frameSeq : stats_.pushed, Clock::now()};
+    slotInfo_ = {width, height, captureTickMs, frameSeq ? frameSeq : stats_.pushed, Clock::now(), packed};
     // SetEvent is sticky across the unlock -> wait transition, and coalesces
     // bursts. Keep the handle protected until the signal has been delivered.
     if (!hasNew_) SetEvent(wake_);
@@ -347,9 +436,15 @@ void SoftcamSink::ThreadMain() {
             continue;  // both wakes recheck Stop and take the newest slot first
         }
 
-        const auto begin = Clock::now();
-        if (fresh && !freshIsBgr) {
-            fit.Convert(sendRgba_.data(), frame.width, frame.height, sendBuf_, width, height);
+        if (freshIsBgr) {
+            // The direct swap replaced the entire output, including any former
+            // black bars. A -> full-frame -> A must recreate those bars.
+            fit.srcW = 0;
+        } else if (fresh) {
+            const auto begin = Clock::now();
+            fit.Convert(sendRgba_.data(), frame.width, frame.height, sendBuf_, width, height,
+                        referenceScale_);
+            frame.packed = Clock::now() - begin;
         }
         const int64_t tick = int64_t(GetTickCount64());
         const auto sending = Clock::now();
@@ -372,7 +467,7 @@ void SoftcamSink::ThreadMain() {
             if (fresh) {
                 stats_.lastSeq = frame.seq;
                 stats_.queueMs = ms(sending - frame.queued);
-                stats_.convertMs = ms(sending - begin);
+                stats_.convertMs = ms(frame.packed);
                 stats_.captureToSendMs = (frame.captureTickMs > 0 && tick >= frame.captureTickMs)
                     ? double(tick - frame.captureTickMs) : -1;
                 const Timing timing{stats_.queueMs, stats_.convertMs, stats_.captureToSendMs, stats_.sendMs};

@@ -209,6 +209,7 @@ public:
     void SetDynamicBypassEnabled(bool enabled) { dynamicBypass_ = enabled; }
     bool DynamicBypassEnabled() const { return dynamicBypass_; }
     int LastActivePassCount() const { return lastActivePassCount_; }
+    bool LastBackgroundOnly() const { return lastBackgroundOnly_; }
 
     // Final output orientation, independent of presets, framing and bypass.
     // Set on the processing thread; takes effect on the next Process().
@@ -280,6 +281,9 @@ public:
     static float MapFace(float sliderValue);     // 0..10 -> 0..1 for face effects
 
 private:
+    bool ProcessFrame(Frame& in, const BeautyParams& params, bool requireMatte);
+    bool FinishOutput(const uint8_t* out, int rawW, int rawH, const BeautyParams& params,
+                      const TransformParams& tp, const FaceLandmarks& downstreamLm);
     void EnsureTransform();
     void EnsureChroma();
     void EnsureWarp();
@@ -335,6 +339,7 @@ private:
     bool triedAnimFx_ = false;
     bool triedOverlay_ = false;
     int lastActivePassCount_ = 0;
+    bool lastBackgroundOnly_ = false;
     float crop43SmoothX_ = 0.5f;
     bool crop43TrackInit_ = false;
     int lastCrop43X0_ = 0;

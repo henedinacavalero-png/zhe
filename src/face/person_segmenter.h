@@ -80,6 +80,10 @@ public:
     // Recent smoothed inference duration in milliseconds (for UI telemetry & auto tiering).
     float RecentMs() const;
 
+    // Actual failed loads/runs in the current generation, not frames skipped
+    // during backoff. Success, ResetTemporal and engine changes clear the count.
+    int ConsecutiveFailures() const;
+
     // Invalidate published and in-flight work immediately on camera/mode changes.
     // The worker resets EMA & recurrent states before the next inference.
     void ResetTemporal();
@@ -90,7 +94,8 @@ public:
     void ReleaseHeavyResources();
 
     // sourceMs is the capture callback's steady_clock time in milliseconds (0 = now).
-    void Submit(const uint8_t* bgra, int width, int height, int stride, uint64_t seq,
+    // True only if enqueued; backoff drops submissions without waiting or scaling.
+    bool Submit(const uint8_t* bgra, int width, int height, int stride, uint64_t seq,
                 const TransformParams& xf, double sourceMs = 0);
 
     // Non-blocking snapshots. Use LatestFresh for live asynchronous protection;
@@ -104,6 +109,8 @@ public:
 
     // Blocks until any pending submission is processed (for deterministic tests).
     void WaitIdle();
+    // Offline --matte-probe only. Never configured by a live camera or preset.
+    void SetProbeMinimumMs(int ms);
 
     struct Stats {
         int frames = 0;

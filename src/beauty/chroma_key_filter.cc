@@ -237,7 +237,20 @@ const std::string kChromaKeyFragmentShader = std::string(R"(
         return acc / max(wSum, 0.001);
     }
 
+    vec3 backdrop() {
+        if (bgMode > 0.5 && bgMode < 1.5) {
+            vec2 buv = coverUv(textureCoordinate1, frameAspect, bgAspect);
+            return texture2D(inputImageTexture1, buv).rgb;
+        }
+        return vec3(solidR, solidG, solidB);
+    }
+
     void main() {
+        // No live input (not even its alpha or a blurred sample) without a matte.
+        if (keyOn > 0.5 && keyMode < 0.5 && maskReady < 0.5) {
+            gl_FragColor = vec4(backdrop(), 1.0);
+            return;
+        }
         vec4 fg = texture2D(inputImageTexture, textureCoordinate);
         if (keyOn < 0.5) {
             gl_FragColor = fg;
@@ -247,12 +260,8 @@ const std::string kChromaKeyFragmentShader = std::string(R"(
         vec3 cleanFg = fg.rgb;
         float alpha = 1.0;
 
-        if (keyMode < 0.5 && maskReady < 0.5) {
-            gl_FragColor = fg;
-            return;
-        }
         // Same one-texel erosion for AI and opt-in chroma protection. Do not
-        // sample the white dummy texture or run the AI upsampler in GPU mode.
+        // sample the dummy texture or run the AI upsampler in GPU mode.
         vec2 muv = textureCoordinate2;
         vec2 mstep = vec2(maskStepX > 0.0001 ? maskStepX : (1.0 / 256.0),
                           maskStepY > 0.0001 ? maskStepY : (1.0 / 144.0));
@@ -374,13 +383,12 @@ const std::string kChromaKeyFragmentShader = std::string(R"(
             return;
         }
 
-        vec3 bgCol = vec3(solidR, solidG, solidB);
+        vec3 bgCol;
         if (bgMode > 1.5) {
             float useAiW = (keyMode < 0.5 && maskReady > 0.5) ? 1.0 : 0.0;
             bgCol = sampleBokehBg(textureCoordinate, blurRadius, frameAspect, useAiW);
-        } else if (bgMode > 0.5) {
-            vec2 buv = coverUv(textureCoordinate1, frameAspect, bgAspect);
-            bgCol = texture2D(inputImageTexture1, buv).rgb;
+        } else {
+            bgCol = backdrop();
         }
 
         vec3 outRgb = mix(bgCol, clamp(cleanFg, 0.0, 1.0), alpha);
@@ -392,7 +400,34 @@ bool Diff(float a, float b) {
     return std::fabs(a - b) > 0.001f;
 }
 
+bool HasTexture(const std::shared_ptr<gpupixel::Source>& src) {
+    auto fb = src ? src->GetFramebuffer() : nullptr;
+    return fb && fb->GetTexture() != 0;
+}
+
+// A pooled texture can still contain another frame after a failed glTexImage2D.
+// Validate creation before publishing it as a mask or a virtual background.
+std::shared_ptr<gpupixel::Source> UploadTexture(int w, int h, const uint8_t* rgba) {
+    std::shared_ptr<gpupixel::Source> src;
+    if (!glfast::Ready()) src = gpupixel::SourceImage::CreateFromBuffer(w, h, 4, rgba);
+    gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
+        if (glfast::Ready()) {
+            ChromaKeyFilter::GlOkOnGlThread();  // discard unrelated prior error
+            src = glfast::CreateTextureSourceOnGlThread(w, h, rgba);
+        }
+        if (!ChromaKeyFilter::GlOkOnGlThread() || !HasTexture(src)) src.reset();
+    });
+    return src;
+}
+
 }  // namespace
+
+bool ChromaKeyFilter::GlOkOnGlThread() {
+    using GetErrorProc = unsigned int(APIENTRY*)();
+    static const auto getError = reinterpret_cast<GetErrorProc>(
+        GetProcAddress(GetModuleHandleA("opengl32.dll"), "glGetError"));
+    return getError && getError() == 0;
+}
 
 std::vector<BgEntry> ScanBackgroundDir(const std::string& dirUtf8) {
     std::vector<BgEntry> out;
@@ -425,10 +460,14 @@ bool ChromaKeyFilter::Init(const std::string& name) {
     bool ok = false;
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
         filter_ = gpupixel::Filter::CreateWithFragmentShaderString(kPassthroughFrag);
-        if (filter_ && filter_->InitWithFragmentShaderString(kChromaKeyFragmentShader, 4)) {
-            filter_->SetFilterClassName(name);
-            ok = true;
-        }
+        if (!filter_ || !filter_->InitWithFragmentShaderString(kChromaKeyFragmentShader, 4)) return;
+        // Do not accept a wrapper still pointing at the initial passthrough shader.
+        auto* prog = filter_->GetGlProgram();
+        if (!prog || prog->GetUniformLocation("keyOn") == uint32_t(-1) ||
+            prog->GetUniformLocation("keyMode") == uint32_t(-1) ||
+            prog->GetUniformLocation("maskReady") == uint32_t(-1)) return;
+        filter_->SetFilterClassName(name);
+        ok = true;
     });
     if (!ok) {
         filter_.reset();
@@ -436,12 +475,15 @@ bool ChromaKeyFilter::Init(const std::string& name) {
     }
 
     const uint8_t px[4] = {224, 229, 235, 255};
-    dummySource_ = gpupixel::SourceImage::CreateFromBuffer(1, 1, 4, px);
-    if (dummySource_) dummySource_->AddSink(filter_, 1);
-
-    const uint8_t mpx[4] = {255, 255, 255, 255};
-    dummyMaskSource_ = gpupixel::SourceImage::CreateFromBuffer(1, 1, 4, mpx);
-    if (dummyMaskSource_) dummyMaskSource_->AddSink(filter_, 2);
+    dummySource_ = UploadTexture(1, 1, px);
+    const uint8_t mpx[4] = {0, 0, 0, 255};  // fail closed even if sampled
+    dummyMaskSource_ = UploadTexture(1, 1, mpx);
+    if (!dummySource_ || !dummyMaskSource_) {
+        Shutdown();
+        return false;
+    }
+    dummySource_->AddSink(filter_, 1);
+    dummyMaskSource_->AddSink(filter_, 2);
     return true;
 }
 
@@ -491,11 +533,7 @@ void ChromaKeyFilter::SetImageSize(int width, int height) {
 
 bool ChromaKeyFilter::UploadBgRgba(const uint8_t* rgba, int w, int h) {
     if (!filter_ || !rgba || w <= 0 || h <= 0) return false;
-    std::shared_ptr<gpupixel::Source> src =
-        glfast::Ready()
-            ? glfast::CreateTextureSource(w, h, rgba)
-            : std::static_pointer_cast<gpupixel::Source>(
-                  gpupixel::SourceImage::CreateFromBuffer(w, h, 4, rgba));
+    auto src = UploadTexture(w, h, rgba);
     if (!src) return false;
     src->AddSink(filter_, 1);
     bgSource_ = src;
@@ -582,24 +620,23 @@ void ChromaKeyFilter::SetPortraitMaskOnGlThread(const PortraitMask& mask) {
         revision == lastMaskRevision_ && mask.generation == lastMaskGeneration_) return;
 
     const bool hasPixels = mask.valid && expected && mask.rgba.size() == expected;
-    if (!hasPixels) {
-        if (maskValid_) {
-            maskValid_ = false;
-            lastMaskRevision_ = lastMaskGeneration_ = 0;
-            if (dummyMaskSource_) dummyMaskSource_->AddSink(filter_, 2);
-        }
-        return;
-    }
-
-    if (maskSource_ && maskWidth_ == mw && maskHeight_ == mh && glfast::Ready()) {
+    if (hasPixels && maskSource_ && maskWidth_ == mw && maskHeight_ == mh && glfast::Ready()) {
         auto fb = maskSource_->GetFramebuffer();
         if (fb && fb->GetTexture() != 0 &&
-            glfast::UploadRgbaSubImage(fb->GetTexture(), mw, mh, mask.rgba.data())) {
+            glfast::UploadRgbaSubImage(fb->GetTexture(), mw, mh, mask.rgba.data()) && GlOkOnGlThread()) {
             maskValid_ = true;
             lastMaskRevision_ = revision;
             lastMaskGeneration_ = mask.generation;
+            return;
         }
     }
+
+    // This batched upload runs AFTER SetParams. Invalidate both the texture
+    // revision and the live uniform now, before the same frame can be drawn.
+    maskValid_ = false;
+    lastMaskRevision_ = lastMaskGeneration_ = 0;
+    uploaded_ = false;
+    if (auto* prog = filter_->GetGlProgram()) prog->SetUniformValue("maskReady", 0.0f);
 }
 
 void ChromaKeyFilter::SetPortraitMask(const PortraitMask& mask) {
@@ -627,34 +664,18 @@ void ChromaKeyFilter::SetPortraitMask(const PortraitMask& mask) {
     if (maskSource_ && maskWidth_ == mw && maskHeight_ == mh && glfast::Ready()) {
         bool subOk = false;
         gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
-            auto fb = maskSource_->GetFramebuffer();
-            if (fb && fb->GetTexture() != 0) {
-                subOk = glfast::UploadRgbaSubImage(fb->GetTexture(), mw, mh, mask.rgba.data());
-            }
+            SetPortraitMaskOnGlThread(mask);
+            subOk = maskValid_;
         });
         if (subOk) {
             maskSource_->AddSink(filter_, 2);
-            maskValid_ = true;
-            lastMaskRevision_ = revision;
-            lastMaskGeneration_ = mask.generation;
             return;
         }
     }
 
-    std::shared_ptr<gpupixel::Source> src =
-        glfast::Ready()
-            ? glfast::CreateTextureSource(mw, mh, mask.rgba.data())
-            : std::static_pointer_cast<gpupixel::Source>(
-                  gpupixel::SourceImage::CreateFromBuffer(mw, mh, 4, mask.rgba.data()));
-    // An upload failure must not silently keep a previous person's silhouette.
+    auto src = UploadTexture(mw, mh, mask.rgba.data());
     if (!src) {
-        if (maskValid_) {
-            maskValid_ = false;
-            lastMaskRevision_ = lastMaskGeneration_ = 0;
-            maskSource_.reset();
-            maskWidth_ = maskHeight_ = 0;
-            if (dummyMaskSource_) dummyMaskSource_->AddSink(filter_, 2);
-        }
+        ReleasePortraitMask();
         return;
     }
     src->AddSink(filter_, 2);
@@ -676,8 +697,8 @@ void ChromaKeyFilter::SetPortraitMask(const PortraitMask& mask) {
     });
 }
 
-void ChromaKeyFilter::SetParams(const ChromaKeyParams& p) {
-    if (!filter_) return;
+bool ChromaKeyFilter::SetParams(const ChromaKeyParams& p) {
+    if (!filter_) return false;
     const int effBgMode = (p.bgMode == 2) ? 2 : ((p.bgMode == 1 && bgLoaded_) ? 1 : 0);
     const bool changed = !uploaded_ || p.enabled != params_.enabled ||
                          p.keyMode != params_.keyMode || Diff(p.keyR, params_.keyR) ||
@@ -686,21 +707,9 @@ void ChromaKeyFilter::SetParams(const ChromaKeyParams& p) {
                          Diff(p.smoothness, params_.smoothness) || Diff(p.spill, params_.spill) ||
                          Diff(p.bgBlur, params_.bgBlur) || p.bgMode != params_.bgMode ||
                          p.solidIndex != params_.solidIndex || p.protectPerson != params_.protectPerson;
-    if (!changed && uploaded_) {
-        if (effBgMode == lastEffBgMode_ && maskValid_ == lastMaskReady_) return;
-        lastEffBgMode_ = effBgMode;
-        lastMaskReady_ = maskValid_;
-        gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
-            gpupixel::GPUPixelGLProgram* prog = filter_->GetGlProgram();
-            if (prog) {
-                prog->SetUniformValue("bgMode", (float)effBgMode);
-                prog->SetUniformValue("maskReady", maskValid_ ? 1.0f : 0.0f);
-            }
-        });
-        return;
-    }
+    if (!changed && effBgMode == lastEffBgMode_ && maskValid_ == lastMaskReady_) return true;
     params_ = p;
-    uploaded_ = true;
+    uploaded_ = false;
     lastEffBgMode_ = effBgMode;
     lastMaskReady_ = maskValid_;
 
@@ -716,6 +725,7 @@ void ChromaKeyFilter::SetParams(const ChromaKeyParams& p) {
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
         gpupixel::GPUPixelGLProgram* prog = filter_->GetGlProgram();
         if (!prog) return;
+        GlOkOnGlThread();  // isolate this uniform update from earlier passes
         prog->SetUniformValue("keyOn", params_.enabled ? 1.0f : 0.0f);
         prog->SetUniformValue("protectPerson", params_.protectPerson ? 1.0f : 0.0f);
         prog->SetUniformValue("keyMode", (float)(params_.keyMode == 1 ? 1 : 0));
@@ -733,7 +743,9 @@ void ChromaKeyFilter::SetParams(const ChromaKeyParams& p) {
         prog->SetUniformValue("solidB", sb.b);
         prog->SetUniformValue("frameAspect", fAsp);
         prog->SetUniformValue("bgAspect", bAsp);
+        uploaded_ = GlOkOnGlThread();
     });
+    return uploaded_;
 }
 
 void ChromaKeyFilter::ResetHistory() {
@@ -809,10 +821,12 @@ void ChromaKeyFilter::RenderBackgroundInput() {
     });
 }
 
-void ChromaKeyFilter::BindBackgroundInputOnGlThread() {
-    if (!filter_) return;
-    auto& bgSrc = (bgLoaded_ && bgSource_) ? bgSource_ : dummySource_;
-    if (bgSrc) filter_->SetInputFramebuffer(bgSrc->GetFramebuffer(), gpupixel::NoRotation, 1);
-    auto& mSrc = (maskValid_ && maskSource_) ? maskSource_ : dummyMaskSource_;
-    if (mSrc) filter_->SetInputFramebuffer(mSrc->GetFramebuffer(), gpupixel::NoRotation, 2);
+bool ChromaKeyFilter::BindBackgroundInputOnGlThread() {
+    if (!filter_ || !filter_->GetGlProgram()) return false;
+    auto& bgSrc = bgLoaded_ ? bgSource_ : dummySource_;
+    auto& mSrc = maskValid_ ? maskSource_ : dummyMaskSource_;
+    if (!HasTexture(bgSrc) || !HasTexture(mSrc)) return false;
+    filter_->SetInputFramebuffer(bgSrc->GetFramebuffer(), gpupixel::NoRotation, 1);
+    filter_->SetInputFramebuffer(mSrc->GetFramebuffer(), gpupixel::NoRotation, 2);
+    return true;
 }

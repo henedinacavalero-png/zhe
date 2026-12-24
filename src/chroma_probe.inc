@@ -189,8 +189,8 @@ static bool RunChromaRegression(BeautyEngine& engine) {
         ai.chromaSimilarity = 6.0f;
         ai.chromaSmoothness = 3.5f;
         ai.chromaSpill = 2.0f;
-        if (!render(chart, ai, after) || !render(chart, BeautyParams{}, before)) return false;
-        pass &= before == after;
+        if (!render(chart, ai, after)) return false;
+        pass &= matches(after, (size_t(92) * w + 100) * 4, {46,46,48});
         std::fill(mask.rgba.begin(), mask.rgba.end(), 0);
         mask.uploadSeq++;
         engine.SetPortraitMask(mask);
@@ -234,6 +234,93 @@ static bool RunChromaRegression(BeautyEngine& engine) {
         engine.ResetChromaHistory();
         printf("[chroma] %s protection on/off/revision/invalid + AI round trip %s\n",
                isBlue ? "blue" : "green", pass ? "OK" : "FAIL");
+        ok &= pass;
+    }
+    // A missing matte is NOT a user bypass. Check every pixel, including alpha,
+    // with both direct FBO readback and the diagnostic SinkRawData path.
+    {
+        BeautyParams ai;
+        ai.chromaEnabled = true;
+        ai.chromaSolidIndex = 2;
+        PortraitMask opaque;
+        opaque.valid = true;
+        opaque.width = 32; opaque.height = 18; opaque.uploadSeq = 90;
+        opaque.rgba.assign(size_t(opaque.width) * opaque.height * 4, 255);
+        PortraitMask broken = opaque;
+        broken.rgba.pop_back();  // bad byte count, same revision as a valid, opaque mask
+        const auto solid = [&](const uint8_t* out, size_t count) {
+            if (!out) return false;
+            const auto& bg = GetSolidBgPreset(ai.chromaSolidIndex);
+            for (size_t i = 0; i < count; ++i, out += 4) {
+                if (std::abs(out[0] - 255 * bg.r) > 1 || std::abs(out[1] - 255 * bg.g) > 1 ||
+                    std::abs(out[2] - 255 * bg.b) > 1 || out[3] != 255) return false;
+            }
+            return true;
+        };
+        Pixels raw, result;
+        if (!render(chart, BeautyParams{}, raw)) return false;
+        for (bool dynamic : {false, true}) {
+            engine.SetDynamicBypassEnabled(dynamic);
+            bool pass = true;
+            for (int mode : {0, 2}) {
+                ai.chromaBgMode = mode;
+                engine.SetPortraitMask({});
+                if (!render(chart, ai, result)) return false;
+                pass &= engine.LastActivePassCount() == 1 && solid(result.data(), w*h);
+                engine.SetPortraitMask(opaque);
+                if (!render(chart, ai, result)) return false;
+                pass &= result == raw;
+                engine.SetPortraitMask(broken);
+                if (!render(chart, ai, result)) return false;
+                pass &= solid(result.data(), w*h);
+                engine.SetPortraitMask(opaque);  // identical revision must work after invalidation
+                if (!render(chart, ai, result)) return false;
+                pass &= result == raw;
+                engine.SetPortraitMask({});
+                BeautyParams effects = ai;
+                effects.smooth = effects.lipstick = 8.0f;
+                effects.brightness = 0.4f;
+                effects.animStyle = 1;
+                if (!render(chart, effects, result)) return false;
+                pass &= solid(result.data(), w*h);
+            }
+            for (int action = 0; action < 3; ++action) {
+                BeautyParams off = ai;
+                if (action == 0) off.bypass = true;
+                if (action == 1) off.muteChroma = true;
+                if (action == 2) off.chromaEnabled = false;
+                if (!render(chart, off, result)) return false;
+                pass &= result == raw;
+                if (!render(chart, ai, result)) return false;
+                pass &= solid(result.data(), w*h);
+            }
+            printf("[chroma] AI missing/invalid/recovered, bokeh, explicit bypass dynamic=%d %s\n",
+                   int(dynamic), pass ? "OK" : "FAIL");
+            ok &= pass;
+        }
+        // Compare image-only output to the existing all-background GPU composite.
+        ai.chromaBgMode = 1;
+        ai.chromaBgPath = ExeDirUtf8() + "\\backgrounds\\现代简约教室.jpg";
+        if (!render(chart, ai, result)) return false;
+        PortraitMask empty = opaque;
+        ++empty.uploadSeq;
+        std::fill(empty.rgba.begin(), empty.rgba.end(), 0);
+        engine.SetPortraitMask(empty);
+        Pixels image;
+        if (!render(chart, ai, image)) return false;
+        bool pass = image == result && image != raw && !solid(image.data(), w*h);
+        engine.SetPortraitMask({});
+        ai.chromaBgPath.clear();
+        if (!render(chart, ai, result)) return false;
+        pass &= solid(result.data(), w*h);
+        // Even a totally uninitialised engine must not return camera pixels.
+        BeautyEngine unavailable;
+        unavailable.SetPortraitOutput(true);
+        ai.crop43 = true;
+        pass &= unavailable.Process(chart, ai) && unavailable.OutputWidth() == h &&
+                unavailable.OutputHeight() == 240 && solid(unavailable.Output(), h*240);
+        printf("[chroma] AI image, missing image, unavailable engine + crop/rotate %s\n",
+               pass ? "OK" : "FAIL");
         ok &= pass;
     }
     // Same inference, three GPU texture sizes in succession. A ramp exercises

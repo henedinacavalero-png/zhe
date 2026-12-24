@@ -94,7 +94,9 @@ public:
     void ReleasePortraitMask();
     bool HasValidMask() const { return maskValid_; }
 
-    void SetParams(const ChromaKeyParams& p);
+    bool SetParams(const ChromaKeyParams& p);
+    // glfast upload/readback helpers only check arguments, not GL driver errors.
+    static bool GlOkOnGlThread();
     void ResetHistory();
     bool UsesSource(const std::shared_ptr<gpupixel::Source>& s) const {
         return previous_ && previous_ == s;
@@ -108,7 +110,7 @@ public:
 
     // Fires slot 1 (background) and slot 2 (AI mask) before slot 0 renders.
     void RenderBackgroundInput();
-    void BindBackgroundInputOnGlThread();
+    bool BindBackgroundInputOnGlThread();
 
 private:
     bool UploadBgRgba(const uint8_t* rgba, int w, int h);

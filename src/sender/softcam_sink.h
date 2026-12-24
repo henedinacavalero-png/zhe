@@ -14,7 +14,8 @@ struct SoftcamStats {
     uint64_t pushed = 0, sent = 0, dropped = 0;  // dropped = overwritten in slot
     uint64_t fresh = 0, repeated = 0, cancelled = 0;  // cancelled = pending at Stop
     uint64_t lastSeq = 0;  // source sequence, or push ordinal if not supplied
-    // Latest fresh frame: queue includes conversion, ends at scSendFrame entry.
+    // Queue: from slot publication to scSendFrame entry (includes worker scaling).
+    // Convert: actual RGBA -> BGR time in Push (matching size) or on the worker.
     // captureToSend uses GetTickCount64 (coarser than steady_clock); -1 if absent.
     double queueMs = 0, convertMs = 0, captureToSendMs = -1;
     // Every completed call, including repeats. No receiver acknowledgement implied.
@@ -44,7 +45,9 @@ public:
 
     // Diagnostic sink: use the same worker and conversion without opening Softcam.
     using ProbeSend = void (*)(void* context, const uint8_t* bgr);
-    SoftcamSink(ProbeSend send, void* context) : probeSend_(send), context_(context) {}
+    // referenceScale selects the original scalar bilinear path for A/B probes.
+    SoftcamSink(ProbeSend send, void* context, bool referenceScale = false)
+        : probeSend_(send), context_(context), referenceScale_(referenceScale) {}
 
 private:
     void ThreadMain();
@@ -56,6 +59,7 @@ private:
         int64_t captureTickMs;
         uint64_t seq;
         Clock::time_point queued;
+        Clock::duration packed;  // producer-side conversion, attached to this slot
     };
     struct Timing { double queue, convert, capture, send; };
     static constexpr size_t kHistory = 4096;
@@ -68,6 +72,7 @@ private:
     void* timer_ = nullptr;
     ProbeSend probeSend_ = nullptr;
     void* context_ = nullptr;
+    bool referenceScale_ = false;
     std::thread thread_;
     std::atomic<bool> running_{false};
     std::atomic<int> width_{0}, height_{0};

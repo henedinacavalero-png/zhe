@@ -23,11 +23,18 @@ public:
     ~PortraitDetail();
     void Reset();
     void Shutdown();
-    void SetOffline(bool on) { offline_ = on; }  // deterministic still / clip rendering
+    void SetOffline(bool on) {  // deterministic still / clip rendering
+        if (offline_ != on) {
+            offline_ = on;
+            Reset();
+        }
+    }
     void SetFluentMode(bool enabled);
     const PortraitMap& Update(const Frame& frame, const FaceLandmarks& raw,
                               const FaceLandmarks& displayed, float smooth);
 private:
+    // Drop frame-dependent data immediately; the worker keeps only the model warm.
+    void InvalidateRetouch();
     struct Worker;
     std::unique_ptr<Worker> worker_;
     PortraitMap map_;

@@ -140,7 +140,9 @@ struct PortraitDetail::Worker {
     std::mutex mu;
     std::condition_variable wake;
     std::thread thread;
-    bool stop = false, busy = false, failed = false, unload = false;
+    bool stop = false, busy = false, failed = false;
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point unloadAt{};
     uint64_t generation = 0, jobGeneration = 0;
     double next = 0;
     std::vector<float> input;
@@ -167,12 +169,17 @@ struct PortraitDetail::Worker {
         bool first = true;
         for (;;) {
             std::unique_lock<std::mutex> lock(mu);
-            if (session) {
-                // Auto-unload the 53.5 MB retouch model after 3 seconds idle so it
-                // never stays resident when smooth drops <= 3.0 or no face is visible.
-                wake.wait_for(lock, std::chrono::seconds(3), [&] { return busy || unload || stop; });
-            } else {
-                wake.wait(lock, [&] { return busy || unload || stop; });
+            while (!busy && !stop) {
+                if (!session) {
+                    wake.wait(lock);
+                    continue;
+                }
+                // No more Update calls: retain the original 3s idle timeout. A
+                // disable can shorten it, and a new job cancels it under mu.
+                if (unloadAt == Clock::time_point{}) unloadAt = Clock::now() + std::chrono::seconds(3);
+                if (Clock::now() >= unloadAt) break;
+                const auto deadline = unloadAt;
+                wake.wait_until(lock, deadline);
             }
             if (stop) {
                 lock.unlock();
@@ -181,22 +188,21 @@ struct PortraitDetail::Worker {
                 ort_shared::TrimHeap();
                 return;
             }
-            if (unload || (!busy && session)) {
-                unload = false;
-                if (!busy) {
-                    std::vector<float>().swap(input);
-                }
+            if (!busy) {
+                unloadAt = {};
+                latest.reset();
+                next = 0;
+                std::vector<float>().swap(input);
                 lock.unlock();
-                if (session) {
-                    session.reset();  // Never wait for in-flight inference or ORT teardown on the UI thread.
-                    ortState.reset();
-                    ort_shared::TrimHeap();
-                    Logf("[SKIN] local blend model unloaded to reclaim RAM");
-                }
+                session.reset();  // Never wait for ORT teardown on the UI thread.
+                ortState.reset();
+                ort_shared::TrimHeap();
+                Logf("[SKIN] local blend model unloaded to reclaim RAM");
                 first = true;
                 continue;
             }
             if (jobGeneration != generation) {
+                if (!session) std::vector<float>().swap(input);
                 busy = false;
                 wake.notify_all();
                 continue;
@@ -215,6 +221,14 @@ struct PortraitDetail::Worker {
                 if (session->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape() != dims ||
                     session->GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape() != dims)
                     throw std::runtime_error("unexpected retouch model geometry");
+                // A reset during cold start invalidates the crop, not the session.
+                lock.lock();
+                if (stop || jobGeneration != generation) {
+                    busy = false;
+                    wake.notify_all();
+                    continue;
+                }
+                lock.unlock();
             }
             const double start = ClockMs();
             auto image = Ort::Value::CreateTensor<float>(mem, input.data(), input.size(), dims.data(), dims.size());
@@ -251,6 +265,8 @@ struct PortraitDetail::Worker {
                                                const Correction& geometry, bool offline) {
         std::unique_lock<std::mutex> lock(mu);
         if (failed) return {};
+        // Re-enabling while an obsolete job is running keeps its session warm.
+        if (busy) unloadAt = {};
         if (offline) wake.wait(lock, [&] { return !busy; });
         if (busy || failed || (!offline && geometry.time < next)) return latest;
         if (!thread.joinable()) {
@@ -292,6 +308,7 @@ struct PortraitDetail::Worker {
                 }
             }
         }
+        unloadAt = {};
         busy = true;
         wake.notify_one();
         if (offline) wake.wait(lock, [&] { return !busy; });
@@ -301,15 +318,15 @@ struct PortraitDetail::Worker {
 
 PortraitDetail::PortraitDetail() = default;
 PortraitDetail::~PortraitDetail() = default;
-void PortraitDetail::SetFluentMode(bool enabled) {
-    if (fluent_ == enabled) return;
-    fluent_ = enabled;
-    if (enabled && worker_) {
+void PortraitDetail::InvalidateRetouch() {
+    // Only the active -> idle edge arms the grace period. Repeated Reset calls
+    // while disabled must not keep pushing the deadline back.
+    if (retouching_ && worker_) {
         std::lock_guard<std::mutex> lock(worker_->mu);
         ++worker_->generation;
         worker_->latest.reset();
         worker_->next = 0;
-        worker_->unload = true;
+        worker_->unloadAt = Worker::Clock::now() + std::chrono::milliseconds(1500);
         worker_->wake.notify_all();
     }
     retouching_ = false;
@@ -317,18 +334,17 @@ void PortraitDetail::SetFluentMode(bool enabled) {
     correction_.clear();
 }
 
+void PortraitDetail::SetFluentMode(bool enabled) {
+    if (fluent_ == enabled) return;
+    fluent_ = enabled;
+    InvalidateRetouch();
+}
+
 void PortraitDetail::Shutdown() { worker_.reset(); Reset(); map_ = {}; }
 void PortraitDetail::Reset() {
-    retouching_ = false;
-    if (worker_ && lastTime_ != 0) {
-        std::lock_guard<std::mutex> lock(worker_->mu);
-        ++worker_->generation;
-        worker_->latest.reset();
-        worker_->next = 0;
-    }
+    InvalidateRetouch();
     map_.confidence = 0;
-    smoothGain_ = 0.0f;
-    correction_.clear();
+    map_.rgba.clear();
     lastTime_ = 0;
 }
 
@@ -410,16 +426,7 @@ const PortraitMap& PortraitDetail::Update(const Frame& f, const FaceLandmarks& r
     const float modelMix = fluent_ ? 0.0f : Unit((smooth - 0.30f) / 0.20f);
     const bool retouch = modelMix > 0 && raw.boxW*f.width >= 90 && raw.boxH*f.height >= 90 &&
                          raw.boxX > 0 && raw.boxY > 0 && raw.boxX + raw.boxW < 1 && raw.boxY + raw.boxH < 1;
-    if (!retouch && retouching_ && worker_) {
-        std::lock_guard<std::mutex> lock(worker_->mu);
-        ++worker_->generation;
-        worker_->latest.reset();
-        worker_->next = 0;
-        if (!offline_) worker_->unload = true;
-        worker_->wake.notify_all();
-        correction_.clear();
-        smoothGain_ = 0;
-    }
+    if (!retouch && retouching_) InvalidateRetouch();
     retouching_ = retouch;
     if (retouch) {
         if (!worker_) worker_ = std::make_unique<Worker>();

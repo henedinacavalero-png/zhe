@@ -9,6 +9,8 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <initializer_list>
 
 namespace sender_probe {
 using Clock = std::chrono::steady_clock;
@@ -59,9 +61,129 @@ static bool Wait(SoftcamSink& sink, uint64_t seq, uint64_t repeats = 0) {
     return false;
 }
 
-static bool Stable(int fps, int seconds, bool scale) {
-    const int w = scale ? 640 : 1280, h = scale ? 480 : 720;
-    Receiver receiver(1280, 720);
+// Independent integer pixel-centre mapping and four-tap sum. No shared
+// geometry, SIMD, row-cache or RGBA packing code with the sender.
+struct Sample { int first, last, weight; };
+static Sample SampleAt(int i, int src, int dst) {
+    const int denom = 2 * dst;
+    const int pos = std::clamp((2 * i + 1) * src - dst, 0, (src - 1) * denom);
+    const int first = pos / denom;
+    return {first, std::min(first + 1, src - 1), ((pos % denom) * 256 + dst) / denom};
+}
+
+static bool CheckPixels(const std::vector<uint8_t>& rgba, int w, int h,
+                        const std::vector<uint8_t>& bgr, int dw, int dh) {
+    const int fw = std::clamp((w * dh + h / 2) / h, 1, dw);
+    const int fh = std::clamp((h * dw + w / 2) / w, 1, dh);
+    const int left = (dw - fw) / 2, top = (dh - fh) / 2;
+    for (int y = 0; y < dh; ++y) {
+        const Sample v = SampleAt(y - top, h, fh);
+        for (int x = 0; x < dw; ++x) {
+            const bool inside = x >= left && x < left + fw && y >= top && y < top + fh;
+            const Sample u = SampleAt(x - left, w, fw);
+            for (int c = 0; c < 3; ++c) {
+                const auto channel = [&](int i, int j) { return rgba[(j * w + i) * 4 + 2 - c]; };
+                const int expected = !inside ? 0 : (32768 +
+                    channel(u.first, v.first) * (256 - u.weight) * (256 - v.weight) +
+                    channel(u.last, v.first) * u.weight * (256 - v.weight) +
+                    channel(u.first, v.last) * (256 - u.weight) * v.weight +
+                    channel(u.last, v.last) * u.weight * v.weight) / 65536;
+                const int actual = bgr[(y * dw + x) * 3 + c];
+                if (actual != expected) {
+                    printf("[sender] FAIL %dx%d->%dx%d x=%d y=%d BGR[%d]=%d expected=%d\n",
+                           w, h, dw, dh, x, y, c, actual, expected);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+struct Geometry { int w, h; };
+struct Snapshot {
+    std::mutex mutex;
+    std::vector<uint8_t> bgr;
+    static void Send(void* ctx, const uint8_t* data) {
+        auto& self = *static_cast<Snapshot*>(ctx);
+        std::lock_guard<std::mutex> guard(self.mutex);
+        std::memcpy(self.bgr.data(), data, self.bgr.size());
+    }
+};
+
+static bool SwitchSizes(int dw, int dh, std::initializer_list<Geometry> inputs, bool reference) {
+    Snapshot output;
+    output.bgr.resize(size_t(dw) * dh * 3);
+    SoftcamSink sink(Snapshot::Send, &output, reference);
+    std::string error;
+    if (!sink.Start(dw, dh, 30, error)) return false;
+    uint64_t seq = 0;
+    uint32_t seed = 1;
+    for (auto [w, h] : inputs) {
+        std::vector<uint8_t> rgba(size_t(w) * h * 4);
+        for (auto& value : rgba) {
+            seed = 1664525u * seed + 1013904223u;
+            value = uint8_t(seed >> 24);  // nonuniform colours and independent alpha
+        }
+        sink.Push(rgba.data(), w, h, 0, ++seq);
+        if (!Wait(sink, seq)) return false;
+        std::lock_guard<std::mutex> guard(output.mutex);
+        if (!CheckPixels(rgba, w, h, output.bgr, dw, dh)) return false;
+    }
+    sink.Stop();
+    const auto s = sink.Stats();
+    const bool ok = s.fresh == seq && !s.dropped && !s.cancelled && s.lastSeq == seq;
+    printf("[sender] %s exact pixels + resize x%llu ->%dx%d (%s)\n", ok ? "PASS" : "FAIL",
+           seq, dw, dh, reference ? "reference" : "auto");
+    return ok;
+}
+
+static bool Pixels() {
+    // Small/tail/odd/degenerate extents, clamped ends, repeated dimensions,
+    // and A -> full -> A for scaled bars and both padding-only orientations.
+    bool ok = true;
+    for (bool reference : {false, true}) {
+        ok &= SwitchSizes(32, 24, {{1,1}, {2,1}, {1,3}, {2,51}, {3,25}, {5,24}, {7,13},
+            {7,13}, {32,24}, {7,13}, {35,19}, {32,24}, {35,19}, {13,24}, {32,24},
+            {13,24}, {32,15}, {32,24}, {32,15}, {67,49}, {93,256}}, reference);
+    }
+    ok &= SwitchSizes(1920, 1080, {{1280,720}, {1280,720}, {1440,1080}, {1920,1080},
+        {1440,1080}, {640,480}, {1920,1080}, {640,480}, {720,1280}, {1280,720}}, false);
+    ok &= SwitchSizes(1280, 720, {{1920,1080}, {1280,720}, {854,480}, {1920,1080}}, false);
+    return ok;
+}
+
+// Serialize deliveries so even a slow scalar baseline measures every conversion,
+// without including pacing, producer copies, receiver work or polling in convertMs.
+static bool Benchmark(int w, int h, int dw, int dh) {
+    double median[2] = {}, p95[2] = {};
+    std::vector<uint8_t> rgba(size_t(w) * h * 4, 91);
+    for (int ref = 0; ref < 2; ++ref) {
+        Receiver receiver(dw, dh);
+        SoftcamSink sink(Receiver::Send, &receiver, ref != 0);
+        std::string error;
+        if (!sink.Start(dw, dh, 1, error)) return false;
+        std::vector<double> times;
+        for (int i = 1; i <= 23; ++i) {
+            rgba[0] = uint8_t(i);
+            sink.Push(rgba.data(), w, h, 0, i);
+            if (!Wait(sink, i)) return false;
+            if (i > 2) times.push_back(sink.Stats().convertMs);
+        }
+        sink.Stop();
+        if (sink.Stats().fresh != 23 || sink.Stats().dropped) return false;
+        std::sort(times.begin(), times.end());
+        median[ref] = times[times.size() / 2];
+        p95[ref] = times[(times.size() * 95 - 1) / 100];
+    }
+    printf("[sender] CPU convert %dx%d->%dx%d n=21 p50/p95(ms) auto=%.3f/%.3f "
+           "reference=%.3f/%.3f speedup=%.2fx\n", w, h, dw, dh, median[0], p95[0],
+           median[1], p95[1], median[0] > 0 ? median[1] / median[0] : 0);
+    return median[0] > 0 && median[1] > 0;
+}
+
+static bool Stable(int fps, int seconds, int w, int h, int dw, int dh, bool bars) {
+    Receiver receiver(dw, dh);
     SoftcamSink sink(Receiver::Send, &receiver);
     std::string error;
     if (!sink.Start(receiver.w, receiver.h, fps, error)) {
@@ -92,11 +214,12 @@ static bool Stable(int fps, int seconds, bool scale) {
         s.sent == s.fresh + s.repeated && s.fresh + s.dropped == s.pushed &&
         s.queueP50Ms >= 0 && s.queueP50Ms <= s.queueP95Ms && s.captureP50Ms >= 0 &&
         s.sendP50Ms >= 0 && s.convertP50Ms >= 0 && freshFps >= fps * 0.9 && repeats <= 10 &&
-        (fps != 30 || queueGoal) && receiver.corner == (scale ? 0 : 77);
-    printf("[sender] %s mock %dx%d->1280x720 %dfps span=%.2fs pushed=%llu fresh=%llu "
+        (fps != 30 || queueGoal) && receiver.corner == (bars ? 0 : 77) &&
+        s.maxGapMs <= 3000.0 / fps;
+    printf("[sender] %s mock %dx%d->%dx%d %dfps span=%.2fs pushed=%llu fresh=%llu "
            "fps=%.2f repeat=%llu(%.2f%%) overwritten=%llu maxGap=%.2fms "
            "p50/p95(ms) queue=%.3f/%.3f convert=%.3f/%.3f send=%.3f/%.3f "
-           "capture=%.1f/%.1f quarterFrame=%s\n", ok ? "PASS" : "FAIL", w, h, fps, span,
+           "capture=%.1f/%.1f quarterFrame=%s\n", ok ? "PASS" : "FAIL", w, h, dw, dh, fps, span,
            s.pushed, s.fresh, freshFps, s.repeated, repeats, s.dropped, s.maxGapMs,
            s.queueP50Ms, s.queueP95Ms, s.convertP50Ms, s.convertP95Ms,
            s.sendP50Ms, s.sendP95Ms, s.captureP50Ms, s.captureP95Ms, queueGoal ? "yes" : "no");
@@ -204,9 +327,16 @@ static int RunSenderProbe() {
     bool ok = sender_probe::Restart();
     ok &= sender_probe::Burst();
     ok &= sender_probe::UnevenCadence();
+    ok &= sender_probe::Pixels();
+    ok &= sender_probe::Benchmark(1280, 720, 1920, 1080);
+    ok &= sender_probe::Benchmark(1920, 1080, 1280, 720);
+    ok &= sender_probe::Benchmark(853, 479, 1280, 720);
     for (int i = 0; i < runs; ++i) {
-        for (int fps : {15, 30, 60}) ok &= sender_probe::Stable(fps, seconds, false);
-        ok &= sender_probe::Stable(30, seconds, true);
+        for (int fps : {15, 30, 60})
+            ok &= sender_probe::Stable(fps, seconds, 1280, 720, 1280, 720, false);
+        ok &= sender_probe::Stable(30, seconds, 640, 480, 1280, 720, true);
+        ok &= sender_probe::Stable(30, seconds, 1280, 720, 1920, 1080, false);
+        ok &= sender_probe::Stable(30, seconds, 1920, 1080, 1280, 720, false);
     }
     printf("[sender] %s (mock only)\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

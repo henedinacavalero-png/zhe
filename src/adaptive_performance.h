@@ -1,0 +1,232 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+
+#include "auto_fluent_guard.h"
+#include "face/person_segmenter.h"
+#include "face/face_tracker.h"
+#include "frame.h"
+
+// One observation per reporting interval. Never persist the choices made here.
+struct PerformanceWindow {
+    double seconds = 0, input = 0, processed = 0, fresh = 0;
+    double chainMs = 0, chainP95 = 0, convertMs = 0, inferenceMs = 0;
+    int target = 30, masks = 0, busy = 0, missing = 0, failures = 0;
+    bool pushing = false, reducible = false;
+};
+
+class AdaptivePerformance {
+public:
+    void Reset() {
+        // A manual return to standard mode applies to the entire session.
+        const auto guard = guard_;
+        *this = {};
+        guard_ = guard;
+        guard_.Reset();
+    }
+    void ResetWindow() {
+        guard_.Reset();
+        slow_ = healthy_ = renderSlow_ = renderHealthy_ = 0;
+    }
+    void DeclineFluent() { guard_.Decline(); fluent_ = false; }
+    bool Fluent() const { return fluent_; }
+    bool ReducePreview() const { return reducePreview_; }
+    const char* Reason() const { return reason_; }
+    MatteEngine Engine() const { return current_; }
+
+    // Quality preference is a ceiling. Manual HD keeps HD through ordinary
+    // lateness; a failed or persistently unusable model can still fall back.
+    void Configure(bool ai, int preference, bool rvm, bool manualFluent) {
+        if (ai == ai_ && preference == preference_ && rvm == rvm_ && manualFluent == manual_) return;
+        ai_ = ai;
+        preference_ = preference;
+        rvm_ = rvm;
+        manual_ = manualFluent;
+        const bool fast = !ai || !rvm || preference == 3 || (manualFluent && preference == 0);
+        ceiling_ = fast ? MatteEngine::FastMediaPipe : preference == 2 ? MatteEngine::RvmBalanced
+                                                                        : MatteEngine::RvmHairHd;
+        current_ = !fast && preference == 0 ? MatteEngine::RvmBalanced : ceiling_;
+        cooldown_ = 0;
+        retrySeconds_ = 25;
+        ResetWindow();
+    }
+
+    // A worker slower than the entire reuse budget will alternate between
+    // foreground and background. Intervene before the next one-second report.
+    void CheckDeadline(MatteEngine active, double inferenceMs, double periodMs,
+                       bool expired, int failures) {
+        if (!ai_ || active != current_ || active == MatteEngine::FastMediaPipe) return;
+        if (failures >= 3 || (inferenceMs > periodMs &&
+            (inferenceMs >= 180 || (expired && inferenceMs >= 120)))) {
+            reason_ = failures >= 3 ? "model-error" : "matte-deadline";
+            StepDown(true);
+        }
+    }
+
+    void Observe(const PerformanceWindow& w) {
+        if (w.seconds < 0.9 || w.seconds > 1.6 || w.input <= 0 || w.target <= 0) {
+            ResetWindow();
+            reason_ = "interrupted";
+            return;
+        }
+        const double supply = std::min(w.input, double(w.target));
+        const double budget = 1000.0 / supply;
+        const bool render = w.processed < .90*supply && w.chainMs > .85*budget;
+        const bool output = w.pushing && w.fresh < .90*w.processed && w.convertMs > .50*budget;
+        const bool missing = w.masks > 0 && w.missing > .15*w.masks;
+        const bool behind = w.masks > 0 && w.busy > .20*w.masks;
+        const bool failed = ai_ && w.failures >= 3;
+        const bool matte = ai_ && (failed || missing || behind || w.inferenceMs > 1.05*budget);
+        reason_ = failed ? "model-error" : matte ? "matte" : render ? "render" : output ? "output" :
+                  w.input < .80*w.target ? "source" : "ok";
+
+        // Cut preview work first. Keep the sender and manual controls independent.
+        renderSlow_ = render || output ? renderSlow_+1 : 0;
+        if (renderSlow_ >= 3) reducePreview_ = true;
+        const bool spare = !render && !output && w.processed >= .95*supply &&
+                           w.chainMs < .72*budget && w.chainP95 < budget;
+        renderHealthy_ = spare ? renderHealthy_+1 : 0;
+        if (renderHealthy_ >= 20) {
+            if (fluent_) { fluent_ = false; guard_.Reset(); }
+            else reducePreview_ = false;
+            renderHealthy_ = 0;
+        }
+        if (!manual_ && !fluent_ && guard_.Observe(w.pushing, w.reducible, w.seconds,
+                w.target, w.input, w.processed, w.fresh, w.chainMs)) fluent_ = true;
+
+        if (!ai_) return;
+        if (cooldown_ > 0) --cooldown_;
+        const bool automatic = preference_ == 0;
+        const bool severe = missing || w.inferenceMs >= 145.0 ||
+                            (render && behind && w.processed < .80*supply);
+        const bool pressure = automatic ? matte : severe;
+        slow_ = pressure ? slow_+1 : 0;
+        // Empty windows, under-supplied cameras and startup spikes cannot trigger promotion.
+        const bool canTry = spare && !matte && w.input >= .85*w.target && w.inferenceMs > 0 &&
+                            w.inferenceMs < (automatic ? .52 : .85)*budget && w.masks > 0;
+        healthy_ = canTry ? healthy_+1 : 0;
+        if (current_ != MatteEngine::FastMediaPipe && (failed || slow_ >= (automatic ? 3 : 5))) {
+            StepDown(failed);
+        } else if (current_ != ceiling_ && cooldown_ == 0 && healthy_ >= 25) {
+            current_ = current_ == MatteEngine::FastMediaPipe ? MatteEngine::RvmBalanced
+                                                              : MatteEngine::RvmHairHd;
+            slow_ = healthy_ = 0;
+        }
+    }
+
+private:
+    void StepDown(bool emergency) {
+        current_ = emergency || current_ == MatteEngine::RvmBalanced ? MatteEngine::FastMediaPipe
+                                                                    : MatteEngine::RvmBalanced;
+        cooldown_ = retrySeconds_;
+        retrySeconds_ = std::min(300, 2*retrySeconds_);
+        slow_ = healthy_ = 0;
+    }
+    AutoFluentGuard guard_;
+    bool ai_ = false, manual_ = false, rvm_ = false, fluent_ = false, reducePreview_ = false;
+    int preference_ = -1, slow_ = 0, healthy_ = 0, cooldown_ = 0, retrySeconds_ = 25;
+    int renderSlow_ = 0, renderHealthy_ = 0;
+    MatteEngine current_ = MatteEngine::FastMediaPipe, ceiling_ = MatteEngine::FastMediaPipe;
+    const char* reason_ = "warmup";
+};
+
+// An inference may span several video frames. Bound reuse by both source lag
+// and wall age; do not keep a stale silhouette across a cut in an OBS feed.
+class MatteContinuity {
+public:
+    enum class State { Exact, Reused, Missing, Expired, Rejected };
+    void Reset() { *this = {}; }
+
+    bool Cut(const Frame& frame, uint64_t seq) {
+        int changed = 0;
+        for (int y = 0; y < 9; ++y) {
+            const auto* row = frame.data.data() + size_t((2*y+1)*frame.height/18)*frame.stride;
+            for (int x = 0; x < 16; ++x) {
+                const auto* p = row + size_t((2*x+1)*frame.width/32)*4;
+                auto& prev = samples_[16*y+x];
+                const int luma = (p[0]+2*p[1]+p[2])/4;
+                changed += std::abs(luma-prev) > 45;
+                prev = uint8_t(luma);
+            }
+        }
+        const bool cut = primed_ && changed > 80;
+        primed_ = true;
+        if (cut) {
+            minimumSeq_ = seq;
+            anchors_ = {};
+        }
+        return cut;
+    }
+
+    // Only move the head region of a late mask. Use the original inference
+    // anchor every time, never accumulate offsets or drag the shoulders along.
+    bool FollowHead(PortraitMask& m, const FaceLandmarks& lm, uint64_t seq) {
+        if (!lm.valid || lm.held || lm.seq != seq || lm.weight < .65f ||
+            lm.boxW <= .04f || lm.boxH <= .04f) return false;
+        const Anchor head{seq, lm.boxX+lm.boxW*.5f, lm.boxY+lm.boxH*.5f, lm.boxW, lm.boxH};
+        anchors_[seq % anchors_.size()] = head;
+        if (!m.valid || !m.rawSpace || !m.seq || m.seq >= seq || m.width < 2 || m.height < 2 ||
+            m.rgba.size() != size_t(m.width)*m.height*4) return false;
+        const auto& old = anchors_[m.seq % anchors_.size()];
+        if (old.seq != m.seq || std::fabs(head.w-old.w) > old.w*.25f ||
+            std::fabs(head.h-old.h) > old.h*.25f) return false;
+        const float dx = (head.x-old.x)*m.fitW*m.width;
+        const float dy = (head.y-old.y)*m.fitH*m.height;
+        if ((std::fabs(dx)<.25f && std::fabs(dy)<.25f) || std::abs(dx) > old.w*m.fitW*m.width*.65f ||
+            std::abs(dy) > old.h*m.fitH*m.height*.55f) return false;
+        const float cx = (m.fitX0+head.x*m.fitW)*m.width;
+        const float cy = (m.fitY0+head.y*m.fitH)*m.height;
+        const float w = head.w*m.fitW*m.width, h = head.h*m.fitH*m.height;
+        if (w < 4 || h < 4) return false;
+        // Feather the displacement to zero beyond the head and below the chin.
+        // Copy in reverse motion order to avoid another full-size scratch mask.
+        const int x0 = std::max(0, int(cx-1.6f*w)), x1 = std::min(m.width, int(cx+1.6f*w)+1);
+        const int y0 = std::max(0, int(cy-1.8f*h)), y1 = std::min(m.height, int(cy+h)+1);
+        for (int j=y0; j<y1; ++j) {
+            const int y = dy > 0 ? y1-1-(j-y0) : j;
+            const float v = (y+.5f-cy)/h;
+            const float vertical = std::clamp(std::min((v+1.8f)*1.6f, (1-v)*1.8f),0.f,1.f);
+            for (int i=x0; i<x1; ++i) {
+                const int x = dx > 0 ? x1-1-(i-x0) : i;
+                const float k = vertical*std::clamp((1.6f-std::fabs(x+.5f-cx)/w)*1.5f,0.f,1.f);
+                // Sub-texel interpolation: integer steps would jump ~4px at 1080p HD.
+                const float sx = x-k*dx, sy = y-k*dy;
+                auto* dst = m.rgba.data()+(size_t(y)*m.width+x)*4;
+                uint8_t a = 0;
+                if (sx>=0 && sx<=m.width-1 && sy>=0 && sy<=m.height-1) {
+                    const int ix = int(sx), iy = int(sy);
+                    const auto* top = m.rgba.data()+(size_t(iy)*m.width+ix)*4;
+                    const auto* bottom = iy+1<m.height ? top+m.width*4 : top;
+                    const int right = ix+1<m.width ? 4 : 0;
+                    const float u = sx-ix, v = sy-iy;
+                    const float l = top[0]+u*(top[right]-top[0]);
+                    const float r = bottom[0]+u*(bottom[right]-bottom[0]);
+                    a = uint8_t(l+v*(r-l)+.5f);
+                }
+                dst[0]=dst[1]=dst[2]=a;
+            }
+        }
+        return true;
+    }
+
+    State Check(const PortraitMask& mask, uint64_t seq, double sourceMs, double now,
+                MatteEngine engine, double inferenceMs, double periodMs, bool protect) const {
+        if (!mask.valid) return State::Missing;
+        if (mask.seq > seq || mask.seq < minimumSeq_ || mask.engine != engine ||
+            !std::isfinite(mask.sourceMs) || mask.sourceMs > sourceMs || mask.sourceMs > now)
+            return State::Rejected;
+        const double limit = protect ? 120.0 : std::clamp(2*inferenceMs + 1.5*periodMs, 120.0, 250.0);
+        if (sourceMs-mask.sourceMs > limit || now-mask.sourceMs >= (protect ? 120.0 : 450.0))
+            return State::Expired;
+        return mask.seq == seq ? State::Exact : State::Reused;
+    }
+private:
+    struct Anchor { uint64_t seq; float x, y, w, h; };
+    std::array<Anchor, 32> anchors_{};
+    std::array<uint8_t, 16*9> samples_{};
+    uint64_t minimumSeq_ = 0;
+    bool primed_ = false;
+};

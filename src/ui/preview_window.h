@@ -40,7 +40,6 @@ struct UiState {
     bool saveRequested = false;   // "保存为默认配置"
     bool nativePropsRequested = false;  // "画面调整…" -> open the driver property sheet
     bool fluentMode = false;         // Persisted manual preference only.
-    bool autoFluentActive = false;   // Session only; Pump clears it on manual return to standard.
     bool portraitOutput = false;  // Global final-output 90° CCW rotation, independent of scene crop.
     bool pushEnabled = true;
     bool pushConnected = false;
@@ -59,12 +58,8 @@ struct UiState {
     int frameSubTab = 0;     // 画面构图
     int faceTrackState = 0;  // 0=未加载 1=加载中 2=就绪(已检测到人脸) 3=就绪(未检测到) 4=失败
     int segState = 0;        // 0=未加载 1=加载中 2=已就绪 3=失败 (AI 前景抠图)
-    bool hasRvmModel = false;    // models/rvm_mobilenetv3_fp32.onnx available on disk
-    float segAvgMs = 0.0f;       // smoothed AI matting inference ms
-    int aiMatteQuality = 0;      // 0=自动 1=高清(448x252) 2=均衡(320x180) 3=极速(256x144)
-    int segActiveTier = 1;       // live active MatteEngine: 0=Fast, 1=RvmHd, 2=RvmBalanced
+    int aiMatteQuality = 0;      // User preference: 0=自动 1=高清 2=均衡 3=极速
     bool chromaProtectActive = false;     // A valid person mask is actually applied to the key.
-    bool chromaProtectThrottled = false;  // Auto load reduction slows mask refresh.
     ExpressionLiveState liveExpr;
     std::vector<StickerEntry> stickers;
     bool stickerRefreshRequested = false;

@@ -1416,8 +1416,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         }
     }
 
-    const char* fluentHint = "手动流畅模式暂停绿/蓝幕 AI 人像保护；自动降载只降低已开启的保护刷新率。\n"
-                             "两种模式都保留 AI 前景抠图、塑形和美妆。";
+    const char* fluentHint = "开启后保留前景抠图、塑形和美妆，暂停绿/蓝幕人像保护。";
     // ---- top bar -------------------------------------------------------
     {
         const float ty = (topH - 20.0f * S) * 0.5f;
@@ -1458,29 +1457,19 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         dl->AddCircleFilled(ImVec2(pMin.x + 13.0f * S, (pMin.y + pMax.y) * 0.5f), 3.5f * S, dotCol);
         drawLeftMid(dl, fontBody_, 13.0f * S, pMin.x + 22.0f * S, pMin, pMax, txtCol, pill);
 
-        if (ui.fluentMode || ui.autoFluentActive) {
-            const bool automatic = ui.autoFluentActive && !ui.fluentMode;
-            const char* label = automatic ? "自动降载 · 不关闭绿/蓝幕保护 · 切回标准"
-                                          : "手动流畅 · 绿/蓝幕保护暂停";
-            if (automatic && ui.params.chromaEnabled && ui.params.chromaKeyMode == 1 &&
-                !ui.params.muteChroma && hasPreview) {
-                if (!ui.params.chromaProtectPerson) label = "自动降载 · 保护已手动关闭 · 切回标准";
-                else if (!ui.chromaProtectActive) label = "自动降载 · 保护暂未生效 · 切回标准";
-                else if (ui.chromaProtectThrottled) label = "自动降载 · 人像保护已降频 · 切回标准";
-            }
+        if (ui.fluentMode) {
+            const char* label = "手动流畅 · 绿/蓝幕保护暂停";
             const float available = pMin.x - tagMax.x - 20.0f * S;
             if (measureSize(fontSmall_, 12.0f * S, label).x + 20.0f * S > available)
-                label = automatic ? "自动降载 · 切回标准" : "手动流畅";
+                label = "手动流畅";
             const float width = measureSize(fontSmall_, 12.0f * S, label).x + 20.0f * S;
             if (width <= available) {
                 const ImVec2 mn(tagMax.x + 10.0f * S, pMin.y);
                 const ImVec2 mx(mn.x + width, pMax.y);
                 auto hit = probe("##fluent_status", mn, mx);
-                dl->AddRectFilled(mn, mx, automatic && hit.first ? colAccent : colSelBg, 8.0f * S);
-                if (automatic) dl->AddRect(mn, mx, colSelBorder, 8.0f * S);
+                dl->AddRectFilled(mn, mx, colSelBg, 8.0f * S);
                 drawCentered(dl, fontSmall_, 12.0f * S, mn, mx, colInk, label);
                 if (hit.first) ImGui::SetTooltip("%s", fluentHint);
-                if (automatic && hit.second) ui.autoFluentActive = false;
             }
         }
     }
@@ -3420,14 +3409,14 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             }
 
             if (ui.params.chromaKeyMode == 0) {
-                // Quality / performance tier selector: 自动 | 高清 | 均衡 | 极速
+                // The selected preference is independent of the live model.
+                const char* qLbls[4] = {"自动", "高清", "均衡", "极速"};
                 {
-                    const char* qLbls[4] = {"自动", "高清", "均衡", "极速"};
                     const char* qTips[4] = {
-                        "智能自动（推荐）：高配电脑跑发丝高清，普通电脑自动降档保 30 帧流畅",
-                        "发丝高清（448×252 RVM）：发丝最精细，适合中高配电脑",
-                        "均衡高清（320×180 RVM）：算力减半，兼顾发丝与流畅度",
-                        "极速流畅（256×144）：速度提升约 6 倍，适合普通家用本/老电脑",
+                        "自动（推荐）：兼顾画质和流畅度",
+                        "高清：优先保留发丝细节",
+                        "均衡：兼顾人物细节和流畅度",
+                        "极速：优先保持画面流畅",
                     };
                     const float qGap = 5.0f * S;
                     const float qW = (cdw - qGap * 3.0f) / 4.0f;
@@ -3454,26 +3443,19 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     cy += qH + 8.0f * S;
                 }
 
-                const bool needRvmNow = (ui.aiMatteQuality == 1 || ui.aiMatteQuality == 2);
-                const bool unavailable = (needRvmNow && !ui.hasRvmModel) || ui.segState == 3;
-                const char* tierName =
-                    ui.segActiveTier == 0 ? "极速流畅"
-                    : (ui.segActiveTier == 2 ? "均衡高清" : "发丝高清");
+                const bool unavailable = ui.segState == 3;
+                const char* tierName = qLbls[std::clamp(ui.aiMatteQuality, 0, 3)];
                 char statusBuf[96];
                 if (!ui.params.chromaEnabled) {
-                    std::snprintf(statusBuf, sizeof(statusBuf), "%s · 无需绿幕",
-                                  ui.aiMatteQuality == 0 ? "智能保帧" : tierName);
+                    std::snprintf(statusBuf, sizeof(statusBuf), "%s · 无需绿幕", tierName);
                 } else if (unavailable) {
-                    std::snprintf(statusBuf, sizeof(statusBuf), "AI 抠图不可用，暂时显示原画");
+                    std::snprintf(statusBuf, sizeof(statusBuf), "正在恢复抠图，暂时只显示背景");
                 } else if (ui.params.muteChroma) {
                     std::snprintf(statusBuf, sizeof(statusBuf), "%s · 图层已隐藏", tierName);
                 } else if (!hasPreview) {
                     std::snprintf(statusBuf, sizeof(statusBuf), "%s · 等待摄像头画面", tierName);
                 } else if (ui.segState == 2) {
-                    if (ui.aiMatteQuality == 0)
-                        std::snprintf(statusBuf, sizeof(statusBuf), "智能保帧 · 当前：%s", tierName);
-                    else
-                        std::snprintf(statusBuf, sizeof(statusBuf), "%s · 自动识别人物", tierName);
+                    std::snprintf(statusBuf, sizeof(statusBuf), "%s · 自动识别人物", tierName);
                 } else {
                     std::snprintf(statusBuf, sizeof(statusBuf), "%s · 加载中…", tierName);
                 }
@@ -3595,8 +3577,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     const char* status = "开启抠图并显示画面后生效";
                     if (paused) status = "手动流畅模式 · 仅用 GPU 抠图";
                     else if (!on) status = "已关闭保护 · 仅用 GPU 抠图";
-                    else if (active) status = ui.chromaProtectThrottled ? "自动降载 · 人像保护已降频"
-                                                                        : "AI 人像保护已生效";
+                    else if (active) status = "AI 人像保护已生效";
                     else if (running) status = ui.segState == 3 ? "AI 模型不可用 · 暂用纯 GPU"
                                                                  : "等待人像保护生效 · 暂用纯 GPU";
                     const bool warn = !on || (running && !active);
@@ -4006,22 +3987,19 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             {
                 const ImVec2 mn(cdx, cy), mx(cdx + cdw, cy + 86.0f * S);
                 auto hit = cprobe("##fluent_mode", mn, mx);
-                if (hit.second) {
-                    if (ui.autoFluentActive) ui.autoFluentActive = false;
-                    else ui.fluentMode = !ui.fluentMode;
-                }
-                const bool on = ui.fluentMode || ui.autoFluentActive;
+                if (hit.second) ui.fluentMode = !ui.fluentMode;
+                const bool on = ui.fluentMode;
                 cdl->AddRectFilled(mn, mx, on ? colSelBg : colWhite, 8.0f * S);
                 cdl->AddRect(mn, mx, on ? colSelBorder : (hit.first ? colInkDim : colLine), 8.0f * S);
                 cdl->AddText(fontBody_, 13.0f * S, ImVec2(mn.x + 11*S, mn.y + 8*S), colInk,
-                             ui.autoFluentActive ? "自动降载中 · 点击切回标准" : "流畅模式");
+                             "流畅模式");
                 drawSwitch(ImVec2(mx.x, mn.y + 17*S), on, false);
                 cdl->AddText(fontSmall_, 11.0f * S, ImVec2(mn.x + 11*S, mn.y + 30*S), colInkDim,
-                             "手动开启：GPU 磨皮，暂停绿/蓝幕保护");
+                             "开启后优先保持画面流畅");
                 cdl->AddText(fontSmall_, 11.0f * S, ImVec2(mn.x + 11*S, mn.y + 47*S), colInkDim,
-                             "自动降载：已开启的保护仅降低刷新率");
+                             "保留前景抠图、塑形和美妆");
                 cdl->AddText(fontSmall_, 11.0f * S, ImVec2(mn.x + 11*S, mn.y + 64*S), colInkDim,
-                             "两种模式都保留 AI 前景抠图");
+                             "暂停绿/蓝幕人像保护");
                 if (hit.first) ImGui::SetTooltip("%s", fluentHint);
                 cy += 94.0f * S;
             }

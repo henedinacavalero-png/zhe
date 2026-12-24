@@ -65,8 +65,37 @@ add_executable(beauty_vcam
   src/app.manifest
   ${IMGUI_SOURCES})
 
+# Check HEAD on every build, including incremental builds, detached HEADs and
+# worktrees. Only touch the generated header when the revision actually changes.
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/build_revision.cmake" CONTENT [=[
+  set(revision unknown)
+  if(EXISTS "${source_dir}/.git")
+    execute_process(COMMAND git -C "${source_dir}" rev-parse --verify --short=12 HEAD
+                    OUTPUT_VARIABLE sha OUTPUT_STRIP_TRAILING_WHITESPACE
+                    RESULT_VARIABLE result ERROR_QUIET TIMEOUT 5)
+    if(result STREQUAL "0" AND sha MATCHES "^[0-9a-f]+$")
+      set(revision "${sha}")
+    endif()
+  endif()
+  set(header "${CMAKE_CURRENT_LIST_DIR}/beauty_build_revision.h")
+  set(content "#define BEAUTY_BUILD_REVISION \"${revision}\"\n")
+  if(EXISTS "${header}")
+    file(READ "${header}" previous)
+  endif()
+  if(NOT content STREQUAL previous)
+    file(WRITE "${header}" "${content}")
+  endif()
+]=])
+add_custom_target(beauty_build_revision
+  COMMAND "${CMAKE_COMMAND}" "-Dsource_dir=${CMAKE_CURRENT_SOURCE_DIR}"
+          -P "${CMAKE_CURRENT_BINARY_DIR}/build_revision.cmake"
+  BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/beauty_build_revision.h"
+  VERBATIM)
+add_dependencies(beauty_vcam beauty_build_revision)
+
 target_include_directories(beauty_vcam PRIVATE
   src
+  "${CMAKE_CURRENT_BINARY_DIR}"
   "${GP_SRC}/include"
   "${GP_SRC}/src"
   "${GP_SRC}/third_party"
@@ -94,7 +123,7 @@ target_link_libraries(beauty_vcam PRIVATE
   "${CMAKE_SOURCE_DIR}/build/softcam/lib/x64/softcam.lib"
   "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/lib/onnxruntime.lib"
   d3d11 dxgi d3dcompiler quartz strmiids
-  mfplat mfreadwrite mfuuid mf psapi strmiids
+  mfplat mfreadwrite mfuuid mf psapi strmiids version
   ole32 oleaut32 shlwapi user32 gdi32 comdlg32 windowscodecs delayimp dbghelp imm32)
 
 # runtime assets: gpupixel.dll, softcam.dll and the res/ lookup textures

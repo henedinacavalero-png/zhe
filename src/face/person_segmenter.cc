@@ -14,7 +14,9 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <limits>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -406,18 +408,20 @@ struct PersonSegmenter::Impl {
     // auto-unloaded when switched to FastMediaPipe or matting disabled)
     std::unique_ptr<Ort::Session> rvmSess;
     bool rvmAvailableOnDisk = false;
-    bool rvmLoadFailed = false;
     std::vector<float> rvmRec[4];
     std::vector<int64_t> rvmRecShape[4];
     int lastRvmW = 0, lastRvmH = 0;
 
     std::atomic<int> requestedEngine{0};  // 0 = FastMediaPipe, 1 = RvmHairHd, 2 = RvmBalanced
     std::atomic<float> recentMs{0.0f};
+    std::atomic<int> consecutiveFailures{0};  // writes serialized by mu
+    std::atomic<int> probeMinimumMs{0};
 
     // One lock orders reset, enqueue and publication, never inference or scaling.
     std::mutex mu;
     std::condition_variable cv;
     uint64_t generation = 1;
+    double retryAfterMs = 0;
     int sourceW = 0, sourceH = 0;
     std::vector<float> pendingInput;
     std::vector<float> submitScratch;  // reusable caller-side staging buffer (zero per-frame alloc)
@@ -438,6 +442,8 @@ struct PersonSegmenter::Impl {
         latest = {};
         sourceW = sourceH = 0;
         recentMs.store(0.0f);
+        consecutiveFailures.store(0);
+        retryAfterMs = 0;
         cv.notify_all();
     }
 
@@ -483,29 +489,19 @@ struct PersonSegmenter::Impl {
         }
     }
 
-    bool EnsureRvmLoaded() {
-        if (rvmSess) return true;
-        if (rvmLoadFailed || !rvmAvailableOnDisk || !ortState || !ortState->env) return false;
-        const std::string path = modelDir + "\\rvm_mobilenetv3_fp32.onnx";
-        const std::wstring wpath = NarrowPathToWide(path);
-        try {
-            unsigned hw = std::thread::hardware_concurrency();
-            if (hw == 0) hw = 4;
-            const int rvmThreads = (hw >= 12) ? 4 : ((hw >= 8) ? 3 : 2);
-            Ort::SessionOptions opt;
-            ort_shared::ConfigureSessionOptions(*ortState, opt, /*useSharedArena=*/true, rvmThreads);
-            rvmSess = std::make_unique<Ort::Session>(*ortState->env, wpath.c_str(), opt);
-            ResetRvmRecurrent();
-            Logf("[SEG] RVM HD Hair model ready (%dx%d, downsample=%.2f, global_threads=%d)",
-                 kRvmWidth, kRvmHeight, kRvmDownsampleRatio,
-                 ortState->hasGlobalPool ? ortState->globalThreads : rvmThreads);
-            return true;
-        } catch (const std::exception& e) {
-            Logf("[SEG] failed to load RVM HD model: %s", e.what());
-            rvmLoadFailed = true;
-            rvmSess.reset();
-            return false;
-        }
+    // Load errors use the same generation check and bounded retry as Run errors.
+    void EnsureRvmLoaded() {
+        if (rvmSess) return;
+        const auto path = NarrowPathToWide(modelDir + "\\rvm_mobilenetv3_fp32.onnx");
+        unsigned hw = std::thread::hardware_concurrency();
+        if (hw == 0) hw = 4;
+        const int rvmThreads = (hw >= 12) ? 4 : ((hw >= 8) ? 3 : 2);
+        Ort::SessionOptions opt;
+        ort_shared::ConfigureSessionOptions(*ortState, opt, /*useSharedArena=*/true, rvmThreads);
+        rvmSess = std::make_unique<Ort::Session>(*ortState->env, path.c_str(), opt);
+        Logf("[SEG] RVM model ready (downsample=%.2f, global_threads=%d)",
+             kRvmDownsampleRatio,
+             ortState->hasGlobalPool ? ortState->globalThreads : rvmThreads);
     }
 
     void RunLoop() {
@@ -518,7 +514,6 @@ struct PersonSegmenter::Impl {
         std::vector<uint8_t> rgbaOut;
         uint64_t historyGeneration = 0;
         uint64_t runCounter = 0;
-        bool loggedErr = false;
 
         const char* fastInNames[1] = {fastInName.c_str()};
         const char* fastOutNames[1] = {fastOutName.c_str()};
@@ -609,10 +604,6 @@ struct PersonSegmenter::Impl {
                 continue;
             }
 
-            if (epoch != historyGeneration) {
-                emaPrimed = false;
-                ResetRvmRecurrent();
-            }
             const bool wantsRvm = IsRvmEngine(engine);
             if (!wantsRvm && rvmSess) {
                 // Switching down to FastMediaPipe: immediately release RVM model & recurrent tensors.
@@ -621,26 +612,27 @@ struct PersonSegmenter::Impl {
             }
             const int w = wantsRvm ? RvmWidthFor(engine) : fastW;
             const int h = wantsRvm ? RvmHeightFor(engine) : fastH;
-            if (wantsRvm && lastRvmW > 0 && (w < lastRvmW || h < lastRvmH)) {
-                // Stepping down RVM HD (448x252) -> Balanced (320x180): shrink arena on this run.
-                ResetRvmRecurrent(true);
-                doShrink = true;
-            }
-            const bool useRvm = wantsRvm && EnsureRvmLoaded();
-            if (useRvm) {
-                lastRvmW = w;
-                lastRvmH = h;
-            }
+            const bool downsize = wantsRvm && (w < lastRvmW || h < lastRvmH);
+            if (downsize) doShrink = true;
             ++runCounter;
             if (runCounter == 2u || (runCounter % 60u) == 0u) doShrink = true;
             const Ort::RunOptions& runOpts = doShrink ? shrinkRunOpts : normalRunOpts;
 
-            const double t0 = NowMs();
+            double t0 = NowMs(), dt = 0;
             bool ok = false;
             double fgRatio = 0.0;
-
+            std::string error;
+            const char* stage = "inference";
             try {
-                if (useRvm) {
+                if (epoch != historyGeneration) emaPrimed = false;
+                if (wantsRvm) {
+                    stage = "load";
+                    EnsureRvmLoaded();
+                    stage = "inference";
+                    if (epoch != historyGeneration || downsize) ResetRvmRecurrent(downsize);
+                    lastRvmW = w;
+                    lastRvmH = h;
+                    t0 = NowMs();  // exclude lazy loading from auto-tier timings
                     const std::vector<int64_t> srcDims = {1, 3, h, w};
                     std::vector<Ort::Value> ins;
                     ins.reserve(6);
@@ -654,35 +646,44 @@ struct PersonSegmenter::Impl {
                     ins.push_back(Ort::Value::CreateTensor<float>(mem, &dsVal, 1, dsDims, 1));
 
                     auto outs = rvmSess->Run(runOpts, rvmInNames, ins.data(), 6, rvmOutNames, 6);
+                    if (outs.size() != 6) throw std::runtime_error("missing RVM output");
 
-                    // Save recurrent states r1o..r4o -> r1..r4 for the next frame.
+                    // Never carry a bad recurrent tensor into an otherwise valid next frame.
                     for (int r = 0; r < 4; ++r) {
                         const auto& rInfo = outs[2 + r].GetTensorTypeAndShapeInfo();
                         rvmRecShape[r] = rInfo.GetShape();
                         const size_t cnt = rInfo.GetElementCount();
+                        if (rInfo.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+                            rvmRecShape[r].size() != 4 || rvmRecShape[r][0] != 1 || !cnt)
+                            throw std::runtime_error("invalid RVM recurrence");
                         const float* rPtr = outs[2 + r].GetTensorData<float>();
-                        if (rPtr && cnt > 0) {
-                            rvmRec[r].assign(rPtr, rPtr + cnt);
-                        }
+                        if (!rPtr || !std::all_of(rPtr, rPtr + cnt, [](float f) { return std::isfinite(f); }))
+                            throw std::runtime_error("invalid RVM recurrent values");
+                        rvmRec[r].assign(rPtr, rPtr + cnt);
                     }
 
                     const auto& phaInfo = outs[1].GetTensorTypeAndShapeInfo();
                     const size_t pixCount = (size_t)w * h;
+                    const auto shape = phaInfo.GetShape();
+                    if (phaInfo.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+                        shape.size() != 4 || shape[0] != 1 || shape[1] != 1 ||
+                        shape[2] != h || shape[3] != w)
+                        throw std::runtime_error("invalid RVM alpha tensor");
                     const float* pha = outs[1].GetTensorData<float>();
-                    if (pha && phaInfo.GetElementCount() == pixCount) {
-                        rawMask.resize(pixCount);
-                        double fgAccum = 0.0;
-                        for (size_t i = 0; i < pixCount; ++i) {
-                            float a = pha[i];
-                            if (a < 0.0f) a = 0.0f;
-                            if (a > 1.0f) a = 1.0f;
-                            rawMask[i] = a;
-                            fgAccum += a;
-                        }
-                        fgRatio = fgAccum / (double)pixCount;
-                        ok = true;
+                    if (!pha) throw std::runtime_error("empty RVM alpha");
+                    rawMask.resize(pixCount);
+                    double fgAccum = 0.0;
+                    for (size_t i = 0; i < pixCount; ++i) {
+                        float a = pha[i];
+                        if (!std::isfinite(a)) throw std::runtime_error("nonfinite RVM alpha");
+                        if (a < 0.0f) a = 0.0f;
+                        if (a > 1.0f) a = 1.0f;
+                        rawMask[i] = a;
+                        fgAccum += a;
                     }
-                } else if (!wantsRvm && fastSess) {
+                    fgRatio = fgAccum / (double)pixCount;
+                    ok = true;
+                } else if (fastSess) {
                     float* tensorPtr = localIn.data();
                     const std::vector<int64_t>* dimsPtr = &fastNchwDims;
                     if (!fastInputNchw) {
@@ -705,7 +706,10 @@ struct PersonSegmenter::Impl {
                         dimsPtr->size());
                     auto outs = fastSess->Run(runOpts, fastInNames, &inTensor, 1, fastOutNames, 1);
 
+                    if (outs.empty()) throw std::runtime_error("missing MediaPipe output");
                     const auto& info = outs[0].GetTensorTypeAndShapeInfo();
+                    if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+                        throw std::runtime_error("invalid MediaPipe alpha type");
                     const size_t total = info.GetElementCount();
                     const float* raw = outs[0].GetTensorData<float>();
                     const size_t pixCount = (size_t)fastW * fastH;
@@ -719,6 +723,7 @@ struct PersonSegmenter::Impl {
                         double fgAccum = 0.0;
                         for (size_t i = 0; i < pixCount; ++i) {
                             float a = twoCh ? raw[i * 2 + 1] : raw[i];
+                            if (!std::isfinite(a)) throw std::runtime_error("nonfinite MediaPipe alpha");
                             if (a < 0.0f) a = 0.0f;
                             if (a > 1.0f) a = 1.0f;
 
@@ -738,18 +743,14 @@ struct PersonSegmenter::Impl {
                         ok = true;
                     }
                 }
-            } catch (const std::exception& e) {
-                if (!loggedErr) {
-                    loggedErr = true;
-                    Logf("[SEG] inference error: %s", e.what());
+                if (!ok || !std::isfinite(fgRatio)) throw std::runtime_error("invalid mask output");
+                const int probeMs = probeMinimumMs.load();
+                if (probeMs > 0) {
+                    const double remaining = probeMs - (NowMs() - t0);
+                    if (remaining > 0) std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(remaining));
                 }
-            }
+                dt = NowMs() - t0;
 
-            const double dt = NowMs() - t0;
-            ok = ok && std::isfinite(fgRatio);
-            historyGeneration = ok ? epoch : 0;  // discard partially written recurrence on error
-
-            if (ok) {
                 // Publish the RAW-space matte. Warping it onto the canvas happens
                 // in the render loop with the CURRENT frame transform, otherwise
                 // the matte would trail the picture by one frame while dragging.
@@ -760,8 +761,16 @@ struct PersonSegmenter::Impl {
                     uint8_t* p = rgbaOut.data() + i * 4;
                     p[0] = p[1] = p[2] = q;
                 }
+            } catch (const std::exception& e) {
+                ok = false;
+                error = e.what();
+            } catch (...) {
+                ok = false;
+                error = "unknown exception";
             }
+            historyGeneration = ok ? epoch : 0;  // discard partially written recurrence on error
 
+            int failures = 0, retryMs = 0;
             {
                 std::lock_guard<std::mutex> lk(mu);
                 if (!stop && generation == epoch) {
@@ -773,7 +782,17 @@ struct PersonSegmenter::Impl {
                     latest.sourceMs = sourceMs;
                     latest.generation = epoch;
                     latest.engine = engine;
-                    if (ok) {
+                    failures = consecutiveFailures.load();
+                    if (!ok) {
+                        if (failures < std::numeric_limits<int>::max()) ++failures;
+                        retryMs = 250 << std::min(failures - 1, 4);
+                        retryAfterMs = NowMs() + retryMs;
+                        // Discard a frame queued during Run; only retry on a fresh input.
+                        hasPending = false;
+                        consecutiveFailures.store(failures);
+                    } else {
+                        retryAfterMs = 0;
+                        if (failures) consecutiveFailures.store(0);
                         latest.width = w;
                         latest.height = h;
                         latest.rgba.swap(rgbaOut);
@@ -794,6 +813,12 @@ struct PersonSegmenter::Impl {
                 busy = false;
             }
             cv.notify_all();
+            if (failures && ok) {
+                Logf("[SEG] engine=%d recovered after %d failures", (int)engine, failures);
+            } else if (failures && (failures <= 5 || failures % 15 == 0)) {
+                Logf("[SEG] engine=%d %s failed (%d consecutive, retry in %d ms): %s",
+                     (int)engine, stage, failures, retryMs, error.c_str());
+            }
         }
     }
 };
@@ -815,7 +840,6 @@ bool PersonSegmenter::Init(const std::string& modelDir, std::string& err) {
     impl->modelDir = modelDir;
     const std::wstring wRvmPath = NarrowPathToWide(modelDir + "\\rvm_mobilenetv3_fp32.onnx");
     impl->rvmAvailableOnDisk = (GetFileAttributesW(wRvmPath.c_str()) != INVALID_FILE_ATTRIBUTES);
-    impl->ResetRvmRecurrent();
 
     try {
         impl->ortState = ort_shared::Acquire(err);
@@ -896,9 +920,9 @@ void PersonSegmenter::SetEngine(MatteEngine engine) {
 
 void PersonSegmenter::ReleaseHeavyResources() {
     if (!impl_) return;
-    std::vector<float>().swap(impl_->submitScratch);
     std::lock_guard<std::mutex> lk(impl_->mu);
     if (impl_->stop) return;
+    std::vector<float>().swap(impl_->submitScratch);
     impl_->ResetLocked();
     impl_->unloadRvmRequested = true;
     impl_->cv.notify_all();
@@ -919,37 +943,45 @@ float PersonSegmenter::RecentMs() const {
     return impl_ ? impl_->recentMs.load() : 0.0f;
 }
 
+int PersonSegmenter::ConsecutiveFailures() const {
+    return impl_ ? impl_->consecutiveFailures.load() : 0;
+}
+
 void PersonSegmenter::ResetTemporal() {
     if (!impl_) return;
     std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->ResetLocked();
 }
 
-void PersonSegmenter::Submit(const uint8_t* bgra, int width, int height, int stride, uint64_t seq,
+bool PersonSegmenter::Submit(const uint8_t* bgra, int width, int height, int stride, uint64_t seq,
                              const TransformParams& xf, double sourceMs) {
-    if (!impl_ || !bgra || width <= 0 || height <= 0 || stride / 4 < width) return;
+    if (!impl_ || !bgra || width <= 0 || height <= 0 || stride / 4 < width) return false;
     if (sourceMs == 0) sourceMs = NowMs();
-    if (!std::isfinite(sourceMs)) return;
+    if (!std::isfinite(sourceMs)) return false;
     uint64_t epoch;
     MatteEngine eng;
     bool rvm;
+    std::vector<float> scratch;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
-        if (impl_->stop) return;
+        if (impl_->stop) return false;
         if (impl_->sourceW && (width != impl_->sourceW || height != impl_->sourceH))
             impl_->ResetLocked();
+        if (impl_->retryAfterMs && NowMs() < impl_->retryAfterMs) return false;
         impl_->sourceW = width;
         impl_->sourceH = height;
         epoch = impl_->generation;
         eng = Engine();
         rvm = IsRvmEngine(eng);
-        if (rvm && !impl_->rvmAvailableOnDisk) return;
+        if (rvm && !impl_->rvmAvailableOnDisk) return false;
+        // Own the buffer while scaling; ReleaseHeavyResources may reset concurrently.
+        scratch.swap(impl_->submitScratch);
     }
     const int dstW = rvm ? RvmWidthFor(eng) : impl_->fastW;
     const int dstH = rvm ? RvmHeightFor(eng) : impl_->fastH;
 
     const FrameFit fit = ComputeFit(width, height, dstW, dstH);
-    SampleRawPlanarRgb(bgra, width, height, stride, fit, dstW, dstH, impl_->submitScratch);
+    SampleRawPlanarRgb(bgra, width, height, stride, fit, dstW, dstH, scratch);
 
     // The transform is applied to the OUTPUT matte (WarpPortraitMaskToCanvas) with
     // the current frame's parameters, never to what the model sees.
@@ -957,14 +989,18 @@ void PersonSegmenter::Submit(const uint8_t* bgra, int width, int height, int str
 
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
-        if (impl_->stop || epoch != impl_->generation) return;
-        impl_->pendingInput.swap(impl_->submitScratch);
+        // An earlier Run may have failed while this frame was being scaled.
+        if (impl_->stop || epoch != impl_->generation ||
+            (impl_->retryAfterMs && NowMs() < impl_->retryAfterMs)) return false;
+        impl_->pendingInput.swap(scratch);
+        impl_->submitScratch.swap(scratch);
         impl_->pendingSeq = seq;
         impl_->pendingSourceMs = sourceMs;
         impl_->pendingFit = fit;
         impl_->hasPending = true;
     }
     impl_->cv.notify_all();
+    return true;
 }
 
 PortraitMask PersonSegmenter::Latest() const {
@@ -988,6 +1024,10 @@ PortraitMask PersonSegmenter::WaitLatest(uint64_t targetSeq, int maxWaitMs, int 
         if (epoch != impl_->generation) return {};
     }
     return impl_->LatestLocked(maxAgeMs);
+}
+
+void PersonSegmenter::SetProbeMinimumMs(int ms) {
+    if (impl_) impl_->probeMinimumMs.store(std::clamp(ms, 0, 500));
 }
 
 void PersonSegmenter::WaitIdle() {

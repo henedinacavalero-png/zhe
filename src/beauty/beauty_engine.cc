@@ -377,15 +377,38 @@ TransformParams BeautyEngine::Framing(const BeautyParams& params) {
 }
 
 bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
-    if (!inited_) {
-        lastError_ = "engine not initialised";
-        return false;
-    }
+    // Establish privacy from user intent, not from which GPU passes happened
+    // to initialise. Never leave Output() pointing at an earlier bypass frame.
+    outputBuffer_ = nullptr;
+    outputWidth_ = outputHeight_ = 0;
     if (!in.Valid()) {
         lastError_ = "invalid input frame";
         return false;
     }
+    lastBackgroundOnly_ = false;
+    const bool requireMatte = params.chromaEnabled && params.chromaKeyMode == 0 &&
+                              !params.bypass && !params.muteChroma;
+    if (!inited_) {
+        lastError_ = "engine not initialised";
+    } else if (ProcessFrame(in, params, requireMatte)) {
+        return true;
+    }
+    if (!requireMatte) return false;
 
+    lastBackgroundOnly_ = true;
+    // No working compositor / upload / readback: generate an opaque frame
+    // independently of every camera texture, old sink and user effect.
+    const auto& bg = GetSolidBgPreset(params.chromaSolidIndex);
+    const uint8_t pixel[] = {uint8_t(std::lround(bg.r * 255)), uint8_t(std::lround(bg.g * 255)),
+                             uint8_t(std::lround(bg.b * 255)), 255};
+    readbackScratch_.resize(size_t(in.width) * in.height * 4);
+    for (size_t i = 0; i < readbackScratch_.size(); i += 4)
+        std::memcpy(readbackScratch_.data() + i, pixel, 4);
+    lastActivePassCount_ = 0;
+    return FinishOutput(readbackScratch_.data(), in.width, in.height, params, Framing(params), {});
+}
+
+bool BeautyEngine::ProcessFrame(Frame& in, const BeautyParams& params, bool requireMatte) {
     // "Hold to compare": every look parameter drops to zero but the frame still
     // travels the same chain, so switching costs nothing and cannot stall.
     float smooth = params.muteSkin ? 0.0f : params.smooth;
@@ -554,11 +577,14 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
     const bool wantChroma = params.chromaEnabled && !params.bypass && !params.muteChroma;
     if (wantChroma || !dynamicBypass_) EnsureChroma();
     const bool chromaActive = chroma_.Ready() && wantChroma;
+    if (requireMatte && (!chromaActive || (needGpuTransformOnly && !transform_.Ready()))) {
+        lastError_ = "AI background compositor unavailable";
+        return false;
+    }
     bool deferMaskUploadOnGl = false;
-    bool deferMaskClearOnGl = false;
     bool purgeGlCache = false;
     if (chroma_.Ready()) {
-        if (chromaActive || !dynamicBypass_) {
+        if (chromaActive || !dynamicBypass_ || reshape_) {
             chroma_.SetImageSize(in.width, in.height);
             // Only load/keep the 1080p background texture (16.6 MB CPU+GPU) when
             // bgMode == 1 (custom image); release it immediately in solid/blur modes.
@@ -576,8 +602,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
                             (size_t)portraitMask_.width * portraitMask_.height * 4;
                     if (!reshape_ && validNewMask && chroma_.HasValidMask() &&
                         chroma_.CanUploadMaskInPlace(portraitMask_)) {
-                        // Fast path: mask stays valid with same dims, so maskReady uniform is
-                        // unchanged; defer glTexSubImage2D into the batched GL render pass!
+                        // Keep the normal path batched; recheck GPU validity before drawing.
                         deferMaskUploadOnGl = true;
                     } else {
                         chroma_.SetPortraitMask(portraitMask_);
@@ -609,7 +634,10 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
             cp.solidIndex = (params.chromaSolidIndex >= 0 && params.chromaSolidIndex < kSolidBgCount)
                                 ? params.chromaSolidIndex
                                 : 0;
-            chroma_.SetParams(cp);
+            if (!chroma_.SetParams(cp) && requireMatte) {
+                lastError_ = "AI background uniforms unavailable";
+                return false;
+            }
         } else if (chromaWasActive_ && !params.bypass) {
             chroma_.ReleasePortraitMask();
             chroma_.ReleaseBackground();
@@ -620,6 +648,12 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         }
         if (!params.bypass) chromaWasActive_ = chromaActive;
     }
+
+    const bool backdropOnly = requireMatte && !chroma_.HasValidMask();
+    lastBackgroundOnly_ = backdropOnly;
+    // The legacy fixed chain cannot remove its face and sticker passes. Without
+    // a matte, let Process supply the independent solid instead of running it.
+    if (backdropOnly && reshape_) return false;
 
     // Dense 16-bit displacement-field face sculpting (40+ YY-grade controls + L/R sub-controls).
     // Syncs the 6 legacy sliders into FaceWarpParams and outputs warped screen-space 468
@@ -964,6 +998,11 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
             convertBgraToRgbaCpu(params.mirror && !transform_.Ready(), ruddyFixed);
         }
         const uint8_t* uploadPtr = useGpuSwizzle ? in.data.data() : rgbaScratch_.data();
+        if (requireMatte) {
+            gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([] {
+                ChromaKeyFilter::GlOkOnGlThread();
+            });
+        }
         auto src = gpupixel::SourceImage::CreateFromBuffer(in.width, in.height, 4, uploadPtr);
         if (!src) {
             lastError_ = "SourceImage::CreateFromBuffer failed";
@@ -990,6 +1029,13 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         out = sink_->GetRgbaBuffer();
         rawW = sink_->GetWidth();
         rawH = sink_->GetHeight();
+        if (requireMatte) {
+            bool ok = false;
+            gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
+                ok = ChromaKeyFilter::GlOkOnGlThread();
+            });
+            if (!ok) return false;
+        }
     } else {
         // Modern zero-loss GPU pipeline:
         // 1. Dynamic inactive-pass bypass: only link filters that actually modify pixels
@@ -1000,18 +1046,20 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         //    SourceImage's permanent 8.3 MB CPU image_bytes_ copy & glTexImage2D churn).
         // 3. Single batched SyncRunWithContext + 2-slot ping-pong FBO + direct glReadPixels.
         const bool inChroma = chroma_.Ready() && (!dynamicBypass_ || chromaActive);
-        const bool inWarp = warp_.Ready() && (!dynamicBypass_ || warp_.IsActive());
-        const bool inFreqSkin = freqSkinActive_ && (!dynamicBypass_ || freqSkin_.IsActive());
+        // A backdrop is not a face. Exclude all downstream effects even when
+        // the diagnostic full-chain mode is on (skin maps contain live detail).
+        const bool inWarp = !backdropOnly && warp_.Ready() && (!dynamicBypass_ || warp_.IsActive());
+        const bool inFreqSkin = !backdropOnly && freqSkinActive_ && (!dynamicBypass_ || freqSkin_.IsActive());
         const bool inBeauty =
-            !freqSkinActive_ && beauty_ &&
+            !backdropOnly && !freqSkinActive_ && beauty_ &&
             (!dynamicBypass_ || smooth > 0.001f || white > 0.001f ||
              (!color_.Ready() && sharpen > 0.001f));
-        const bool inMakeup = makeup_.Ready() && (!dynamicBypass_ || makeup_.IsActive());
-        const bool inColor = color_.Ready() && (!dynamicBypass_ || needColor);
-        const bool inBrightness =
-            brightnessActive_ && brightness_ && (!dynamicBypass_ || std::fabs(brightness) > 0.001f);
-        const bool inAnimFx = animFx_.Ready() && (!dynamicBypass_ || animFx_.IsActive());
-        const bool inOverlay = overlay_.Ready() && (!dynamicBypass_ || needOverlay);
+        const bool inMakeup = !backdropOnly && makeup_.Ready() && (!dynamicBypass_ || makeup_.IsActive());
+        const bool inColor = !backdropOnly && color_.Ready() && (!dynamicBypass_ || needColor);
+        const bool inBrightness = !backdropOnly && brightnessActive_ && brightness_ &&
+                                  (!dynamicBypass_ || std::fabs(brightness) > 0.001f);
+        const bool inAnimFx = !backdropOnly && animFx_.Ready() && (!dynamicBypass_ || animFx_.IsActive());
+        const bool inOverlay = !backdropOnly && overlay_.Ready() && (!dynamicBypass_ || needOverlay);
 
         const bool anyEffectPass = inChroma || inWarp || inFreqSkin || inBeauty || inMakeup ||
                                    inColor || inBrightness || inAnimFx || inOverlay;
@@ -1071,17 +1119,21 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
                 transform_.SetImageSize(in.width, in.height);
                 transform_.SetParams(tp);
             }
-            if (useGpuSwizzle) {
+            if (backdropOnly) {
+                // Slot 0 sets the output size. Never supply camera pixels to it
+                // while the mask is unavailable, even on the first frame.
+                rgbaScratch_.assign(size_t(in.width) * in.height * 4, 0);
+            } else if (useGpuSwizzle) {
                 if (!rgbaScratch_.empty()) std::vector<uint8_t>().swap(rgbaScratch_);
             } else {
                 convertBgraToRgbaCpu(params.mirror && !transform_.Ready(), ruddyFixed);
             }
-            const uint8_t* uploadPtr = useGpuSwizzle ? in.data.data() : rgbaScratch_.data();
+            const uint8_t* uploadPtr = !backdropOnly && useGpuSwizzle ? in.data.data() : rgbaScratch_.data();
 
             const bool needTransform =
                 transform_.Ready() &&
                 (useGpuSwizzle || needGpuTransformOnly || tp.mirror);
-            const bool inTransform = transform_.Ready() && (!dynamicBypass_ || needTransform);
+            const bool inTransform = !backdropOnly && transform_.Ready() && (!dynamicBypass_ || needTransform);
 
             std::vector<std::shared_ptr<gpupixel::Filter>> chain;
             chain.reserve(8);
@@ -1152,10 +1204,12 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
                 if (readbackScratch_.size() != needBytes) readbackScratch_.resize(needBytes);
             }
 
-            bool uploadOk = true;
+            bool uploadOk = false;
+            bool renderOk = false;
             bool readbackOk = false;
             const bool canSharePingPongFb = !beauty_ && !chain.empty();
             gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
+                if (requireMatte && glfast::Ready()) ChromaKeyFilter::GlOkOnGlThread();
                 if (needCreateSrc && glfast::Ready()) {
                     inputSrc_[slot] =
                         glfast::CreateTextureSourceOnGlThread(in.width, in.height, uploadPtr);
@@ -1168,7 +1222,8 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
                 } else {
                     uploadOk = (inputSrc_[slot] != nullptr);
                 }
-                if (!uploadOk) return;
+                if (!uploadOk || chain.empty()) return;
+                if (requireMatte && !ChromaKeyFilter::GlOkOnGlThread()) return;
                 auto& src = inputSrc_[slot];
 
                 if (linkedSrc_ != src.get() || linkedDirectReadback_ != useDirectReadback ||
@@ -1217,7 +1272,12 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
                             chainFb_[1].reset();
                         }
                         for (size_t i = 0; i < chain.size(); ++i) {
-                            chain[i]->SetFramebuffer(chainFb_[i & 1]);
+                            auto& fb = chainFb_[i & 1];
+                            if (!fb || !fb->HasFramebuffer() || !fb->GetTexture()) {
+                                fb.reset();
+                                return;
+                            }
+                            chain[i]->SetFramebuffer(fb);
                         }
                     } else {
                         chainFb_[0].reset();
@@ -1247,11 +1307,15 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
 
                 // Bind secondary texture inputs ONLY for filters present in this frame's chain.
                 if (inChroma) {
-                    if (deferMaskUploadOnGl) chroma_.SetPortraitMaskOnGlThread(portraitMask_);
-                    else if (deferMaskClearOnGl) chroma_.SetPortraitMaskOnGlThread({});
+                    if (deferMaskUploadOnGl) {
+                        chroma_.SetPortraitMaskOnGlThread(portraitMask_);
+                        // The chain was built for a live face. On a late failure
+                        // abort before drawing, not after applying skin/overlays.
+                        if (requireMatte && !chroma_.HasValidMask()) return;
+                    }
                     chroma_.PrepareEdgesOnGlThread(src, tp, landmarks_, in.captureTickMs,
                                                    params.bypass);
-                    chroma_.BindBackgroundInputOnGlThread();
+                    if (!chroma_.BindBackgroundInputOnGlThread()) return;
                 }
                 if (inWarp) warp_.BindDispInputOnGlThread();
                 if (inFreqSkin) freqSkin_.RenderMapInput();
@@ -1267,10 +1331,14 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
                     readbackOk = glfast::ReadFramebufferRgba(fb.get(), in.width, in.height,
                                                              readbackScratch_.data());
                 }
+                renderOk = !requireMatte || ChromaKeyFilter::GlOkOnGlThread();
             });
 
-            if (!uploadOk) {
-                lastError_ = "GPU texture upload failed";
+            // A sink from an earlier full-chain/bypass frame is NOT the output
+            // of a direct-readback chain, even if the dimensions happen to match.
+            if (!uploadOk || !renderOk || (useDirectReadback && !readbackOk)) {
+                linkedSrc_ = nullptr;  // rebuild partially bound inputs on retry
+                lastError_ = !uploadOk ? "GPU texture upload failed" : "GPU render/readback failed";
                 return false;
             }
             if (useDirectReadback && readbackOk) {
@@ -1290,7 +1358,12 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
         return false;
     }
     if (rawW <= 0 || rawH <= 0) return false;
+    if (requireMatte && (rawW != in.width || rawH != in.height)) return false;
+    return FinishOutput(out, rawW, rawH, params, tp, downstreamLm);
+}
 
+bool BeautyEngine::FinishOutput(const uint8_t* out, int rawW, int rawH, const BeautyParams& params,
+                                const TransformParams& tp, const FaceLandmarks& downstreamLm) {
     const uint8_t* stagePtr = out;
     int stageW = rawW;
     int stageH = rawH;
@@ -1312,7 +1385,7 @@ bool BeautyEngine::Process(Frame& in, const BeautyParams& params) {
             const float pan = std::max(-1.0f, std::min(1.0f, params.crop43Pan));
             if (params.crop43AutoCenter) {
                 if (downstreamLm.valid) {
-                    const float aspect = (float)in.width / (float)std::max(1, in.height);
+                    const float aspect = float(rawW) / rawH;
                     auto mapX = [&](int id) {
                         float fx = downstreamLm.pts[(size_t)id * 2 + 0];
                         float fy = downstreamLm.pts[(size_t)id * 2 + 1];
