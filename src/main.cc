@@ -620,7 +620,7 @@ bool LooksVirtual(const std::string& name) {
 int EffectiveFps(const ICaptureSource& capture, int fallback) {
     const AppliedCapture& ap = capture.Applied();
     if (ap.fpsNum > 0 && ap.fpsDen > 0) {
-        const int f = ap.fpsNum / ap.fpsDen;
+        const int f = int(std::lround(double(ap.fpsNum) / ap.fpsDen));
         if (f >= 5 && f <= 240) return f;
     }
     return fallback > 0 ? fallback : 30;
@@ -740,29 +740,6 @@ int CapturePropsRefresh(CameraProps* props) {
     return n;
 }
 
-// This HP camera exposes "low light compensation"; when it is on, the driver
-// pushes the exposure to its longest value and the sensor really produces only
-// ~3 distinct frames per second while the stream still claims 30 fps. The
-// picture judders and is badly overexposed (measured luma 248 vs 155).
-// Turning it off restores 30 real fps with auto exposure still enabled.
-void ApplyFrameRateSafeDefaults(CameraProps* props, const std::string& deviceName,
-                                const char* where) {
-    if (!props) return;
-    // Only apply the low-light 3fps workaround to HP built-in cameras; never
-    // poke UVC hardware registers on Logitech or other external cameras so the
-    // Windows / manufacturer driver property sheet has 100% conflict-free control.
-    const bool isHpBuiltin = (deviceName.find("HP ") != std::string::npos);
-    if (!isHpBuiltin) return;
-    const CameraPropInfo& ll = props->Info(CamProp::LowLight);
-    if (ll.supported && ll.writable && ll.currentValue != 0) {
-        if (props->SetValue(CamProp::LowLight, 0, false)) {
-            printf("[CAM] low-light compensation disabled at %s (it forces long exposures: ~3 fps)\n",
-                   where);
-            fflush(stdout);
-            Logf("[CAM] low-light compensation disabled at %s", where);
-        }
-    }
-}
 int ResolveDeviceIndex(const std::vector<std::string>& names, const std::string& wanted) {
     if (!wanted.empty()) {
         for (int i = 0; i < (int)names.size(); ++i) {
@@ -1053,7 +1030,7 @@ struct AlignmentStats {
     int masks = 0, maskExact = 0, maskLate = 0;
     int still = 0, busy = 0, duplicate = 0, submitted = 0, backoff = 0;
     int reused = 0, expired = 0, rejected = 0, empty = 0, cuts = 0;
-    int backgroundOnly = 0, gpuFallback = 0, followed = 0;
+    int backgroundOnly = 0, gpuFallback = 0, followed = 0, bridged = 0;
     std::vector<double> maskLagMs;
 };
 
@@ -1072,7 +1049,7 @@ struct PendingVideoFrame {
                    AlignmentStats& stats, MatteContinuity& continuity, double periodMs,
                    AdaptivePerformance& performance) const {
         const double start = NowMs();
-        const int budget = std::clamp(int(periodMs * 0.25), 1, 8);
+        const int budget = performance.Emergency() ? 0 : std::clamp(int(periodMs * 0.25), 1, 8);
         if (face) {
             lm = tracker.WaitLatest(seq, budget);
             ++stats.faces;
@@ -1095,11 +1072,14 @@ struct PendingVideoFrame {
             // Check age below so expired results are distinguishable from missing ones.
             raw = segmenter.WaitLatest(seq, seg ? remaining : 0);
             ++stats.masks;
-            const auto state = continuity.Check(raw, seq, sourceMs, NowMs(), engine,
-                                                inferenceMs, periodMs, protect);
+            const double now = NowMs();
+            const int failures = segmenter.ConsecutiveFailures();
             using State = MatteContinuity::State;
-            performance.CheckDeadline(engine, inferenceMs, periodMs, state == State::Expired,
-                                      segmenter.ConsecutiveFailures());
+            const bool bridged = continuity.Bridge(raw, seq, sourceMs, now, engine, protect, failures);
+            if (bridged) ++stats.bridged;
+            const auto state = bridged ? State::Reused : continuity.Check(
+                raw, seq, sourceMs, now, engine, inferenceMs, periodMs, protect);
+            performance.CheckDeadline(engine, inferenceMs, periodMs, state == State::Expired, failures);
             if (state == State::Exact) ++stats.maskExact;
             else if (seg) ++stats.maskLate;
             if (state == State::Reused) ++stats.reused;
@@ -1687,7 +1667,6 @@ int RunSelfTest(const std::string& root, const AppConfig& cfg, int deviceIndex, 
         return 2;
     }
 
-    ApplyFrameRateSafeDefaults(capture.Props(), capture.DeviceName(), "self-test");
     const int capW = capture.Width();
     const int capH = capture.Height();
     printf("[self-test] capture device : %s\n", capture.DeviceName().c_str());
@@ -3456,7 +3435,8 @@ int RunBeautyProbe(const std::string& root) {
 // Optional --matte-probe --scene=<preset.json>: move a portrait horizontally at
 // 30 Hz. Exercise the live wait/swap order with both real workers and GPU effects.
 static bool ProbeAlignedPortrait(const std::string& scene, const Frame& sample,
-                                 PersonSegmenter& seg, BeautyEngine& engine, int minimumMs) {
+                                 PersonSegmenter& seg, BeautyEngine& engine, int minimumMs,
+                                 int soakSeconds = 0) {
     BeautyParams look;
     const auto path = scene.size() >= 5 && scene.substr(scene.size()-5) == ".json"
         ? scene : ExeDirUtf8() + "\\presets\\" + scene + ".json";
@@ -3483,7 +3463,12 @@ static bool ProbeAlignedPortrait(const std::string& scene, const Frame& sample,
     performance.Configure(true, 1, true, false);
     double measuredHdMs = 0;
     seg.SetProbeMinimumMs(minimumMs);
-    for (int i = 0; i <= 132; ++i) {
+    SoftcamSink testSink([](void*, const uint8_t*) {}, nullptr);
+    if (soakSeconds && !testSink.Start(w,h,30,error)) return false;
+    int requestedSwitches = 0, switches = 0, rendered = 0;
+    bool switchPending = false;
+    double reportAt = 0, switchAt = 0;
+    for (int i = 0; soakSeconds || i <= 132; ++i) {
         work.Allocate(w, h, PixelFormat::BGRA);
         const int dx = int(w * 0.055 * std::sin(i * 0.18));
         for (int y = 0; y < h; ++y) {
@@ -3496,28 +3481,49 @@ static bool ProbeAlignedPortrait(const std::string& scene, const Frame& sample,
         if (delay > 0) precise::SleepMs(delay);
         const double now = NowMs();
         next = std::max(next + 1000.0/30, now);
-        if (i == 13) { stats = {}; begin = now; }
+        if (i == 13) { stats = {}; begin = now; reportAt = now; switchAt = now + 5000; }
+        if (soakSeconds && begin && now - begin >= soakSeconds*1000.0) break;
         const uint64_t seq = 100 + i;
         work.captureTickMs = (int64_t)GetTickCount64();
         FaceLandmarks lm;
         PortraitMask raw;
         const auto target = prev.seq;
+        bool switched = false;
         if (prev.frame.Valid()) {
             const double wait = prev.Collect(tracker, seg, true, seg.Engine(), false, lm, raw,
                                              stats, continuity, 1000.0/30, performance);
-            if (minimumMs && performance.Engine() != seg.Engine()) {
+            if (soakSeconds && begin && !raw.valid && stats.empty <= 12)
+                Logf("[SOAK] missing t=%.3f tier=%d ready=%d busy=%d previousSubmit=%d inference=%.1f",
+                     (now-begin)/1000, int(seg.Engine()), int(seg.Ready()), int(seg.IsBusy()),
+                     int(prev.seg), seg.RecentMs());
+            if (soakSeconds && begin && now >= switchAt) {
+                const int preferences[] = {2,3,1};
+                if (switchPending) return false;
+                performance.Configure(true,preferences[requestedSwitches++ % 3],true,false);
+                switchPending = true;
+                switchAt = now + 5000;
+            }
+            const auto desired = seg.LiveTarget(performance.Engine());
+            if ((minimumMs || soakSeconds) && desired != seg.Engine()) {
+                if (soakSeconds) Logf("[SOAK] switch t=%.3f %d->%d raw=%d lag=%.1f",
+                                      (now-begin)/1000,int(seg.Engine()),int(desired),int(raw.valid),
+                                      raw.valid ? now-raw.sourceMs : -1);
                 measuredHdMs = seg.RecentMs();
                 seg.SetProbeMinimumMs(0); // Only the HD model is artificially delayed.
-                seg.SetEngine(performance.Engine());
+                continuity.BeginSwitch(raw,seg.Engine(),desired);
+                seg.SetEngine(desired);
+                ++switches;
+                switchPending = false;
+                switched = true;
                 motion.primed = false;
             }
-            if (i >= 13) waits.push_back(wait);
+            if (i >= 13 && !soakSeconds) waits.push_back(wait);
             if ((lm.valid && lm.seq > target) || (raw.valid && raw.seq > target)) return false;
             if (i >= 13 && lm.valid && raw.valid && lm.seq == target && raw.seq == target) ++paired;
         }
         if (continuity.FollowHead(raw, lm, target)) ++stats.followed;
         bool submit = false;
-        if (seg.IsBusy()) ++stats.busy;
+        if (!switched && seg.IsBusy()) ++stats.busy;
         else if (motion.Still(work, now - lastSubmit)) ++stats.still;
         else {
             submit = seg.Submit(work.data.data(), w, h, work.stride, seq, xf, now);
@@ -3534,8 +3540,37 @@ static bool ProbeAlignedPortrait(const std::string& scene, const Frame& sample,
         engine.SetLandmarks(lm);
         if (!engine.Process(work, look)) return false;
         if (i >= 13 && engine.LastBackgroundOnly() == pm.valid) ++unexpectedFallback;
+        if (soakSeconds && begin) {
+            testSink.Push(engine.Output(),engine.OutputWidth(),engine.OutputHeight(),work.captureTickMs,target);
+            ++rendered;
+            stats.maskLagMs.clear();
+            if (now >= reportAt) {
+                const auto s = testSink.Stats(true);
+                Logf("[SOAK] elapsed=%.1fs tier=%d rendered=%d fresh=%llu repeated=%llu dropped=%llu "
+                     "gapMax=%.1f captureP95=%.1f bridged=%d empty=%d expired=%d",
+                     (now-begin)/1000, int(seg.Engine()), rendered, s.fresh, s.repeated, s.dropped,
+                     s.maxGapMs, s.captureP95Ms, stats.bridged, stats.empty, stats.expired);
+                LogResourceUsage();
+                tracker.TakeStats();
+                seg.TakeStats();
+                reportAt = now + 15000;
+            }
+        }
     }
     const double elapsed = NowMs() - begin;
+    if (soakSeconds) {
+        seg.WaitIdle();
+        testSink.Stop();
+        const auto s = testSink.Stats(true);
+        const bool pass = rendered > 0 && !unexpectedFallback && !stats.empty && !stats.expired &&
+                          s.fresh >= .90*30*elapsed/1000 && s.maxGapMs <= 150;
+        LogResourceUsage();
+        Logf("[SOAK] %s seconds=%.2f switches=%d rendered=%d fresh=%llu repeated=%llu dropped=%llu "
+             "maxGap=%.1f bridged=%d empty=%d unexpected=%d", pass ? "PASS" : "FAIL", elapsed/1000,
+             switches, rendered, s.fresh, s.repeated, s.dropped, s.maxGapMs, stats.bridged,
+             stats.empty, unexpectedFallback);
+        return pass;
+    }
     printf("[align] unexpected compositor fallback/leak=%d\n", unexpectedFallback);
     std::sort(waits.begin(), waits.end());
     printf("[align] simulated RGB %dx%d HD preference face=%d/120 mask=%d/120 paired=%d/120 busy=%d "
@@ -3556,7 +3591,7 @@ static bool ProbeAlignedPortrait(const std::string& scene, const Frame& sample,
 }
 
 int RunMatteImageProbe(const std::string& root, const std::string& imagePath,
-                       const std::string& scene, int minimumMs) {
+                       const std::string& scene, int minimumMs, int soakSeconds = 0) {
     std::vector<uint8_t> bgra;
     int w = 0, h = 0, stride = 0;
     if (!LoadBmpBgra(imagePath, bgra, w, h, stride)) {
@@ -3579,6 +3614,16 @@ int RunMatteImageProbe(const std::string& root, const std::string& imagePath,
     for (int y = 0; y < h; ++y) {
         std::memcpy(f.data.data() + (size_t)y * f.stride, bgra.data() + (size_t)y * stride,
                     (size_t)w * 4);
+    }
+    if (soakSeconds) {
+        if (!seg.HasRvmModel()) return 4;
+        seg.PreloadRvm();
+        seg.WaitIdle();
+        seg.SetEngine(MatteEngine::RvmHairHd);
+        const bool ok = ProbeAlignedPortrait(scene, f, seg, engine, 0, soakSeconds);
+        engine.Shutdown();
+        seg.Shutdown();
+        return ok ? 0 : 4;
     }
     TransformParams tp;
     for (int i = 1; i <= 5; ++i) {
@@ -4427,7 +4472,7 @@ int main(int argc, char** argv) {
     bool engineColorProbe = false;
     bool modelCheck = false;
     bool faceProbe = false;
-    bool matteProbe = false;
+    bool matteProbe = false, soakProbe = false;
     int probeMatteMs = 0;
     std::string faceImage;
     CaptureFormat argCapFormat = CaptureFormat::Auto;
@@ -4478,6 +4523,8 @@ int main(int argc, char** argv) {
             classroomProbe = true;
         } else if (strcmp(a, "--diagnostic-probe") == 0) {
             diagnosticProbe = true;
+        } else if (strcmp(a, "--soak-probe") == 0) {
+            soakProbe = true;
         } else if (strcmp(a, "--matte-probe") == 0) {
             matteProbe = true;
         } else if (strncmp(a, "--probe-matte-ms=", 17) == 0) {
@@ -4587,6 +4634,15 @@ int main(int argc, char** argv) {
     }
 
     const std::string root = ExeDir();
+    if (soakProbe) {
+        // Never fall through to camera enumeration, device registration or the normal UI.
+        if (!sceneSpecified || faceImage.empty() || seconds < 1 || seconds > 86400) return 1;
+        LogOpen(ExeDirUtf8() + "\\soak-logs");
+        LogRuntimeInfo();
+        const int rc = RunMatteImageProbe(root, faceImage, clipScene, 0, seconds);
+        LogClose();
+        return rc;
+    }
     if (senderProbe) return RunSenderProbe();
     if (classroomProbe) return RunClassroomRegression() ? 0 : 3;
     if (diagnosticProbe) {
@@ -4776,7 +4832,7 @@ int main(int argc, char** argv) {
         joinSegInit();
         personSegmenter.Shutdown();
     }};
-    Logf("[SEG] portrait segmenter lazy-load ready (starts on first AI matting enable)");
+    Logf("[SEG] portrait segmenter ready for on-demand warmup");
 
     auto captureOwned = CreateCaptureSource();
     ICaptureSource& capture = *captureOwned;
@@ -4789,10 +4845,12 @@ int main(int argc, char** argv) {
     // condition_variable wakeup for the dedicated video processing thread.
     std::atomic<uint64_t> captureCount{0};
     double latestMs = 0;
+    CaptureHealth health; // frameMutex; UI samples even when no frames are rendered
     auto frameCallback = [&](Frame& f) {
         const double stamp = NowMs();
         {
             std::lock_guard<std::mutex> lock(frameMutex);
+            health.Arrive(stamp, hasNew);
             latestMs = stamp;
             ++captureCount;
             std::swap(latest, f);  // recycle old buffer back to capture (zero 8.3 MB/frame heap churn)
@@ -4801,9 +4859,7 @@ int main(int argc, char** argv) {
         frameCv.notify_one();
     };
 
-    // Startup policy: default to "场景1" WITHOUT auto-invoking any physical
-    // camera (the user explicitly adds a camera to the scene). Only the CLI
-    // --snapshot diagnostic mode opens the camera automatically.
+    // Snapshots open immediately; the default scene attaches after UI startup.
     const bool autoOpenForSnapshot = !snapshotPath.empty();
     if (autoOpenForSnapshot) {
         capture.Start(deviceIndex, g_capCfg, frameCallback);
@@ -4811,7 +4867,6 @@ int main(int argc, char** argv) {
             printf("[ERR] camera open failed: %s\n", capture.LastError().c_str());
             return 2;
         }
-        ApplyFrameRateSafeDefaults(capture.Props(), capture.DeviceName(), "startup");
     }
 
     // Plug-and-play & boot-restore self-heal: if COM registration is missing or
@@ -4828,28 +4883,21 @@ int main(int argc, char** argv) {
     }
 
     auto computeSinkDims = [](int baseW, int baseH, bool crop43, bool portrait, int& outW, int& outH) {
-        int w = (baseW > 0) ? baseW : 1920;
-        int h = (baseH > 0) ? baseH : 1080;
-        if (crop43 && w * 3 > h * 4) {
-            w = std::max(4, ((h * 4) / 3) & ~3);
-        }
-        if (portrait) std::swap(w, h);
-        outW = w;
-        outH = h;
+        IdleOutputSize(g_capCfg.width, g_capCfg.height, baseW, baseH, crop43, portrait, outW, outH);
     };
 
     // Peek startup scene ("场景1") BEFORE starting SoftcamSink so the virtual
     // camera immediately opens at 1440x1080 if 4:3 was saved — preventing an
     // already-open receiver (e.g. 高途教师) from grabbing a stale 1920x1080
     // mapping during window creation.
-    bool initialCrop43 = cfg.beauty.crop43;
+    bool initialCrop43 = BeautyEngine::Framing(cfg.beauty).crop43;
     if (!autoOpenForSnapshot) {
         const std::string startupPresetsDir = rootUtf8 + "\\presets";
         for (const auto& up : ScanUserPresets(startupPresetsDir)) {
             if (up.name == "场景1") {
                 BeautyParams peeked;
                 if (LoadUserPresetFile(up.fullPath, peeked)) {
-                    initialCrop43 = peeked.crop43;
+                    initialCrop43 = BeautyEngine::Framing(peeked).crop43;
                 }
                 break;
             }
@@ -4998,23 +5046,10 @@ int main(int argc, char** argv) {
     bool startupAutoAttachPending = (startupAutoAttachIdx >= 0);
     int startupPumpCount = 0;
 
-    // If loaded scene preset ("场景1") has a different 4:3 framing than config.json,
-    // align Softcam immediately at startup while no receiver is connected yet.
-    if (pushEnabled && sink.Running() && !sink.IsConnected()) {
-        int wantW = 0, wantH = 0;
-        computeSinkDims(cfg.width, cfg.height, ui.params.crop43, ui.portraitOutput, wantW, wantH);
-        if (sink.Width() != wantW || sink.Height() != wantH) {
-            sink.Stop();
-            std::string rerr;
-            if (sink.Start(wantW, wantH, sinkFps, rerr)) {
-                Logf("[PUSH] aligned startup virtual camera to %dx%d (scene 4:3=%d)", wantW, wantH,
-                     ui.params.crop43 ? 1 : 0);
-            } else {
-                pushEnabled = false;
-                ui.pushEnabled = false;
-            }
-        }
-    }
+    auto desiredOutput = [&](int& w, int& h) {
+        computeSinkDims(ui.cameraAdded ? capture.Width() : 0, ui.cameraAdded ? capture.Height() : 0,
+                        BeautyEngine::Framing(ui.params).crop43, ui.portraitOutput, w, h);
+    };
 
     PopupPreviewWindow popupWin;
     double nextPopupMs = 0.0;
@@ -5031,7 +5066,8 @@ int main(int argc, char** argv) {
     double nextStandbyPushMs = 0.0;
     auto pushStandbyToOutputs = [&]() {
         int w = 0, h = 0;
-        computeSinkDims(cfg.width, cfg.height, ui.params.crop43, ui.portraitOutput, w, h);
+        if (sink.Running()) { w = sink.Width(); h = sink.Height(); }
+        else desiredOutput(w,h);
         if (standbyW != w || standbyH != h || standbyRgba.size() != (size_t)w * h * 4) {
             standbyW = w;
             standbyH = h;
@@ -5056,7 +5092,8 @@ int main(int argc, char** argv) {
     bool lastSinkCrop43 = ui.params.crop43;
     bool lastSinkPortrait = ui.portraitOutput;
     int pendingSinkW = 0, pendingSinkH = 0;
-    bool silentSinkRetry = false;
+    double idleSince = 0;
+    bool deferredFormat = false;
     double nextSinkRetryMs = 0.0;
 
     // ---- Decoupled Video Processing Thread Bridge ----
@@ -5077,6 +5114,7 @@ int main(int argc, char** argv) {
         bool splitCompare = false;
         bool previewVisible = true;
         bool popupOpen = false;
+        bool mattePanel = false;
         int targetFps = 30;
         uint64_t resetSourceEpoch = 0;
         uint64_t resetColorEpoch = 0;
@@ -5143,6 +5181,7 @@ int main(int argc, char** argv) {
         sharedCtrl.splitCompare = ui.splitCompare;
         sharedCtrl.previewVisible = window.IsVisibleAndRestored();
         sharedCtrl.popupOpen = popupWin.IsOpen();
+        sharedCtrl.mattePanel = sharedCtrl.previewVisible && ui.drawer == 4;
         sharedCtrl.targetFps =
             ui.cameraAdded ? EffectiveFps(capture, cfg.fps) : (cfg.fps > 0 ? cfg.fps : 30);
     };
@@ -5163,50 +5202,44 @@ int main(int argc, char** argv) {
         ++sharedCtrl.resetColorEpoch;
     };
 
-    auto renegotiateSink = [&](int wantW, int wantH, const char* reason, bool& outWasConnected) -> bool {
-        outWasConnected = false;
-        if (!pushEnabled) return false;
-        if (sink.Running() && sink.Width() == wantW && sink.Height() == wantH) {
-            pendingSinkW = pendingSinkH = 0;
-            return true;
+    // DirectShow receivers may only reacquire their original dimensions. Keep
+    // sending into that canvas, including across crop, rotation and scene edits.
+    auto fitIdleOutput = [&]() {
+        idleSince = 0;
+        if (!pushEnabled || !sink.Running()) return;
+        int w, h;
+        desiredOutput(w,h);
+        const int oldW = sink.Width(), oldH = sink.Height();
+        deferredFormat = oldW != w || oldH != h;
+        if (!deferredFormat) return;
+        if (sink.IsConnected()) {
+            Logf("[PUSH] retain connected output %dx%d; idle target %dx%d", oldW,oldH,w,h);
+            return;
         }
-        const int targetFps = ui.cameraAdded ? EffectiveFps(capture, cfg.fps)
-                                             : (cfg.fps > 0 ? cfg.fps : 30);
-        bumpResetStats();
-        outWasConnected = sink.Running() && sink.IsConnected();
-        // Deactivate old shared memory so any connected DirectShow receiver
-        // (e.g. 高途教师 / OBS) sees m_is_active==0 within ~33 ms and calls
-        // releaseFrameBuffer(), letting CreateFileMapping succeed with new dims.
+        const int fps = ui.cameraAdded ? EffectiveFps(capture,g_capCfg.fps) : sinkFps;
+        std::string err;
         sink.Stop();
-        std::string rerr;
-        const int maxAttempts = outWasConnected ? 25 : 6;  // up to ~750 ms if connected
-        for (int attempt = 0; attempt < maxAttempts; ++attempt) {
-            if (sink.Start(wantW, wantH, targetFps, rerr)) {
-                pendingSinkW = pendingSinkH = 0;
-                Logf("[PUSH] renegotiated virtual camera to %dx%d (%s, wasConnected=%d, attempt=%d)",
-                     wantW, wantH, reason, outWasConnected ? 1 : 0, attempt + 1);
-                if (!ui.cameraAdded) pushStandbyToOutputs();
-                return true;
-            }
-            Sleep(30);
+        bumpResetStats();
+        if (sink.Start(w,h,fps,err)) {
+            deferredFormat = false;
+            Logf("[PUSH] idle output aligned to %dx%d",w,h);
+        } else if (!sink.Start(oldW,oldH,fps,err)) {
+            pendingSinkW = oldW;
+            pendingSinkH = oldH;
+            nextSinkRetryMs = NowMs() + 250.0;
+            Logf("[PUSH] retry original format %dx%d: %s",oldW,oldH,err.c_str());
         }
-        // Receiver still holds the old shared memory; keep retrying in main loop.
-        silentSinkRetry = false;
-        pendingSinkW = wantW;
-        pendingSinkH = wantH;
-        nextSinkRetryMs = NowMs() + 250.0;
-        Logf("[PUSH] renegotiate %dx%d (%s) waiting for receiver release: %s",
-             wantW, wantH, reason, rerr.c_str());
-        return false;
+        if (!ui.cameraAdded) pushStandbyToOutputs();
     };
+    fitIdleOutput();
 
     bool hasLiveFrame = false;
     int liveOutW = 0, liveOutH = 0;
     double fps = 0.0;
     uint64_t processedFrames = 0;
     std::string activeCameraName;
-    double cameraAttachedAtMs = 0.0;
-    double nextReconnectMs = 0.0;
+    double nextHealthMs = 0, nextReconnectMs = 0;
+    int reconnectFailures = 0;
     std::set<std::string> lightHintDoneCams;
     int lightDiagStreak = 0;
     uint64_t lastObservedDigest = ParamsDigest(ui.params);
@@ -5251,34 +5284,6 @@ int main(int argc, char** argv) {
             ui.saveSceneFailed = true;
             ui.saveSceneError = perr;
             Logf("[SCENE] save failed: %s", perr.c_str());
-        }
-    };
-
-    // Source-only size changes must never tear down a live classroom receiver.
-    // If a receiver races the check, keep retrying only the original format.
-    auto fitIdleOutput = [&]() {
-        if (!pushEnabled || !sink.Running() || capture.Width() <= 0 || capture.Height() <= 0) return;
-        int w, h;
-        computeSinkDims(capture.Width(), capture.Height(), ui.params.crop43, ui.portraitOutput, w, h);
-        if ((sink.Width() == w && sink.Height() == h) || w % 4 || h % 4 ||
-            w < 4 || h < 4 || w > 16384 || h > 16384 ||
-            int64_t(w)*h > int64_t(cfg.width)*cfg.height) return;
-        if (sink.IsConnected()) {
-            Logf("[PUSH] retain connected output %dx%d for source %dx%d", sink.Width(), sink.Height(), w, h);
-            return;
-        }
-        const int oldW = sink.Width(), oldH = sink.Height();
-        const int fps = EffectiveFps(capture, cfg.fps);
-        std::string err;
-        sink.Stop();
-        if (sink.Start(w, h, fps, err)) {
-            Logf("[PUSH] idle output aligned to %dx%d", w, h);
-        } else if (!sink.Start(oldW, oldH, fps, err)) {
-            silentSinkRetry = true;
-            pendingSinkW = oldW;
-            pendingSinkH = oldH;
-            nextSinkRetryMs = NowMs() + 250.0;
-            Logf("[PUSH] retry original format %dx%d: %s", oldW, oldH, err.c_str());
         }
     };
 
@@ -5388,19 +5393,35 @@ int main(int argc, char** argv) {
             }
             return false;
         }
-        ApplyFrameRateSafeDefaults(capture.Props(), capture.DeviceName(), "camera attach");
-        fitIdleOutput();
+        // Enumeration can change while opening, especially on MF -> DShow
+        // fallback. Never publish a different camera on an unattended retry.
+        if (ui.cameraReconnecting && !showToast && capture.DeviceName() != activeCameraName) {
+            Logf("[CAM] reconnect device mismatch; keeping standby");
+            capture.Stop();
+            return false;
+        }
+        const auto& ap = capture.Applied();
+        Logf("[CAM] request=%dx%d@%d negotiated=%dx%d@%d/%d format=%s fallback=%d",
+             g_capCfg.width, g_capCfg.height, g_capCfg.fps, capture.Width(), capture.Height(),
+             ap.fpsNum, ap.fpsDen, CaptureFormatKey(ap.format), int(ap.fellBack));
         // Camera is live: release the 8.3 MB standby frame buffer immediately.
         std::vector<uint8_t>().swap(standbyRgba);
         standbyW = standbyH = 0;
         activeCameraName = devices[idx];
-        cameraAttachedAtMs = NowMs();
+        {
+            std::lock_guard<std::mutex> lock(frameMutex);
+            health.Reset(NowMs());
+        }
+        nextHealthMs = NowMs() + 1000;
+        reconnectFailures = 0;
+        nextReconnectMs = 0;
         ui.cameraAdded = true;
         ui.cameraReconnecting = false;
         ui.cameraError.clear();
         ui.deviceIndex = idx;
         ui.captureAlive = true;
         ui.props = capture.Props();
+        fitIdleOutput();
         if (!ui.activeUserPreset.empty()) sessionSceneCamera[ui.activeUserPreset] = devices[idx];
 
         bumpResetColor();
@@ -5421,7 +5442,8 @@ int main(int argc, char** argv) {
     // Handles: collect previous AI results -> submit new input -> render matched RGB ->
     // GPUPixel BeautyEngine::Process -> SoftcamSink::Push -> preview publish.
     // Completely decoupled from Win32 WndProc, DX11 Present(1,0) VSync, and ImGui!
-    std::thread videoThread([&, startFluent = ui.fluentMode, startPortrait = ui.portraitOutput]() {
+    std::thread videoThread([&, startFluent = ui.fluentMode, startPortrait = ui.portraitOutput,
+                             startupCamera = startupAutoAttachPending]() {
         Frame work;
         PendingVideoFrame prev;
         double workMs = 0;
@@ -5440,6 +5462,9 @@ int main(int argc, char** argv) {
         double lastSegSubmit = 0, lastInput = 0, missingSince = 0;
         double mattingOffSinceMs = 0.0;
         bool segHeavyReleased = false;
+        bool panelWasOpen = false, preloadIssued = false;
+        double preloadUntil = 0.0;
+        const double startupUntil = startupCamera ? NowMs() + 3000.0 : 0.0;
         PortraitMask cachedWarpedMask;
         bool cachedFollowed = false;
         TransformParams cachedMaskXf{};
@@ -5668,13 +5693,50 @@ int main(int argc, char** argv) {
                 const bool chromaCheck = bpCheck.chromaEnabled && !bpCheck.bypass && !bpCheck.muteChroma;
                 const bool aiCheck = chromaCheck && bpCheck.chromaKeyMode == 0;
                 const bool protCheck = chromaCheck && !aiCheck && bpCheck.chromaProtectPerson && !ctrl.fluentMode;
-                if (!aiCheck && !protCheck && segState.load() == 2) {
+                // Overlap model loading with camera open or the user's time in the
+                // matting drawer. An idle drawer must not keep RVM resident forever.
+                const bool panel = ctrl.mattePanel && ctrl.cameraAdded;
+                if (panel && !panelWasOpen && !chromaCheck) preloadUntil = frameNowMs + 5000.0;
+                panelWasOpen = panel;
+                const bool warm = (aiCheck && frameNowMs < startupUntil) ||
+                                  (!chromaCheck && ctrl.cameraAdded && frameNowMs < preloadUntil &&
+                                   bpCheck.chromaKeyMode == 0);
+                const bool active = ctrl.cameraAdded && (aiCheck || protCheck);
+                if (active || warm) {
+                    if (segState.load() == 3 && frameNowMs >= nextSegRetryMs && active) {
+                        joinSegInit();
+                        segState.store(0);
+                    }
+                    int expected = 0;
+                    if (segState.compare_exchange_strong(expected, 1)) {
+                        nextSegRetryMs = frameNowMs + 3000.0 * (1 << std::min(initRetries, 4));
+                        ++initRetries;
+                        const std::string modelDir = rootUtf8 + "\\models";
+                        segInitThread = std::thread([&personSegmenter, &segState, modelDir]() {
+                            std::string serr;
+                            if (personSegmenter.Init(modelDir, serr)) {
+                                Logf("[SEG] async lazy-load complete");
+                                segState.store(2);
+                            } else {
+                                Logf("[SEG] async lazy-load failed: %s", serr.c_str());
+                                segState.store(3);
+                            }
+                        });
+                    }
+                    if (warm && !preloadIssued && segState.load() == 2 && ctrl.aiMatteQuality != 3 &&
+                        !(ctrl.fluentMode && ctrl.aiMatteQuality == 0)) {
+                        personSegmenter.PreloadRvm();
+                        preloadIssued = true;
+                    }
+                }
+                if (!active && !warm && segState.load() == 2) {
                     if (mattingOffSinceMs == 0.0) mattingOffSinceMs = frameNowMs;
                     if (!segHeavyReleased && (frameNowMs - mattingOffSinceMs) >= 3000.0) {
                         personSegmenter.ReleaseHeavyResources();
                         segHeavyReleased = true;
+                        preloadIssued = false;
                     }
-                } else if (aiCheck || protCheck) {
+                } else if (active || warm) {
                     mattingOffSinceMs = 0.0;
                     segHeavyReleased = false;
                 }
@@ -5762,28 +5824,6 @@ int main(int argc, char** argv) {
                     prev.seg = false;
                     segMotion.primed = false;
                 }
-                if (needSeg) {
-                    if (segState.load() == 3 && frameNowMs >= nextSegRetryMs) {
-                        joinSegInit();
-                        segState.store(0);
-                    }
-                    int expected = 0;
-                    if (segState.compare_exchange_strong(expected, 1)) {
-                        nextSegRetryMs = frameNowMs + 3000.0 * (1 << std::min(initRetries, 4));
-                        ++initRetries;
-                        const std::string modelDir = rootUtf8 + "\\models";
-                        segInitThread = std::thread([&personSegmenter, &segState, modelDir]() {
-                            std::string serr;
-                            if (personSegmenter.Init(modelDir, serr)) {
-                                Logf("[SEG] async lazy-load complete");
-                                segState.store(2);
-                            } else {
-                                Logf("[SEG] async lazy-load failed: %s", serr.c_str());
-                                segState.store(3);
-                            }
-                        });
-                    }
-                }
                 const int ss = segState.load();
                 const bool rvmAvail = (ss == 2) && personSegmenter.HasRvmModel();
                 if (ss == 2) initRetries = 0;
@@ -5812,16 +5852,19 @@ int main(int argc, char** argv) {
                                                        renderEngine, protect, lm, raw, alignment,
                                                        continuity, periodMs, performance));
                 }
-                const bool followed = ai && segReady && continuity.FollowHead(raw, lm, renderSeq);
-                if (followed) ++alignment.followed;
-                const auto desiredEngine = performance.Engine();
+                const auto desiredEngine = segReady ? personSegmenter.LiveTarget(performance.Engine())
+                                                    : performance.Engine();
                 if (segReady && renderEngine != desiredEngine) {
+                    if (ai) continuity.BeginSwitch(raw, renderEngine, desiredEngine);
                     Logf("[SEG] switch %d -> %d preference=%d reason=%s", int(renderEngine),
                          int(desiredEngine), ctrl.aiMatteQuality, performance.Reason());
                     personSegmenter.SetEngine(desiredEngine);
                     segMotion.primed = false;
                     lastSegSubmit = 0;
                 }
+
+                const bool followed = ai && segReady && continuity.FollowHead(raw, lm, renderSeq);
+                if (followed) ++alignment.followed;
 
                 // A virtual camera can switch scenes without changing device or size.
                 // Finish the previous frame first, then fence all in-flight old results.
@@ -5835,7 +5878,9 @@ int main(int argc, char** argv) {
                 bool sentSeg = false;
                 if (segReady) {
                     const double elapsed = workMs - lastSegSubmit;
-                    if (ai && personSegmenter.IsBusy()) {
+                    // A previous generation may still be retiring. Queue exactly one
+                    // first frame for the new generation instead of skipping a full tick.
+                    if (ai && lastSegSubmit && personSegmenter.IsBusy()) {
                         ++alignment.busy;
                     } else if (ai && segMotion.Still(work, elapsed)) {
                         ++alignment.still;
@@ -5958,10 +6003,10 @@ int main(int argc, char** argv) {
                     const bool wantPreview = visible && (frameNowMs >= nextPreviewMs ||
                         !performance.ReducePreview() || priming || backgroundOnly);
                     if (wantPreview) {
-                        // Accumulate deadlines, not 50ms after the most recent camera tick:
-                        // at 30Hz the latter would round down to a fixed 15Hz preview.
+                        // Accumulate deadlines rather than rounding to camera ticks.
+                        const double interval = performance.Emergency() ? 125.0 : 50.0;
                         nextPreviewMs = performance.ReducePreview()
-                            ? std::clamp(nextPreviewMs + 50.0, frameNowMs + 10.0, frameNowMs + 50.0) : 0.0;
+                            ? std::clamp(nextPreviewMs + interval, frameNowMs + 10.0, frameNowMs + interval) : 0.0;
                     }
                     const bool wantSplit = ctrl.splitCompare && ctrl.previewVisible && wantPreview && !backgroundOnly;
                     bool snapDone = false;
@@ -6079,11 +6124,11 @@ int main(int argc, char** argv) {
                         if (needSeg) {
                             Logf("[MATTE] inferAvg/P95=%.1f/%.1fms submitted=%d completed=%d "
                                  "lagP50/P95=%.1f/%.1fms reused=%d expired=%d rejected=%d "
-                                 "empty=%d cuts=%d failures=%d backoff=%d state=%d bgOnly=%d gpuFallback=%d followed=%d",
+                                 "empty=%d cuts=%d failures=%d backoff=%d state=%d bgOnly=%d gpuFallback=%d followed=%d bridged=%d",
                                  segStats.avgMs, segStats.p95Ms, alignment.submitted, segStats.frames,
                                  lag50, lag95, alignment.reused, alignment.expired, alignment.rejected,
                                  alignment.empty, alignment.cuts, sample.failures, alignment.backoff, ss,
-                                 alignment.backgroundOnly, alignment.gpuFallback, alignment.followed);
+                                 alignment.backgroundOnly, alignment.gpuFallback, alignment.followed, alignment.bridged);
                         }
                         alignment = {};
                         if (frameNowMs >= nextResourceMs) {
@@ -6206,7 +6251,29 @@ int main(int argc, char** argv) {
             attachCameraNow(ui.deviceIndex, true);
         }
 
-        // ---- USB camera auto-reconnect (every 2.5s if physical device dropped) ----
+        // A live but slow camera is not a disconnected camera. Don't force driver
+        // controls or synchronously reopen a device whose ReadSample may be blocked.
+        if (ui.cameraAdded && !ui.cameraReconnecting && NowMs() >= nextHealthMs) {
+            const double now = NowMs();
+            nextHealthMs = now + 1000;
+            const int target = EffectiveFps(capture, g_capCfg.fps);
+            CaptureHealth::Report report;
+            CaptureHealth::State state;
+            bool changed;
+            {
+                std::lock_guard<std::mutex> lock(frameMutex);
+                changed = health.Sample(now, target, report);
+                state = health.Current();
+            }
+            if (changed) {
+                const char* status = state == CaptureHealth::State::Silent ? "silent" :
+                                     state == CaptureHealth::State::Slow ? "slow" : "recovered";
+                Logf("[CAM] cadence=%s target=%d callbacks=%.1f gapMs=%.1f ageMs=%.1f superseded=%d",
+                     status, target, report.fps, report.gapMs, report.ageMs, report.superseded);
+            }
+        }
+
+        // ---- USB camera auto-reconnect only after the backend reports a stop ----
         if (ui.cameraAdded && (ui.cameraReconnecting || !capture.IsStreaming())) {
             if (!ui.cameraReconnecting) {
                 ui.cameraReconnecting = true;
@@ -6225,8 +6292,8 @@ int main(int argc, char** argv) {
                 if (!activeCameraName.empty()) {
                     for (int i = 0; i < (int)devices.size(); ++i) {
                         if (devices[i] == activeCameraName) {
+                            if (foundIdx >= 0) { foundIdx = -1; break; } // ambiguous device name
                             foundIdx = i;
-                            break;
                         }
                     }
                 }
@@ -6234,7 +6301,10 @@ int main(int argc, char** argv) {
                     if (attachCameraNow(foundIdx, false, 2500)) {
                         Logf("[CAM] auto-reconnected '%s'", activeCameraName.c_str());
                     } else {
-                        nextReconnectMs = NowMs() + 2500.0;
+                        const int delay = 2500 << reconnectFailures;
+                        reconnectFailures = std::min(3, reconnectFailures + 1);
+                        nextReconnectMs = NowMs() + delay;
+                        Logf("[CAM] retry open in %d ms", delay);
                     }
                 }
             }
@@ -6868,11 +6938,12 @@ int main(int argc, char** argv) {
 
         char status[512];
         if (ui.cameraAdded && hasLiveFrame && liveOutW > 0 && liveOutH > 0) {
+            const bool sending = pushEnabled && sink.Running();
+            ui.outW = sending ? sink.Width() : liveOutW;
+            ui.outH = sending ? sink.Height() : liveOutH;
             sprintf_s(status, sizeof(status), "分辨率 %dx%d   |   %.1f fps   |   摄像头 %s",
-                      liveOutW, liveOutH, fps,
+                      ui.outW, ui.outH, fps,
                       capture.DeviceName().empty() ? "-" : capture.DeviceName().c_str());
-            ui.outW = liveOutW;
-            ui.outH = liveOutH;
             ui.fps = (float)fps;
         } else {
             sprintf_s(status, sizeof(status), "待机中   |   当前场景未添加摄像头");
@@ -6980,27 +7051,8 @@ int main(int argc, char** argv) {
                     }
                 }
                 lastSinkCrop43 = ui.params.crop43;
-                int wantW = 0, wantH = 0;
-                computeSinkDims((ui.cameraAdded && capture.Width() > 0) ? capture.Width() : cfg.width,
-                                (ui.cameraAdded && capture.Height() > 0) ? capture.Height() : cfg.height,
-                                ui.params.crop43, ui.portraitOutput, wantW, wantH);
                 if (pushEnabled) {
-                    bool wasConn = false;
-                    const bool ok = renegotiateSink(wantW, wantH, ui.params.crop43 ? "4:3" : "16:9", wasConn);
-                    if (ok && !wasConn) {
-                        ui.toastText = ui.params.crop43
-                                           ? "已切换真 4:3 无黑边输出（1440×1080）"
-                                           : "已恢复 16:9 原比例输出（1920×1080）";
-                        ui.toastUntilMs = NowMs() + 2600.0;
-                    } else if (ok && wasConn) {
-                        ui.toastText = ui.params.crop43
-                                           ? "已切换真 4:3（1440×1080），请在直播软件重开一次「清颜相机」生效"
-                                           : "已恢复 16:9（1920×1080），请在直播软件重开一次「清颜相机」生效";
-                        ui.toastUntilMs = NowMs() + 4000.0;
-                    } else {
-                        ui.toastText = "等待直播软件释放旧分辨率：请先关闭摄像头，再重选「清颜相机」";
-                        ui.toastUntilMs = NowMs() + 4200.0;
-                    }
+                    fitIdleOutput();
                 } else if (!ui.cameraAdded) {
                     pushStandbyToOutputs();
                 }
@@ -7016,12 +7068,7 @@ int main(int argc, char** argv) {
                 }
                 lastSinkPortrait = ui.portraitOutput;
                 if (pushEnabled) {
-                    int wantW = 0, wantH = 0;
-                    computeSinkDims((ui.cameraAdded && capture.Width() > 0) ? capture.Width() : cfg.width,
-                                    (ui.cameraAdded && capture.Height() > 0) ? capture.Height() : cfg.height,
-                                    ui.params.crop43, ui.portraitOutput, wantW, wantH);
-                    bool wasConn = false;
-                    renegotiateSink(wantW, wantH, ui.portraitOutput ? "portrait" : "landscape", wasConn);
+                    fitIdleOutput();
                 } else if (!ui.cameraAdded) {
                     pushStandbyToOutputs();
                 }
@@ -7048,16 +7095,15 @@ int main(int argc, char** argv) {
                     cfg.beauty.crop43Pan = ui.params.crop43Pan;
                 }
             }
-            if (pushEnabled) {
-                int wantW = 0, wantH = 0;
-                computeSinkDims((ui.cameraAdded && capture.Width() > 0) ? capture.Width() : cfg.width,
-                                (ui.cameraAdded && capture.Height() > 0) ? capture.Height() : cfg.height,
-                                ui.params.crop43, ui.portraitOutput, wantW, wantH);
-                bool wasConn = false;
-                renegotiateSink(wantW, wantH, "scene/reset", wasConn);
-            }
+            if (pushEnabled) fitIdleOutput();
         }
-        // Complete a deferred renegotiation as soon as the receiver releases the old mapping.
+        // Ignore momentary disconnects during receiver setup or device changes.
+        if (deferredFormat && pushEnabled && sink.Running()) {
+            if (ui.cameraReconnecting || sink.IsConnected()) idleSince = 0;
+            else if (!idleSince) idleSince = NowMs();
+            else if (NowMs() - idleSince >= 2000) fitIdleOutput();
+        }
+        // If a receiver connected during Stop/Start, recover the previous canvas first.
         if (pushEnabled && !sink.Running() && pendingSinkW > 0 && pendingSinkH > 0 &&
             NowMs() >= nextSinkRetryMs) {
             const int targetFps = ui.cameraAdded ? EffectiveFps(capture, cfg.fps)
@@ -7065,14 +7111,7 @@ int main(int argc, char** argv) {
             std::string rerr;
             if (sink.Start(pendingSinkW, pendingSinkH, targetFps, rerr)) {
                 Logf("[PUSH] deferred renegotiation succeeded at %dx%d", pendingSinkW, pendingSinkH);
-                if (!silentSinkRetry) {
-                    char tbuf[160];
-                    sprintf_s(tbuf, sizeof(tbuf), "虚拟摄像头已切换至 %dx%d，现在可重新选择「清颜相机」",
-                              pendingSinkW, pendingSinkH);
-                    ui.toastText = tbuf;
-                    ui.toastUntilMs = NowMs() + 3200.0;
-                }
-                silentSinkRetry = false;
+                idleSince = 0;
                 pendingSinkW = pendingSinkH = 0;
                 if (!ui.cameraAdded) pushStandbyToOutputs();
             } else {
@@ -7088,9 +7127,8 @@ int main(int argc, char** argv) {
             pendingSinkW = pendingSinkH = 0;
             if (ui.pushEnabled) {
                 int targetW = 0, targetH = 0;
-                computeSinkDims((ui.cameraAdded && capture.Width() > 0) ? capture.Width() : cfg.width,
-                                (ui.cameraAdded && capture.Height() > 0) ? capture.Height() : cfg.height,
-                                ui.params.crop43, ui.portraitOutput, targetW, targetH);
+                desiredOutput(targetW,targetH);
+                deferredFormat = false;
                 const int targetFps = ui.cameraAdded ? EffectiveFps(capture, cfg.fps)
                                                      : (cfg.fps > 0 ? cfg.fps : 30);
                 std::string perr;

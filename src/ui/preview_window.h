@@ -119,7 +119,7 @@ struct UiState {
     std::vector<OverlayEntry> overlays;
     bool overlayRefreshRequested = false;
     bool overlayImportRequested = false;
-    int outW = 0;            // engine output size, shown in the status pill
+    int outW = 0;            // active sender size, or render size when not sending
     int outH = 0;
     float fps = 0.0f;
     int capW = 1920;         // requested capture size (1080p default)

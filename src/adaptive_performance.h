@@ -10,6 +10,70 @@
 #include "face/face_tracker.h"
 #include "frame.h"
 
+// Select the idle transport size, not the preview texture size. The current
+// launch request is a ceiling; a connected receiver keeps its negotiated canvas.
+inline void IdleOutputSize(int reqW, int reqH, int srcW, int srcH, bool crop43, bool portrait,
+                           int& width, int& height) {
+    reqW = std::clamp(reqW > 0 ? reqW : 1920, 4, 16384);
+    reqH = std::clamp(reqH > 0 ? reqH : 1080, 4, 16384);
+    if (srcW < 4 || srcH < 4) { srcW = reqW; srcH = reqH; }
+    if (crop43) {
+        srcW = int(std::min<int64_t>(srcW, (int64_t(srcH)*4/3) & ~3LL));
+        reqW = std::min(reqW, (reqH*4/3) & ~3);
+    }
+    const double scale = std::min({1.0, double(reqW)/srcW, double(reqH)/srcH});
+    width = std::max(4, int(std::lround(srcW*scale)) & ~3);
+    height = std::max(4, int(std::lround(srcH*scale)) & ~3);
+    if (portrait) std::swap(width,height);
+}
+
+// Raw arrival cadence is independent of rendering and sender repeats. No
+// timestamps or counters survive a source change. Never infer a disconnect
+// from low fps, or a frozen camera from an unmoving scene.
+struct CaptureHealth {
+    enum class State { Normal, Slow, Silent };
+    struct Report {
+        State state = State::Normal;
+        double fps = 0, gapMs = 0, ageMs = 0;
+        int superseded = 0;
+    };
+    void Reset(double now) {
+        *this = {};
+        start_ = last_ = now;
+    }
+    void Arrive(double now, bool replaced) {
+        gap_ = std::max(gap_, now - last_);
+        last_ = now;
+        ++count_;
+        replaced_ += replaced;
+    }
+    bool Sample(double now, int target, Report& out) {
+        const double dt = now - start_;
+        if (dt < 1000) return false;
+        const double fps = count_ * 1000.0 / dt;
+        const double age = std::max(0.0, now - last_);
+        out = {state_, fps, std::max(gap_, age), age, replaced_};
+        start_ = now;
+        count_ = replaced_ = 0;
+        gap_ = 0;
+        if (dt > 1800 || target <= 0) {
+            low_ = good_ = 0;
+            return false;
+        }
+        low_ = fps < target*.70 ? std::min(5,low_+1) : 0;
+        good_ = fps >= target*.85 ? std::min(3,good_+1) : 0;
+        if (age >= 3500) state_ = State::Silent;
+        else if (good_ >= 3) state_ = State::Normal;
+        else if (low_ >= 5 || (fps > 0 && state_ == State::Silent)) state_ = State::Slow;
+        return state_ != out.state;
+    }
+    State Current() const { return state_; }
+private:
+    State state_ = State::Normal;
+    double start_ = 0, last_ = 0, gap_ = 0;
+    int count_ = 0, replaced_ = 0, low_ = 0, good_ = 0;
+};
+
 // One observation per reporting interval. Never persist the choices made here.
 struct PerformanceWindow {
     double seconds = 0, input = 0, processed = 0, fresh = 0;
@@ -30,10 +94,12 @@ public:
     void ResetWindow() {
         guard_.Reset();
         slow_ = healthy_ = renderSlow_ = renderHealthy_ = 0;
+        stalled_ = 0;
     }
     void DeclineFluent() { guard_.Decline(); fluent_ = false; }
     bool Fluent() const { return fluent_; }
     bool ReducePreview() const { return reducePreview_; }
+    bool Emergency() const { return emergency_; }
     const char* Reason() const { return reason_; }
     MatteEngine Engine() const { return current_; }
 
@@ -83,12 +149,20 @@ public:
         reason_ = failed ? "model-error" : matte ? "matte" : render ? "render" : output ? "output" :
                   w.input < .80*w.target ? "source" : "ok";
 
+        // When capture and processing stall together the measured supply can
+        // hide overload. Require long processing times too, not just a slow camera.
+        const bool stall = w.processed < .70*w.target && w.chainMs > 1500.0/w.target &&
+                           w.chainP95 > 2000.0/w.target;
+        stalled_ = stall ? std::min(2, stalled_+1) : 0;
+        if (stalled_ >= 2) emergency_ = reducePreview_ = true;
+        if (emergency_ && stall) reason_ = "stall";
         // Cut preview work first. Keep the sender and manual controls independent.
         renderSlow_ = render || output ? renderSlow_+1 : 0;
         if (renderSlow_ >= 3) reducePreview_ = true;
-        const bool spare = !render && !output && w.processed >= .95*supply &&
+        const bool spare = !stall && !render && !output && w.processed >= .95*supply &&
                            w.chainMs < .72*budget && w.chainP95 < budget;
         renderHealthy_ = spare ? renderHealthy_+1 : 0;
+        if (renderHealthy_ >= 3) emergency_ = false;
         if (renderHealthy_ >= 20) {
             if (fluent_) { fluent_ = false; guard_.Reset(); }
             else reducePreview_ = false;
@@ -102,7 +176,7 @@ public:
         const bool automatic = preference_ == 0;
         const bool severe = missing || w.inferenceMs >= 145.0 ||
                             (render && behind && w.processed < .80*supply);
-        const bool pressure = automatic ? matte : severe;
+        const bool pressure = automatic ? (matte || (stall && emergency_)) : severe;
         slow_ = pressure ? slow_+1 : 0;
         // Empty windows, under-supplied cameras and startup spikes cannot trigger promotion.
         const bool canTry = spare && !matte && w.input >= .85*w.target && w.inferenceMs > 0 &&
@@ -128,7 +202,8 @@ private:
     AutoFluentGuard guard_;
     bool ai_ = false, manual_ = false, rvm_ = false, fluent_ = false, reducePreview_ = false;
     int preference_ = -1, slow_ = 0, healthy_ = 0, cooldown_ = 0, retrySeconds_ = 25;
-    int renderSlow_ = 0, renderHealthy_ = 0;
+    bool emergency_ = false;
+    int renderSlow_ = 0, renderHealthy_ = 0, stalled_ = 0;
     MatteEngine current_ = MatteEngine::FastMediaPipe, ceiling_ = MatteEngine::FastMediaPipe;
     const char* reason_ = "warmup";
 };
@@ -139,6 +214,28 @@ class MatteContinuity {
 public:
     enum class State { Exact, Reused, Missing, Expired, Rejected };
     void Reset() { *this = {}; }
+
+    // Keep one unwarped snapshot only at a live AI tier change. Never retimestamp,
+    // chain across switches, or use it after a failure or the first new result.
+    void BeginSwitch(const PortraitMask& raw, MatteEngine from, MatteEngine to) {
+        bridge_ = {};
+        if (from != to && raw.valid && raw.rawSpace && raw.engine == from && raw.seq >= minimumSeq_) {
+            bridge_ = raw;
+            bridgeTarget_ = to;
+        }
+    }
+
+    bool Bridge(PortraitMask& raw, uint64_t seq, double sourceMs, double now,
+                MatteEngine target, bool protect, int failures) {
+        if (!bridge_.valid) return false;
+        if (raw.valid || protect || failures || target != bridgeTarget_ ||
+            Check(bridge_, seq, sourceMs, now, bridge_.engine, 0, 0, true) != State::Reused) {
+            bridge_ = {};
+            return false;
+        }
+        raw = bridge_;
+        return true;
+    }
 
     bool Cut(const Frame& frame, uint64_t seq) {
         int changed = 0;
@@ -156,6 +253,7 @@ public:
         primed_ = true;
         if (cut) {
             minimumSeq_ = seq;
+            bridge_ = {};
             anchors_ = {};
         }
         return cut;
@@ -227,6 +325,8 @@ private:
     struct Anchor { uint64_t seq; float x, y, w, h; };
     std::array<Anchor, 32> anchors_{};
     std::array<uint8_t, 16*9> samples_{};
+    PortraitMask bridge_;
+    MatteEngine bridgeTarget_ = MatteEngine::FastMediaPipe;
     uint64_t minimumSeq_ = 0;
     bool primed_ = false;
 };

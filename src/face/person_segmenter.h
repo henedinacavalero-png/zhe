@@ -69,9 +69,13 @@ public:
 
     // Checks whether models/rvm_mobilenetv3_fp32.onnx is installed on disk.
     bool HasRvmModel() const;
+    // Queue a load only. Never submit camera pixels or publish a dummy result.
+    bool PreloadRvm(); // true once the session is available for a live switch
 
     // Switches between FastMediaPipe (0), RvmHairHd (1), and RvmBalanced (2) seamlessly.
     void SetEngine(MatteEngine engine);
+    // Non-blocking live selection: keep producing Fast masks until RVM is loaded.
+    MatteEngine LiveTarget(MatteEngine desired);
     MatteEngine Engine() const;
 
     // Non-blocking worker state check (lets live loop avoid redundant CPU downscales while busy).

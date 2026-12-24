@@ -406,7 +406,12 @@ struct PersonSegmenter::Impl {
 
     // RVM HD Hair session (448x252 / 320x180, lazy-loaded when selected,
     // auto-unloaded when switched to FastMediaPipe or matting disabled)
-    std::unique_ptr<Ort::Session> rvmSess;
+    // Session construction/destruction must not stall Fast inference. The loader
+    // never touches recurrence, frame buffers or the active generation.
+    std::shared_ptr<Ort::Session> rvmSess;
+    std::thread loader;
+    bool wantRvm = false, loading = false;
+    double loadRetryMs = 0;
     bool rvmAvailableOnDisk = false;
     std::vector<float> rvmRec[4];
     std::vector<int64_t> rvmRecShape[4];
@@ -477,31 +482,59 @@ struct PersonSegmenter::Impl {
         }
     }
 
-    void UnloadRvmOnWorker() {
-        if (!rvmSess && lastRvmW == 0) return;
-        const bool hadSession = (rvmSess != nullptr);
-        rvmSess.reset();
-        ResetRvmRecurrent(true);
-        lastRvmW = lastRvmH = 0;
-        if (hadSession) {
-            ort_shared::TrimHeap();
-            Logf("[SEG] RVM model unloaded to reclaim RAM");
-        }
-    }
-
-    // Load errors use the same generation check and bounded retry as Run errors.
-    void EnsureRvmLoaded() {
-        if (rvmSess) return;
+    std::shared_ptr<Ort::Session> LoadRvm() {
         const auto path = NarrowPathToWide(modelDir + "\\rvm_mobilenetv3_fp32.onnx");
         unsigned hw = std::thread::hardware_concurrency();
         if (hw == 0) hw = 4;
         const int rvmThreads = (hw >= 12) ? 4 : ((hw >= 8) ? 3 : 2);
         Ort::SessionOptions opt;
         ort_shared::ConfigureSessionOptions(*ortState, opt, /*useSharedArena=*/true, rvmThreads);
-        rvmSess = std::make_unique<Ort::Session>(*ortState->env, path.c_str(), opt);
+        auto session = std::make_shared<Ort::Session>(*ortState->env, path.c_str(), opt);
+        // ONNX also performs lazy setup on first Run. Warm with synthetic zeros
+        // before publishing the session. No worker history or live pixels here.
+        const auto mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+        const char* inputs[] = {"src", "r1i", "r2i", "r3i", "r4i", "downsample_ratio"};
+        const char* outputs[] = {"fgr", "pha", "r1o", "r2o", "r3o", "r4o"};
+        const int64_t frameDims[] = {1,3,kRvmBalHeight,kRvmBalWidth};
+        const int64_t unit[] = {1,1,1,1};
+        std::vector<float> pixels(3*kRvmBalWidth*kRvmBalHeight,0);
+        float zero[4]{}, ratio = kRvmDownsampleRatio;
+        std::vector<Ort::Value> tensors;
+        tensors.emplace_back(Ort::Value::CreateTensor<float>(mem,pixels.data(),pixels.size(),frameDims,4));
+        for (float& z : zero) tensors.emplace_back(Ort::Value::CreateTensor<float>(mem,&z,1,unit,4));
+        tensors.emplace_back(Ort::Value::CreateTensor<float>(mem,&ratio,1,unit,1));
+        session->Run(Ort::RunOptions{nullptr},inputs,tensors.data(),6,outputs,6);
         Logf("[SEG] RVM model ready (downsample=%.2f, global_threads=%d)",
              kRvmDownsampleRatio,
              ortState->hasGlobalPool ? ortState->globalThreads : rvmThreads);
+        return session;
+    }
+
+    void LoadLoop() {
+        std::unique_lock<std::mutex> lk(mu);
+        while (!stop) {
+            cv.wait(lk, [&] { return stop || wantRvm != bool(rvmSess); });
+            if (stop) break;
+            loading = true;
+            auto session = std::move(rvmSess);
+            const bool opening = wantRvm;
+            lk.unlock();
+            if (opening) {
+                try { session = LoadRvm(); }
+                catch (const std::exception& e) { Logf("[SEG] preload failed: %s", e.what()); }
+            } else {
+                session.reset();
+                Logf("[SEG] RVM model released");
+            }
+            lk.lock();
+            if (opening && !session) {
+                loadRetryMs = NowMs() + 4000;
+                wantRvm = false;
+            }
+            rvmSess = std::move(session);
+            loading = false;
+            cv.notify_all();
+        }
     }
 
     void RunLoop() {
@@ -564,8 +597,9 @@ struct PersonSegmenter::Impl {
             }
 
             if (doUnloadRvm && !haveJob) {
-                const bool hadRvm = (rvmSess != nullptr);
-                UnloadRvmOnWorker();
+                const bool hadRvm = lastRvmW != 0;
+                ResetRvmRecurrent(true);
+                lastRvmW = lastRvmH = 0;
                 std::vector<float>().swap(localIn);
                 std::vector<float>().swap(rawMask);
                 std::vector<float>().swap(nhwcScratch);
@@ -593,10 +627,6 @@ struct PersonSegmenter::Impl {
                 cv.notify_all();
                 continue;
             }
-            if (doUnloadRvm) {
-                UnloadRvmOnWorker();
-                doShrink = true;
-            }
             if (!haveJob) {
                 std::lock_guard<std::mutex> lk(mu);
                 busy = false;
@@ -605,9 +635,9 @@ struct PersonSegmenter::Impl {
             }
 
             const bool wantsRvm = IsRvmEngine(engine);
-            if (!wantsRvm && rvmSess) {
-                // Switching down to FastMediaPipe: immediately release RVM model & recurrent tensors.
-                UnloadRvmOnWorker();
+            if (!wantsRvm && lastRvmW) {
+                ResetRvmRecurrent(true);
+                lastRvmW = lastRvmH = 0;
                 doShrink = true;
             }
             const int w = wantsRvm ? RvmWidthFor(engine) : fastW;
@@ -627,7 +657,18 @@ struct PersonSegmenter::Impl {
                 if (epoch != historyGeneration) emaPrimed = false;
                 if (wantsRvm) {
                     stage = "load";
-                    EnsureRvmLoaded();
+                    std::shared_ptr<Ort::Session> session;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv.wait(lk, [&] { return stop || epoch != generation || !wantRvm || rvmSess; });
+                        if (stop || epoch != generation) {
+                            busy = false;
+                            cv.notify_all();
+                            continue;
+                        }
+                        session = rvmSess;
+                    }
+                    if (!session) throw std::runtime_error("RVM unavailable");
                     stage = "inference";
                     if (epoch != historyGeneration || downsize) ResetRvmRecurrent(downsize);
                     lastRvmW = w;
@@ -645,7 +686,7 @@ struct PersonSegmenter::Impl {
                     }
                     ins.push_back(Ort::Value::CreateTensor<float>(mem, &dsVal, 1, dsDims, 1));
 
-                    auto outs = rvmSess->Run(runOpts, rvmInNames, ins.data(), 6, rvmOutNames, 6);
+                    auto outs = session->Run(runOpts, rvmInNames, ins.data(), 6, rvmOutNames, 6);
                     if (outs.size() != 6) throw std::runtime_error("missing RVM output");
 
                     // Never carry a bad recurrent tensor into an otherwise valid next frame.
@@ -873,9 +914,17 @@ bool PersonSegmenter::Init(const std::string& modelDir, std::string& err) {
         return false;
     }
 
-    impl->ready.store(true);
-    impl->worker = std::thread([p = impl.get()] { p->RunLoop(); });
     impl_ = std::move(impl);
+    try {
+        if (impl_->rvmAvailableOnDisk)
+            impl_->loader = std::thread([p = impl_.get()] { p->LoadLoop(); });
+        impl_->worker = std::thread([p = impl_.get()] { p->RunLoop(); });
+    } catch (const std::exception& e) {
+        err = e.what();
+        Shutdown();
+        return false;
+    }
+    impl_->ready.store(true);
     Logf("[SEG] ready (%s %dx%d %s, rvm_hd=%s)", impl_->fastInName.c_str(), impl_->fastW,
          impl_->fastH, impl_->fastInputNchw ? "NCHW" : "NHWC",
          impl_->rvmAvailableOnDisk ? "available" : "missing");
@@ -891,6 +940,7 @@ void PersonSegmenter::Shutdown() {
         impl_->ResetLocked();
     }
     if (impl_->worker.joinable()) impl_->worker.join();
+    if (impl_->loader.joinable()) impl_->loader.join();
     impl_->rvmSess.reset();
     impl_->fastSess.reset();
     impl_->ortState.reset();
@@ -906,15 +956,41 @@ bool PersonSegmenter::HasRvmModel() const {
     return impl_ && impl_->rvmAvailableOnDisk;
 }
 
+bool PersonSegmenter::PreloadRvm() {
+    if (!HasRvmModel()) return false;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (impl_->stop || NowMs() < impl_->loadRetryMs) return false;
+    if (!impl_->wantRvm) {
+        impl_->wantRvm = true;
+        impl_->cv.notify_all();
+    }
+    return bool(impl_->rvmSess);
+}
+
+MatteEngine PersonSegmenter::LiveTarget(MatteEngine desired) {
+    if (IsRvmEngine(desired)) {
+        if (!PreloadRvm()) return MatteEngine::FastMediaPipe;
+        // Don't throw away a nearly finished result to move between quality
+        // levels. Emergency fallback to Fast never waits for this boundary.
+        const auto current = Engine();
+        return current != desired && IsBusy() ? current : desired;
+    }
+    if (impl_ && Engine() == MatteEngine::FastMediaPipe) {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        if (impl_->wantRvm) {
+            impl_->wantRvm = false;
+            impl_->cv.notify_all();
+        }
+    }
+    return desired;
+}
+
 void PersonSegmenter::SetEngine(MatteEngine engine) {
     if (!impl_) return;
     std::lock_guard<std::mutex> lk(impl_->mu);
     if (impl_->requestedEngine.exchange((int)engine) != (int)engine) {
+        impl_->wantRvm = IsRvmEngine(engine) && impl_->rvmAvailableOnDisk && NowMs() >= impl_->loadRetryMs;
         impl_->ResetLocked();
-        if (!IsRvmEngine(engine)) {
-            impl_->unloadRvmRequested = true;
-            impl_->cv.notify_all();
-        }
     }
 }
 
@@ -924,6 +1000,7 @@ void PersonSegmenter::ReleaseHeavyResources() {
     if (impl_->stop) return;
     std::vector<float>().swap(impl_->submitScratch);
     impl_->ResetLocked();
+    impl_->wantRvm = false;
     impl_->unloadRvmRequested = true;
     impl_->cv.notify_all();
 }
@@ -974,6 +1051,10 @@ bool PersonSegmenter::Submit(const uint8_t* bgra, int width, int height, int str
         eng = Engine();
         rvm = IsRvmEngine(eng);
         if (rvm && !impl_->rvmAvailableOnDisk) return false;
+        if (rvm && !impl_->wantRvm && NowMs() >= impl_->loadRetryMs) {
+            impl_->wantRvm = true;
+            impl_->cv.notify_all();
+        }
         // Own the buffer while scaling; ReleaseHeavyResources may reset concurrently.
         scratch.swap(impl_->submitScratch);
     }
@@ -1033,7 +1114,9 @@ void PersonSegmenter::SetProbeMinimumMs(int ms) {
 void PersonSegmenter::WaitIdle() {
     if (!impl_) return;
     std::unique_lock<std::mutex> lk(impl_->mu);
-    impl_->cv.wait(lk, [&] { return !impl_->hasPending && !impl_->busy && !impl_->unloadRvmRequested; });
+    impl_->cv.wait(lk, [&] { return !impl_->hasPending && !impl_->busy &&
+                                    !impl_->loading && impl_->wantRvm == bool(impl_->rvmSess) &&
+                                    !impl_->unloadRvmRequested; });
 }
 
 PersonSegmenter::Stats PersonSegmenter::TakeStats() {

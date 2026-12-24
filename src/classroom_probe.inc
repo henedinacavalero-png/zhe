@@ -68,9 +68,28 @@ static bool RunClassroomRegression() {
               history.Check(mask,11,133,166,E::RvmBalanced,80,33,false)==S::Rejected &&
               history.Check(mask,11,133,550,E::RvmHairHd,80,33,false)==S::Expired,
               "future, wrong engine, wall age");
+        mask.rawSpace = true;
+        PortraitMask next;
+        auto bridge = [&](double now, bool protect = false, int failures = 0) {
+            next = {};
+            return history.Bridge(next,11,133,now,E::RvmBalanced,protect,failures);
+        };
+        auto arm = [&] { history.BeginSwitch(mask,E::RvmHairHd,E::RvmBalanced); };
+        arm();
+        check(bridge(166) && next.seq==10 && next.sourceMs==100 && next.engine==E::RvmHairHd,
+              "short handover preserves source identity");
+        next.engine = E::RvmBalanced;
+        check(!history.Bridge(next,12,166,199,E::RvmBalanced,false,0) && !bridge(200),
+              "first new mask retires bridge");
+        arm(); check(!bridge(220), "handover wall deadline");
+        arm(); check(!bridge(166,true), "no bridge to chroma protection");
+        arm(); check(!bridge(166,false,1) && !bridge(167), "failure ends bridge");
+        arm(); history.Reset(); check(!bridge(166), "no bridge across camera reset");
+        arm();
         check(!history.Cut(f,10), "first observation is not a cut");
         std::fill(f.data.begin(), f.data.end(), 255);
-        check(history.Cut(f,11) && classify(33,80)==S::Rejected, "same-size scene cut fences old result");
+        check(history.Cut(f,11) && classify(33,80)==S::Rejected && !bridge(166),
+              "same-size scene cut fences old result");
         history.Reset();
         {
             FaceLandmarks face;
@@ -167,6 +186,58 @@ static bool RunClassroomRegression() {
             check(policy.Engine()==E::FastMediaPipe, "screen protection always Fast");
             policy.Reset();
         }
+    }
+    {
+        auto size = [&](int rw,int rh,int sw,int sh,bool crop,bool portrait,int w,int h) {
+            int ow,oh;
+            IdleOutputSize(rw,rh,sw,sh,crop,portrait,ow,oh);
+            return ow==w && oh==h;
+        };
+        check(size(1920,1080,1280,720,false,false,1280,720) &&
+              size(1280,720,1920,1080,false,false,1280,720) &&
+              size(1280,720,1920,1080,true,true,720,960) &&
+              size(1920,1080,640,480,true,false,640,480) &&
+              size(1280,720,1440,600,false,false,1280,532) &&
+              size(1920,1080,0,0,true,false,1440,1080), "idle source and launch limits");
+    }
+    {
+        CaptureHealth health;
+        CaptureHealth::Report report;
+        using S = CaptureHealth::State;
+        double now = 0;
+        auto second = [&](int frames, int target) {
+            for (int i=1; i<=frames; ++i) health.Arrive(now + i*1000.0/frames, false);
+            now += 1000;
+            return health.Sample(now,target,report);
+        };
+        health.Reset(now);
+        for (int i=0; i<6; ++i) check(!second(15,15), "native 15 fps is healthy");
+        for (int i=0; i<4; ++i) check(!second(10,30), "ignore short dip");
+        check(second(10,30) && health.Current()==S::Slow && report.fps==10, "low supply");
+        for (int i=0; i<3; ++i) second(30,30);
+        check(health.Current()==S::Normal, "natural recovery");
+        for (int i=0; i<4; ++i) second(0,30);
+        check(health.Current()==S::Silent && report.ageMs==4000, "silent callback");
+        health.Reset(now);
+        check(!health.Sample(now+=60000,30,report) && health.Current()==S::Normal,
+              "ignore sleep and source changes");
+    }
+    {
+        AdaptivePerformance policy;
+        policy.Configure(true,1,true,false);
+        PerformanceWindow w;
+        w.seconds=1; w.target=30; w.input=11.6; w.processed=w.fresh=4.4;
+        w.chainMs=224.8; w.chainP95=276.2; w.inferenceMs=10; w.masks=5;
+        policy.Observe(w);
+        check(!policy.Emergency(), "single spike");
+        policy.Observe(w);
+        check(policy.Emergency() && policy.ReducePreview(), "combined capture and render stall");
+        w.input=w.processed=w.fresh=30; w.chainMs=14; w.chainP95=19;
+        for (int i=0;i<3;++i) policy.Observe(w);
+        check(!policy.Emergency() && policy.ReducePreview(), "staged recovery");
+        for (int i=0;i<17;++i) policy.Observe(w);
+        check(!policy.ReducePreview() && policy.Engine()==MatteEngine::RvmHairHd,
+              "full preview recovery without losing manual quality");
     }
     AutoFluentGuard g;
     auto overload = [&]() { return g.Observe(true,true,1,30,30,18,18,51); };

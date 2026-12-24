@@ -216,7 +216,10 @@ struct PortraitDetail::Worker {
                 opts = Ort::SessionOptions{};
                 // Runs at <=5 Hz with 53.5 MB weights: disable CPU arena & mem pattern so
                 // peak activation buffers return immediately to Windows after every run.
-                ort_shared::ConfigureSessionOptions(*ortState, opts, /*useSharedArena=*/false, 2);
+                // Do not queue long blend convolutions ahead of face tracking and
+                // matting. Two intra-op threads include this low-priority caller.
+                ort_shared::ConfigureSessionOptions(*ortState, opts, /*useSharedArena=*/false,
+                                                    2, /*useGlobalPool=*/false);
                 session = std::make_unique<Ort::Session>(*ortState->env, RetouchPath().c_str(), opts);
                 if (session->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape() != dims ||
                     session->GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape() != dims)

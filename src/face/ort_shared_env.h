@@ -3,9 +3,9 @@
 // global thread pool, and kSameAsRequested CPU memory arena.
 //
 // Reference-counted via std::shared_ptr so:
-//   1. FaceTracker, PersonSegmenter, and PortraitDetail share ONE Ort::Env,
-//      ONE non-spinning global intra-op thread pool, and ONE CPU arena
-//      (arena_extend_strategy = kSameAsRequested, never power-of-two bloat).
+//   1. All models share ONE Ort::Env. Real-time vision sessions share its
+//      non-spinning pool and can share its kSameAsRequested CPU arena.
+//      Background retouch uses a separate bounded pool to avoid blocking them.
 //   2. When the last AI module shuts down (including at probe/app exit),
 //      Ort::Env and its arena/threads are destroyed deterministically before
 //      main() returns (no Windows DLL-unload deadlock).
@@ -40,7 +40,8 @@ std::shared_ptr<OrtSharedState> Acquire(std::string& err);
 //                             disable the CPU arena and mem pattern so peak
 //                             activation buffers return to the OS immediately.
 void ConfigureSessionOptions(const OrtSharedState& state, Ort::SessionOptions& opts,
-                             bool useSharedArena, int fallbackIntraThreads = 2);
+                             bool useSharedArena, int fallbackIntraThreads = 2,
+                             bool useGlobalPool = true);
 
 // Builds RunOptions requesting ORT to shrink the CPU memory arena after Run().
 Ort::RunOptions MakeShrinkRunOptions();

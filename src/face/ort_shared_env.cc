@@ -83,14 +83,14 @@ std::shared_ptr<OrtSharedState> Acquire(std::string& err) {
 }
 
 void ConfigureSessionOptions(const OrtSharedState& state, Ort::SessionOptions& opts,
-                             bool useSharedArena, int fallbackIntraThreads) {
+                             bool useSharedArena, int fallbackIntraThreads, bool useGlobalPool) {
     opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
     opts.AddConfigEntry("session.intra_op.allow_spinning", "0");
     opts.AddConfigEntry("session.inter_op.allow_spinning", "0");
     // Avoid keeping a second prepacked copy of Conv/MatMul weights in RAM.
     opts.AddConfigEntry("session.disable_prepacking", "1");
 
-    if (state.hasGlobalPool) {
+    if (useGlobalPool && state.hasGlobalPool) {
         opts.DisablePerSessionThreads();
     } else {
         opts.SetIntraOpNumThreads(std::max(1, fallbackIntraThreads));

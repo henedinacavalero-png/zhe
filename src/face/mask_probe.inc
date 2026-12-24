@@ -198,6 +198,20 @@ static bool RunMaskRegression(const std::string& root) {
         return false;
     }
     check("RVM model required", seg.HasRvmModel());
+    seg.PreloadRvm();
+    seg.WaitIdle();
+    check("preload cannot publish a mask", !seg.Latest().valid && seg.TakeStats().frames == 0);
+    seg.ReleaseHeavyResources();
+    seg.WaitIdle();
+    const auto fastTier = MatteEngine::FastMediaPipe;
+    const auto hdTier = MatteEngine::RvmHairHd;
+    check("Fast stays active during cold promotion", seg.LiveTarget(hdTier)==fastTier);
+    seg.Submit(bgra.data(),w,h,stride,100,xf);
+    seg.WaitIdle();
+    check("Fast publishes during preload; HD ready", seg.Latest().valid &&
+          seg.Latest().engine==fastTier && seg.LiveTarget(hdTier)==hdTier);
+    seg.TakeStats();
+    seg.ResetTemporal();
     auto submit = [&](uint64_t seq, double stamp) {
         seg.Submit(bgra.data(), w, h, stride, seq, xf, stamp);
     };
