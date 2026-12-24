@@ -3931,12 +3931,6 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                          "提示：将透明 PNG 放入 stickers\\ 自动识别。");
             cy += 22.0f * S;
         } else if (ui.drawer == 8) {
-            char res[96];
-            std::snprintf(res, sizeof(res), "当前输出 %dx%d · %d fps", imgWidth, imgHeight,
-                          (int)(ui.fps + 0.5f));
-            cdl->AddText(fontSmall_, 12.0f * S, ImVec2(cdx, cy), colInkDim, res);
-            cy += 26.0f * S;
-
             struct ResOpt {
                 const char* label;
                 int w, h;
