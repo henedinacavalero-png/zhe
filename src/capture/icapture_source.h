@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "capture/camera_props.h"
+#include "capture/capture_recovery.h"
 #include "frame.h"
 
 // Native (compressed / packed) formats a UVC camera can deliver.
@@ -59,6 +60,7 @@ struct CaptureConfig {
     CaptureFormat format = CaptureFormat::Auto;
     ColorSpace colorSpace = ColorSpace::Auto;
     ColorRange colorRange = ColorRange::Default;
+    CaptureDevice expected;  // bound at selection; verify before activating the driver
 };
 
 // What one (width, height) pair of the device can deliver.
@@ -110,6 +112,8 @@ public:
     virtual const std::string& DeviceName() const = 0;
     virtual const std::string& LastError() const = 0;
     virtual bool IsStreaming() const { return true; }
+    // False while an asynchronous open/read/cleanup is still in flight.
+    virtual bool Finished() const { return !IsStreaming(); }
 
     // Hardware property access; nullptr when the backend has none.
     virtual CameraProps* Props() { return nullptr; }

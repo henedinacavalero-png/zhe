@@ -45,7 +45,8 @@ const char* kFaceWarpDispFragmentShader = R"(
             gl_FragColor = texture2D(inputImageTexture, uv);
             return;
         }
-        vec4 enc = texture2D(inputImageTexture1, uv);
+        // Keep slot 1's vertex attribute live on drivers that strip unused varyings.
+        vec4 enc = texture2D(inputImageTexture1, textureCoordinate1);
         float dx = ((enc.r * 65280.0 + enc.g * 255.0) - 32768.0) / 32767.0 * maxDisp;
         float dy = ((enc.b * 65280.0 + enc.a * 255.0) - 32768.0) / 32767.0 * maxDisp;
         vec2 sampleUv = clamp(uv + vec2(dx, dy), vec2(0.0), vec2(1.0));
@@ -350,36 +351,35 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
     const float smallFace = strength(std::max(0.0f, p.smallFace));
     const float carve = strength(std::max(0.0f, p.carveFace));
     const float vLine = strength(std::max(0.0f, p.vFace));
-    const float narrow = strength(std::max(0.0f, p.narrowFace));
     const float chin = strength(p.chin);
     const float cheek[] = {paired(p.cheekbone, p.cheekboneL), paired(p.cheekbone, p.cheekboneR)};
     const float jaw[] = {paired(p.jawbone, p.jawboneL), paired(p.jawbone, p.jawboneR)};
-    if (slim || smallFace || carve || vLine || narrow || chin || cheek[0] || cheek[1] || jaw[0] || jaw[1]) {
+    if (slim || smallFace || carve || vLine || chin || cheek[0] || cheek[1] || jaw[0] || jaw[1]) {
         struct Knot {
             int id[2];
-            float slim, v, narrow, cheek, jaw, chin;
+            float slim, v, cheek, jaw, chin;
             float shrink = 0.0f, lift = 0.0f, carve = 0.0f;
         };
         static constexpr Knot profile[] = {
-            // left/right   slim    V      narrow cheek  jaw    chin   shrink lift   carve
-            {{109, 338}, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f},
-            {{ 67, 297}, 0.04f, 0.00f, 0.22f, 0.00f, 0.00f, 0.00f},
-            {{103, 332}, 0.15f, 0.00f, 0.55f, 0.00f, 0.00f, 0.00f},
-            {{ 54, 284}, 0.28f, 0.00f, 0.73f, 0.00f, 0.00f, 0.00f},
-            {{ 21, 251}, 0.38f, 0.00f, 0.81f, 0.08f, 0.00f, 0.00f},
-            {{162, 389}, 0.46f, 0.00f, 0.86f, 0.32f, 0.00f, 0.00f},
-            {{127, 356}, 0.53f, 0.00f, 0.89f, 0.68f, 0.00f, 0.00f},
-            {{234, 454}, 0.62f, 0.03f, 0.93f, 1.00f, 0.00f, 0.00f, 0.08f, 0.00f, 0.00f},
-            {{ 93, 323}, 0.71f, 0.12f, 0.96f, 1.00f, 0.04f, 0.00f, 0.37f, 0.04f, 0.00f},
-            {{132, 361}, 0.83f, 0.28f, 0.99f, 0.68f, 0.22f, 0.00f, 0.76f, 0.17f, 0.16f},
-            {{ 58, 288}, 0.94f, 0.51f, 1.00f, 0.27f, 0.65f, 0.00f, 1.00f, 0.37f, 0.66f},
-            {{172, 397}, 1.00f, 0.75f, 1.00f, 0.04f, 1.00f, 0.00f, 0.96f, 0.58f, 1.00f},
-            {{136, 365}, 0.96f, 0.93f, 0.96f, 0.00f, 1.00f, 0.06f, 0.85f, 0.73f, 0.77f},
-            {{150, 379}, 0.79f, 1.00f, 0.84f, 0.00f, 0.76f, 0.19f, 0.71f, 0.83f, 0.37f},
-            {{149, 378}, 0.59f, 0.90f, 0.67f, 0.00f, 0.45f, 0.37f, 0.56f, 0.90f, 0.10f},
-            {{176, 400}, 0.35f, 0.68f, 0.44f, 0.00f, 0.19f, 0.64f, 0.39f, 0.96f, 0.00f},
-            {{148, 377}, 0.15f, 0.36f, 0.21f, 0.00f, 0.04f, 0.89f, 0.21f, 0.99f, 0.00f},
-            {{152, 152}, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 1.00f, 0.00f, 1.00f, 0.00f},
+            // left/right   slim    V      cheek  jaw    chin   shrink lift   carve
+            {{109, 338}, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f},
+            {{ 67, 297}, 0.04f, 0.00f, 0.00f, 0.00f, 0.00f},
+            {{103, 332}, 0.15f, 0.00f, 0.00f, 0.00f, 0.00f},
+            {{ 54, 284}, 0.28f, 0.00f, 0.00f, 0.00f, 0.00f},
+            {{ 21, 251}, 0.38f, 0.00f, 0.08f, 0.00f, 0.00f},
+            {{162, 389}, 0.46f, 0.00f, 0.32f, 0.00f, 0.00f},
+            {{127, 356}, 0.53f, 0.00f, 0.68f, 0.00f, 0.00f},
+            {{234, 454}, 0.62f, 0.03f, 1.00f, 0.00f, 0.00f, 0.08f, 0.00f, 0.00f},
+            {{ 93, 323}, 0.71f, 0.12f, 1.00f, 0.04f, 0.00f, 0.37f, 0.04f, 0.00f},
+            {{132, 361}, 0.83f, 0.28f, 0.68f, 0.22f, 0.00f, 0.76f, 0.17f, 0.16f},
+            {{ 58, 288}, 0.94f, 0.51f, 0.27f, 0.65f, 0.00f, 1.00f, 0.37f, 0.66f},
+            {{172, 397}, 1.00f, 0.75f, 0.04f, 1.00f, 0.00f, 0.96f, 0.58f, 1.00f},
+            {{136, 365}, 0.96f, 0.93f, 0.00f, 1.00f, 0.06f, 0.85f, 0.73f, 0.77f},
+            {{150, 379}, 0.79f, 1.00f, 0.00f, 0.76f, 0.19f, 0.71f, 0.83f, 0.37f},
+            {{149, 378}, 0.59f, 0.90f, 0.00f, 0.45f, 0.37f, 0.56f, 0.90f, 0.10f},
+            {{176, 400}, 0.35f, 0.68f, 0.00f, 0.19f, 0.64f, 0.39f, 0.96f, 0.00f},
+            {{148, 377}, 0.15f, 0.36f, 0.00f, 0.04f, 0.89f, 0.21f, 0.99f, 0.00f},
+            {{152, 152}, 0.00f, 0.00f, 0.00f, 0.00f, 1.00f, 0.00f, 1.00f, 0.00f},
         };
         constexpr int last = (int)(sizeof(profile) / sizeof(profile[0])) - 1;
         struct Segment {
@@ -407,8 +407,7 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
                     q = q * 0.70f + (pt(profile[j-1].id[side]) + pt(profile[j+1].id[side])) * 0.15f;
                 }
                 const float inward = faceW * (0.080f * slim * k.slim +
-                                               0.075f * vLine * k.v +
-                                               0.88f * 0.058f * narrow * k.narrow);
+                                               0.075f * vLine * k.v);
                 Vec2 delta = axisR * (-sign * inward) + axisD * (0.050f * faceH * chin * k.chin) +
                              cheekDir * (0.100f * cheek[side] * k.cheek) +
                              jawDir * (0.110f * jaw[side] * k.jaw);
@@ -891,8 +890,8 @@ void FaceWarpFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
         float mx = 0.0f, my = 0.0f;
         for (float v : dispX_) mx = std::max(mx, std::fabs(v));
         for (float v : dispY_) my = std::max(my, std::fabs(v));
-        std::printf("[WARP] vface=%.3f slim=%.3f narrow=%.3f wt=%.3f maxAbsX=%.5f maxAbsY=%.5f\n",
-                    p.vFace, p.slimFace, p.narrowFace, wt, mx, my);
+        std::printf("[WARP] vface=%.3f slim=%.3f wt=%.3f maxAbsX=%.5f maxAbsY=%.5f\n",
+                    p.vFace, p.slimFace, wt, mx, my);
         std::fflush(stdout);
     }
 

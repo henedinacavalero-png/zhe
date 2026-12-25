@@ -22,8 +22,8 @@
 #include "beauty/face_warp_filter.h"
 #include "beauty/freq_skin_filter.h"
 #include "beauty/natural_makeup_filter.h"
-#include "beauty/overlay_filter.h"
 #include "beauty/transform_filter.h"
+#include "beauty/safe_composite.h"
 #include "frame.h"
 #include "face/face_tracker.h"
 
@@ -32,13 +32,9 @@ class Filter;
 class GPUPixelFramebuffer;
 class Source;
 class SourceImage;
-class SourceRawData;
 class SinkRawData;
 class BeautyFaceFilter;
 class BrightnessFilter;
-class FaceReshapeFilter;
-class LipstickFilter;
-class BlusherFilter;
 }  // namespace gpupixel
 
 // Four everyday lipstick shades, kept in code so the lip mask stays pure maths.
@@ -83,13 +79,10 @@ struct BeautyParams {
     float eyeMakeup = 0.0f;   // 一体眼妆强度 0..10（眼影、眼线、睫毛按风格同步递进）
     int eyeStyle = 0;         // 眼妆风格 0..5 (见 GetEyeStyle)
     float aegyoSal = 0.0f;    // 立体卧蚕 0..10
-    float contactLens = 0.0f; // 自然美瞳 0..10
-    int contactShade = 0;     // 瞳色 0..3 (见 GetContactShade)
     float brightEye = 0.0f;   // 亮眼 0..10
     float whitenTeeth = 0.0f; // 亮牙 0..10
 
-    // Colour / light / LUT pass (ColorEffectFilter). Geometry-free on purpose.
-    bool autoColorAlign = false; // 智能白平衡与背光提亮（可选 GPU 校准，默认关闭保持原机画质）
+    // Colour / light pass (ColorEffectFilter). Geometry-free on purpose.
     float shadowLift = 0.0f;     // 阴影补光 0..10
     float highlightRoll = 0.0f;  // 高光抑制 0..10 (压制白板/顶灯反光)
     float faceLight = 0.0f;      // 虚拟补光灯 0..10 (中心椭圆人像补光)
@@ -100,8 +93,6 @@ struct BeautyParams {
     float tint = 0.0f;           // 色调 -5..5 (正数去绿偏粉)
     int toneStyle = 0;           // 0..10 内置人像风格 (见 ToneStyleNameZh)
     float toneStrength = 0.0f;   // 内置风格强度 0..10
-    std::string lutPath;         // 可选自定义 .cube 3D LUT 路径
-    float lutStrength = 0.0f;    // .cube LUT 强度 0..10
 
     // Framing / geometry transform pass (TransformFilter).
     float zoom = 1.0f;           // 数字变焦 1.0..2.0
@@ -129,16 +120,7 @@ struct BeautyParams {
     bool portrait916 = false;
     bool portraitNative = true;
 
-    // Pure GPU Ambient Animations & Face Stickers.
-    int videoFxStyle = 0;        // retired (kept for config compatibility, always 0)
-    float videoFxStrength = 8.0f;
-    int animStyle = 0;           // 0=无, 1..6 见 AnimStyleNameZh
-    float animStrength = 6.0f;   // 动画强度 0..10
-    float animSpeed = 5.0f;      // 动画速度 0..10
-    bool exprSmile = false;      // 微笑触发爱心
-    bool exprMouth = false;      // 张嘴触发星光礼花
-    bool exprWink = false;       // 眨眼触发眼角星芒
-    bool exprBrow = false;       // 挑眉触发头顶星环
+    // Face Stickers.
     std::string stickerPath;     // 面部跟随透明 PNG 贴纸路径
     bool stickerLegacyPlacement = false; // 已经手调过的旧贴纸沿用原坐标
     float stickerScale = 1.0f;   // 贴纸缩放 0.4..2.2
@@ -151,16 +133,6 @@ struct BeautyParams {
     bool muteFilter = false;
     bool muteChroma = false;
     bool muteExpr = false;
-    bool muteAnim = false;
-    bool muteOverlay = false;
-
-    // PNG frame / glow mask / logo overlay pass (OverlayFilter).
-    std::string overlayPath;     // 可选透明 PNG / JPG 贴图路径
-    int overlayMode = 0;         // 0 全屏遮罩 / 1 左上 / 2 右上 / 3 左下 / 4 右下
-    int overlayBlend = 0;        // 0 正常透明 / 1 滤色光效
-    float overlayOpacity = 0.0f; // 不透明度 0..10
-    float overlayScale = 0.18f;  // 角标宽度占比 0.05..0.60
-    float overlayMargin = 0.03f; // 角标边距 0..0.12
 
     // Smart Matting pass (ChromaKeyFilter): AI Portrait Matting + Green/Blue Screen.
     bool chromaEnabled = false;
@@ -210,6 +182,15 @@ public:
     bool DynamicBypassEnabled() const { return dynamicBypass_; }
     int LastActivePassCount() const { return lastActivePassCount_; }
     bool LastBackgroundOnly() const { return lastBackgroundOnly_; }
+    enum class Route { Direct, Compatible, Cpu };
+    struct FrameHealth {
+        Route route = Route::Direct;
+        double uploadMs = 0, renderMs = 0, readMs = 0;
+        bool gpuFailed = false;
+    };
+    const FrameHealth& Health() const { return health_; }
+    // Only the synthetic probe has access to fault injection.
+    static bool ProbeRecovery(const std::string& root);
 
     // Final output orientation, independent of presets, framing and bypass.
     // Set on the processing thread; takes effect on the next Process().
@@ -238,31 +219,12 @@ public:
     void ResetChromaHistory() { chroma_.ResetHistory(); }
     void SetPortraitMask(const PortraitMask& mask) { portraitMask_ = mask; }
 
-    struct FrameLightDiag {
-        bool valid = false;
-        bool tooDark = false;
-        bool strongBlueCast = false;
-    };
-    FrameLightDiag LightDiag() const { return lightDiag_; }
-
-    // Resets the temporal EMA state of auto WB + backlight WDR alignment
-    // (call when attaching or switching cameras so it converges immediately).
-    void ResetAutoColorAlign() {
+    // Resets temporal filter/EMA state when switching cameras or restarting capture.
+    void ResetTemporalState() {
         portraitDetail_.Reset();
         makeup_.ResetEyeMotion();
-        autoWbR_ = 1.0f;
-        autoWbG_ = 1.0f;
-        autoWbB_ = 1.0f;
-        autoExp_ = 1.0f;
-        autoWdr_ = 0.0f;
-        autoAlignFrames_ = 0;
         sceneLight_ = -1.0f;
-        lightDiag_ = FrameLightDiag{};
-        lightDiagTick_ = 0;
     }
-
-    // Live 468-pt micro-expression status for UI trigger lights.
-    ExpressionLiveState LiveExpressions() const { return animFx_.LiveExpressions(); }
 
     const uint8_t* Output() const { return outputBuffer_; }
     int OutputWidth() const { return outputWidth_; }
@@ -270,7 +232,7 @@ public:
 
     const std::string& LastError() const { return lastError_; }
     bool HasFaceFilters() const {
-        return warp_.Ready() || makeup_.Ready() || reshape_ != nullptr || (inited_ && !triedWarp_);
+        return warp_.Ready() || makeup_.Ready() || (inited_ && !triedWarp_);
     }
 
     // Exposed for the UI / tests so the displayed value matches the shader.
@@ -282,6 +244,21 @@ public:
 
 private:
     bool ProcessFrame(Frame& in, const BeautyParams& params, bool requireMatte);
+    bool CheckComposite(Route route);
+    void ResetCompositeResources(bool fullReset = false);
+    bool CpuComposite(Frame& in, const BeautyParams& params, bool finish = true);
+    void ReportRoute(Route route, const char* reason);
+    enum class Fault { None, Input, Mask, Bind, Render, Read, AllGpu, Stale, BadPixels };
+    Fault fault_ = Fault::None;
+    FrameHealth health_;
+    SafeComposite safeComposite_;
+    Route route_ = Route::Direct;
+    bool checked_ = false, loggedGpu_ = false, rebuild_ = false, portraitMatteValid_ = true;
+    uint64_t uploadSeq_ = 0;
+    unsigned glError_ = 0;
+    int consecutiveErrors_ = 0, retryDelay_ = 3000;
+    uint64_t retryAt_ = 0;
+    std::string resourceRoot_;
     bool FinishOutput(const uint8_t* out, int rawW, int rawH, const BeautyParams& params,
                       const TransformParams& tp, const FaceLandmarks& downstreamLm);
     void EnsureTransform();
@@ -291,9 +268,10 @@ private:
     void EnsureMakeup();
     void EnsureColor();
     void EnsureAnimFx();
-    void EnsureOverlay();
     bool EnsureSink();
 
+    struct RenderTicket;
+    std::shared_ptr<RenderTicket> ticket_;
     std::shared_ptr<gpupixel::SinkRawData> sink_;
     std::shared_ptr<gpupixel::BeautyFaceFilter> beauty_;
     std::shared_ptr<gpupixel::BrightnessFilter> brightness_;
@@ -302,17 +280,11 @@ private:
     FaceWarpFilter warp_;             // restrained local reshape (slim/eye/nose/chin)
     FreqSkinFilter freqSkin_;         // single-pass GPU Frequency Separation skin retouching
     NaturalMakeupFilter makeup_;      // face-local UV makeup and detail pass
-    ColorEffectFilter color_;         // portrait light / colour / 3D LUT pass
-    AnimatedFxFilter animFx_;         // GPU ambient animations / expression bursts / face stickers
-    OverlayFilter overlay_;           // tail PNG frame / glow mask / logo pass
-    double animClockStartMs_ = 0.0;
-    double animLastTickMs_ = 0.0;
+    ColorEffectFilter color_;         // portrait light & colour grading pass
+    AnimatedFxFilter animFx_;         // face-anchored PNG sticker pass
     bool brightnessActive_ = true;  // false when the colour pass owns the trim
     bool freqSkinActive_ = false;   // true when FreqSkinFilter replaces GPUPixel BeautyFaceFilter
     PortraitDetail portraitDetail_;
-    std::shared_ptr<gpupixel::FaceReshapeFilter> reshape_;
-    std::shared_ptr<gpupixel::LipstickFilter> lipstick_;
-    std::shared_ptr<gpupixel::BlusherFilter> blusher_;
 
     std::vector<uint8_t> rgbaScratch_;
     std::vector<uint8_t> readbackScratch_;
@@ -337,7 +309,6 @@ private:
     bool triedMakeup_ = false;
     bool triedColor_ = false;
     bool triedAnimFx_ = false;
-    bool triedOverlay_ = false;
     int lastActivePassCount_ = 0;
     bool lastBackgroundOnly_ = false;
     float crop43SmoothX_ = 0.5f;
@@ -352,15 +323,7 @@ private:
 
     FaceLandmarks landmarks_;
     PortraitMask portraitMask_;
-    float autoWbR_ = 1.0f;
-    float autoWbG_ = 1.0f;
-    float autoWbB_ = 1.0f;
-    float autoExp_ = 1.0f;
-    float autoWdr_ = 0.0f;
-    int autoAlignFrames_ = 0;
     float sceneLight_ = -1.0f;
-    FrameLightDiag lightDiag_{};
-    int lightDiagTick_ = 0;
     bool inited_ = false;
     std::string lastError_;
 };

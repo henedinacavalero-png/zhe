@@ -39,6 +39,31 @@ static const char* kScreenEdges = R"GLSL(
         return match * evidence;
     }
 
+    // Filter the decision at each uncertain tap, not the image. A 1-2 code
+    // change near the dominance floor can flip coverage by well over 50%:
+    // a large matte difference alone is not motion. Keep firm classifications
+    // exact, and reject even modest RGB motion when coverage also changes.
+    float stableScreen(vec3 c, vec2 uv, vec2 keyUnit, float keySat, float keyNorm, float keyY,
+                       bool green, float face, bool inner) {
+        float now = screenAmount(c,keyUnit,keySat,keyNorm,keyY,green,face);
+        if (inner && prevX.w > 0.5 && now > 0.0 && now < 1.0) {
+            vec3 p = vec3(uv,1.0);
+            vec2 raw = vec2(dot(p,prevX.xyz),dot(p,prevY.xyz));
+            vec3 last = texture2D(inputImageTexture3,clamp(raw,vec2(0.0),vec2(1.0))).rgb;
+            if (prevY.w > 0.5) last = last.bgr;
+            vec3 delta = abs(c-last);
+            float motion = max(delta.r,max(delta.g,delta.b));
+            float old = screenAmount(last,keyUnit,keySat,keyNorm,keyY,green,face);
+            float movingEdge = smoothstep(0.008,0.024,motion)*smoothstep(0.12,0.52,abs(old-now));
+            float still = (1.0-smoothstep(0.009,0.042,motion))*(1.0-movingEdge);
+            // Symmetric taper: an old screen should not eat a newly firm
+            // foreground pixel, nor should a firm screen retain a ghost.
+            float uncertain = min(min(now,1.0-now),min(old,1.0-old));
+            now = mix(now,old,0.48*still*smoothstep(0.0,0.10,uncertain));
+        }
+        return now;
+    }
+
     float screenMatte(vec3 rgb, vec3 key, bool green, float guard, float person, float interior,
                       inout vec3 clean) {
         vec3 weights = vec3(0.2126,0.7152,0.0722);
@@ -50,22 +75,8 @@ static const char* kScreenEdges = R"GLSL(
         vec2 d = (textureCoordinate-faceOval.xy)*vec2(frameAspect,1.0);
         vec2 local = vec2(dot(d,faceAxis),dot(d,vec2(-faceAxis.y,faceAxis.x)));
         float face = step(0.001,faceOval.z) * (1.0-smoothstep(0.93,1.21,length(local*faceOval.zw)));
-        float centre = screenAmount(rgb,unitCC,keySat,keyNorm,keyY,green,face);
-        // Temporal chroma only. One unfiltered source, no recursive history.
-        // A moving boundary, change of lighting or disocclusion rejects history.
-        if (prevX.w > 0.5 && centre > 0.001 && centre < 0.999) {
-            vec3 uv = vec3(textureCoordinate3,1.0);
-            vec2 raw = vec2(dot(uv,prevX.xyz),dot(uv,prevY.xyz));
-            vec3 last = texture2D(inputImageTexture3,clamp(raw,vec2(0.0),vec2(1.0))).rgb;
-            if (prevY.w > 0.5) last = last.bgr;
-            vec3 delta = abs(rgb-last);
-            float motion = max(delta.r,max(delta.g,delta.b));
-            float old = screenAmount(last,unitCC,keySat,keyNorm,keyY,green,face);
-            float still = (1.0-smoothstep(0.012,0.056,motion)) * (1.0-smoothstep(0.16,0.42,abs(old-centre)));
-            centre = mix(centre,old,0.42*still);
-        }
-
-        float sum = 0.0, total = 0.0, nearScreen = 0.0;
+        float centre = stableScreen(rgb,textureCoordinate3,unitCC,keySat,keyNorm,keyY,green,face,true);
+        float sum = 0.0, total = 0.0, nearScreen = 0.0, second = 0.0;
         // The inner ring repairs isolated holes; the second ring controls
         // feather width. Never average the source colour or the face texture.
         for (int i=0; i<8; ++i) {
@@ -74,12 +85,13 @@ static const char* kScreenEdges = R"GLSL(
             float r = i<4 ? 1.0 : 1.0+smoothness*2.8;
             vec2 uv = clamp(textureCoordinate+vec2(x,y)*pixelStep*r,vec2(0.0),vec2(1.0));
             vec3 q = texture2D(inputImageTexture,uv).rgb;
-            float amount = screenAmount(q,unitCC,keySat,keyNorm,keyY,green,face);
+            float amount = stableScreen(q,uv,unitCC,keySat,keyNorm,keyY,green,face,i<4);
             vec3 dc = q-rgb;
             float guide = 1.0 / (1.0+dot(dc,dc)*mix(110.0,18.0,smoothness));
             float w = (i<4 ? 1.0 : 0.58) * guide;
             sum += amount*w;
             total += w;
+            second = max(second,min(nearScreen,amount));
             nearScreen = max(nearScreen,amount);
         }
         float average = sum/max(total,0.001);
@@ -104,7 +116,9 @@ static const char* kScreenEdges = R"GLSL(
         // from the transition by local context; preserve Rec.709 brightness.
         float excess = max(0.0,peak - mix(0.58*rgb.r+0.42*other,max(rgb.r,other),0.72));
         float pure = smoothstep(0.14,0.25,length(rgbToCbCr(rgb))/max(peak,0.12));
-        float edge = max(nearScreen,smoothstep(0.001,0.2,bg));
+        // A single noisy tap must not pulse the full despill on an opaque
+        // strand. Retain strong support from a real edge or the matte itself.
+        float edge = max(mix(second,nearScreen,0.60),smoothstep(0.001,0.2,bg));
         float reflected = max(face,4.0*person*(1.0-person));
         float influence = max(edge,reflected*(1.0-pure));
         float amount = min(0.33,excess) * spill * influence;

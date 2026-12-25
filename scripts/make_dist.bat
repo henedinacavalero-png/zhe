@@ -56,10 +56,6 @@ for %%F in (skin_retouch_160.onnx ModelScope-NOTICE.txt Apache-2.0.txt) do (
     copy /y "%APP%\models\%%F" "%DIST%\models\" >nul || goto :failcopy
 )
 xcopy /y /q "%APP%\res\*" "%DIST%\res\" >nul || goto :failcopy
-if exist "%ROOT%\luts" (
-    if not exist "%DIST%\luts" md "%DIST%\luts"
-    xcopy /y /q "%ROOT%\luts\*.cube" "%DIST%\luts\" >nul 2>&1
-)
 if exist "%ROOT%\backgrounds" (
     if not exist "%DIST%\backgrounds" md "%DIST%\backgrounds"
     xcopy /y /q "%ROOT%\backgrounds\*.png" "%DIST%\backgrounds\" >nul 2>&1
@@ -127,8 +123,6 @@ rem deterministic and strictly valid JSON (no trailing comma).
 >> "%DIST%\config.json" echo   "tint": 0.00,
 >> "%DIST%\config.json" echo   "tone_style": 0,
 >> "%DIST%\config.json" echo   "tone_strength": 0.00,
->> "%DIST%\config.json" echo   "lut_path": "",
->> "%DIST%\config.json" echo   "lut_strength": 0.00,
 >> "%DIST%\config.json" echo   "mirror": false,
 >> "%DIST%\config.json" echo   "preset": "original",
 >> "%DIST%\config.json" echo   "push": true,

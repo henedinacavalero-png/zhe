@@ -22,11 +22,10 @@
 #include "beauty/animated_fx_filter.h"
 #include "beauty/beauty_engine.h"
 #include "beauty/chroma_key_filter.h"
-#include "beauty/cube_lut.h"
-#include "beauty/overlay_filter.h"
 #include "capture/camera_props.h"
 #include "config.h"
 #include "presets.h"
+#include "ui/preview_pipeline.h"
 #include "ui/ui_theme.h"
 
 struct UiState {
@@ -44,7 +43,7 @@ struct UiState {
     bool pushEnabled = true;
     bool pushConnected = false;
     unsigned long long sentFrames = 0;
-    std::string status;
+    preview::State pictureState = preview::State::Starting;
     CameraProps* props = nullptr;   // hardware controls of the live camera (may be null)
 
     // --- redesigned 4-zone workbench state ---
@@ -52,15 +51,13 @@ struct UiState {
     int drawer = 0;
     int beautySubTab = 0;    // 0 = 美肤, 1 = 五官整形
     int sculptTab = 0;       // 0=比例 1=脸型 2=眼睛 3=鼻子 4=嘴巴 5=眉毛 6=其他
-    int colorSubTab = 0;     // 0 = 风格与 LUT, 1 = 专业调色
+    int colorSubTab = 0;     // 0 = 风格, 1 = 专业调色
     int exprSubTab = 0;      // 面部贴纸
-    int fxSubTab = 0;        // 0 = 抖音特效, 1 = 氛围粒子
     int frameSubTab = 0;     // 画面构图
     int faceTrackState = 0;  // 0=未加载 1=加载中 2=就绪(已检测到人脸) 3=就绪(未检测到) 4=失败
     int segState = 0;        // 0=未加载 1=加载中 2=已就绪 3=失败 (AI 前景抠图)
     int aiMatteQuality = 0;      // User preference: 0=自动 1=高清 2=均衡 3=极速
     bool chromaProtectActive = false;     // A valid person mask is actually applied to the key.
-    ExpressionLiveState liveExpr;
     std::vector<StickerEntry> stickers;
     bool stickerRefreshRequested = false;
     bool stickerImportRequested = false;
@@ -113,12 +110,6 @@ struct UiState {
     std::string cameraError;              // last camera open/stream error shown on standby card
     bool softcamRegistered = true;
     bool registerSoftcamRequested = false;
-    std::vector<LutEntry> luts;
-    bool lutRefreshRequested = false;
-    bool lutImportRequested = false;
-    std::vector<OverlayEntry> overlays;
-    bool overlayRefreshRequested = false;
-    bool overlayImportRequested = false;
     int outW = 0;            // active sender size, or render size when not sending
     int outH = 0;
     float fps = 0.0f;
@@ -129,7 +120,6 @@ struct UiState {
     bool saveSceneFailed = false;  // last SaveUserPreset failed (scene auto-save)
     std::string saveSceneError;    // error message from failed scene save
     bool captureAlive = true;    // false if MF capture thread stopped unexpectedly
-    uint64_t frameStamp = 0;     // bumped by the app once per processed frame
 
     // v5.5: space-key one-click hide / restore all effects
     bool allEffectsHidden = false;
@@ -144,15 +134,11 @@ struct UiState {
     // 0=toggleHide 1=split 2=mirror 3=grid 4=snapshot 5=crop 6=save
     int recordingHotkey = -1;
 
-    // v5.4.0: autostart, logs shortcut, debounced auto-save indicator, outside-canvas light hint
+    // v5.4.0: autostart, logs shortcut, debounced auto-save indicator
     bool autoStartEnabled = false;
     bool autoStartToggleRequested = false;
     bool openLogsRequested = false;
     double autoSavedUntilTickMs = 0.0;
-    bool lightHintVisible = false;
-    std::string lightHintText;
-    bool lightHintAcceptRequested = false;
-    bool lightHintDismissRequested = false;
 };
 
 class PreviewWindow {
@@ -164,22 +150,14 @@ public:
                 const std::string& extraGlyphUtf8 = {});
     void Destroy();
 
-    // Uploads a new preview frame (if frameStamp changed) into the D3D11 textures
-    // so the caller can release its frame mutex BEFORE running ImGui/VSync Present.
-    void UploadFrame(const uint8_t* rgba, int imgWidth, int imgHeight, const uint8_t* rawRgba,
-                     uint64_t frameStamp, bool splitCompare, bool portraitOutput);
-
-    // Renders one UI frame. Returns false when the window has been closed.
-    // Both RGBA buffers and their dimensions are in final output orientation.
-    // rawRgba is optional and only used when ui.splitCompare is enabled.
-    bool Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int imgHeight,
-              const uint8_t* rawRgba = nullptr);
+    // The UI owns this pair for the entire upload / draw / Present cycle.
+    bool Pump(UiState& ui, const preview::FramePair* frame);
 
     bool ShouldClose() const { return closed_; }
     void ShowFromTray();
     void SetCloseToTray(bool enabled) { closeToTray_ = enabled; }
     bool IsVisibleAndRestored() const;
-    bool IsForeground() const;
+    bool CanPresent();  // UI thread only, outside all video control locks
 
     // Window handle, used as the owner of modal driver dialogs.
     HWND Handle() const { return hwnd_; }
@@ -193,9 +171,10 @@ private:
     void CreateRenderTarget();
     void ReleaseRenderTarget();
     bool EnsureTexture(int width, int height);
-    void UpdateTexture(const uint8_t* rgba, int width, int height);
+    bool UpdateTexture(const uint8_t* rgba, int width, int height);
     bool EnsureRawTexture(int width, int height);
-    void UpdateRawTexture(const uint8_t* rgba, int width, int height);
+    bool UpdateRawTexture(const uint8_t* rgba, int width, int height);
+    bool UploadFrame(const preview::FramePair* frame, bool splitCompare);
     struct StickerThumb {
         ID3D11Texture2D* tex = nullptr;
         ID3D11ShaderResourceView* srv = nullptr;
@@ -232,7 +211,11 @@ private:
     int                         rawTexHeight_ = 0;
     uint64_t                    lastFrameStamp_ = 0;
     bool                        lastSplitPair_ = false;
-    bool                        lastPortraitOutput_ = false;
+    bool                        occluded_ = false;
+    uint64_t                    nextTestMs_ = 0;
+    preview::Presentation       presentation_;
+    double                      pumpStartMs_ = 0;
+    unsigned                    pumpFrames_ = 0;
     float                       moveStartX_ = 0.0f, moveStartY_ = 0.0f;
     int                         texWidth_ = 0;
     int                         texHeight_ = 0;

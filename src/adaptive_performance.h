@@ -79,6 +79,8 @@ struct PerformanceWindow {
     double seconds = 0, input = 0, processed = 0, fresh = 0;
     double chainMs = 0, chainP95 = 0, convertMs = 0, inferenceMs = 0;
     int target = 30, masks = 0, busy = 0, missing = 0, failures = 0;
+    int compositeFailures = 0, backgroundOnly = 0, longFrames = 0;
+    bool compatibility = false, outputStalled = false;
     bool pushing = false, reducible = false;
 };
 
@@ -111,7 +113,9 @@ public:
         preference_ = preference;
         rvm_ = rvm;
         manual_ = manualFluent;
-        const bool fast = !ai || !rvm || preference == 3 || (manualFluent && preference == 0);
+        // Fluent controls retouch and screen protection; it must not pin Auto
+        // to Fast forever on a machine with ample headroom.
+        const bool fast = !ai || !rvm || preference == 3;
         ceiling_ = fast ? MatteEngine::FastMediaPipe : preference == 2 ? MatteEngine::RvmBalanced
                                                                         : MatteEngine::RvmHairHd;
         current_ = !fast && preference == 0 ? MatteEngine::RvmBalanced : ceiling_;
@@ -140,14 +144,23 @@ public:
         }
         const double supply = std::min(w.input, double(w.target));
         const double budget = 1000.0 / supply;
-        const bool render = w.processed < .90*supply && w.chainMs > .85*budget;
-        const bool output = w.pushing && w.fresh < .90*w.processed && w.convertMs > .50*budget;
+        const bool jitter = w.chainP95 > 1.5*budget || w.longFrames > 0;
+        const bool render = w.processed < .90*supply && (w.chainMs > .85*budget || jitter);
+        const bool output = w.pushing && (w.outputStalled ||
+                            (w.fresh < .90*w.processed && w.convertMs > .50*budget));
         const bool missing = w.masks > 0 && w.missing > .15*w.masks;
         const bool behind = w.masks > 0 && w.busy > .20*w.masks;
         const bool failed = ai_ && w.failures >= 3;
         const bool matte = ai_ && (failed || missing || behind || w.inferenceMs > 1.05*budget);
-        reason_ = failed ? "model-error" : matte ? "matte" : render ? "render" : output ? "output" :
-                  w.input < .80*w.target ? "source" : "ok";
+        reason_ = w.compositeFailures ? "composite" : failed ? "model-error" :
+                  w.backgroundOnly ? "no-matte" : matte ? "matte" : render ? "render" :
+                  output ? "output" : jitter ? "long-frame" : w.input < .80*w.target ? "source" :
+                  w.compatibility ? "compatible" : "ok";
+        if (w.compositeFailures && !failed) {
+            // The mask is available. Changing the inference tier cannot fix GL.
+            ResetWindow();
+            return;
+        }
 
         // When capture and processing stall together the measured supply can
         // hide overload. Require long processing times too, not just a slow camera.
@@ -157,9 +170,9 @@ public:
         if (stalled_ >= 2) emergency_ = reducePreview_ = true;
         if (emergency_ && stall) reason_ = "stall";
         // Cut preview work first. Keep the sender and manual controls independent.
-        renderSlow_ = render || output ? renderSlow_+1 : 0;
+        renderSlow_ = render || output || jitter ? renderSlow_+1 : 0;
         if (renderSlow_ >= 3) reducePreview_ = true;
-        const bool spare = !stall && !render && !output && w.processed >= .95*supply &&
+        const bool spare = !stall && !render && !output && !jitter && w.processed >= .95*supply &&
                            w.chainMs < .72*budget && w.chainP95 < budget;
         renderHealthy_ = spare ? renderHealthy_+1 : 0;
         if (renderHealthy_ >= 3) emergency_ = false;

@@ -75,17 +75,6 @@ const LipShade& GetBrowColor(int index) {
     return kColors[index];
 }
 
-const LipShade& GetContactShade(int index) {
-    static const LipShade kColors[kContactShadeCount] = {
-        {"焦糖暖棕", 0.58f, 0.38f, 0.22f},
-        {"混血雾灰", 0.52f, 0.56f, 0.62f},
-        {"星河微蓝", 0.32f, 0.48f, 0.68f},
-        {"通透亮黑", 0.16f, 0.17f, 0.20f},
-    };
-    if (index < 0 || index >= kContactShadeCount) return kColors[0];
-    return kColors[index];
-}
-
 namespace {
 #include "natural_makeup_materials.inc"
 
@@ -101,7 +90,7 @@ constexpr char kMakeupShader[] = R"(
     uniform float aspect;
     uniform vec2 pixelStep;
     uniform vec4 mouthRect, cheekRect, leftRect, rightRect;
-    uniform vec4 lip, blush, shadow, brow, lens;
+    uniform vec4 lip, blush, shadow, brow;
     uniform int lipFinish;
     uniform float teeth, contour, noseFlush, brightEye, brownLiner, inkScale;
     uniform vec4 eyeL, eyeR;
@@ -232,14 +221,6 @@ constexpr char kMakeupShader[] = R"(
         if (eyeArea) {
             vec4 eye = leftSide ? eyeL : eyeR;
             float aperture = max(-eyeMask.b,0.0);
-            if (aperture > 0.001 && lens.a > 0.001) {
-                float d = length(pos-eye.xy)/eye.z;
-                float rim = smoothstep(0.68,0.92,d)*(1.0-smoothstep(0.92,1.02,d));
-                float ring = smoothstep(0.22,0.44,d)*(1.0-smoothstep(0.76,0.96,d));
-                vec3 tint = mix(rgb, lens.rgb*(0.7075+0.6175*y), ring*0.78)*(1.0-0.315*rim);
-                float gate = (1.0-smoothstep(0.36,0.62,y))*(1.0-smoothstep(0.82,1.02,d));
-                rgb = mix(rgb,tint,aperture*gate*lens.a*weight*0.76);
-            }
             if (aperture > 0.001 && brightEye > 0.001) {
                 vec3 lift = rgb + (1.0-rgb)*(0.22*smoothstep(0.20,0.70,lum(rgb)));
                 lift = (lift-0.45)*(1.0+0.24*brightEye)+0.45;
@@ -556,7 +537,7 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
     if (!filter_) return;
     const bool want = p.lipstick > 0.001f || p.blusher > 0.001f || p.contour > 0.001f ||
                       p.eyeMakeup > 0.001f || p.aegyoSal > 0.001f ||
-                      p.contactLens > 0.001f || p.brightEye > 0.001f || p.whitenTeeth > 0.001f ||
+                      p.brightEye > 0.001f || p.whitenTeeth > 0.001f ||
                       p.darkCircle > 0.001f || p.nasolabial > 0.001f || p.eyebrow > 0.001f;
     const float aspect = float(width_) / float(height_);
     bool on = want && lm.valid && lm.weight > 0.015f;
@@ -611,7 +592,6 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
         pigment("brow",GetBrowColor(p.browColor),p.eyebrow);
         // Coverage already carries the staged strength of every eye layer.
         pigment("shadow",GetEyeStyle(p.eyeStyle),p.eyeMakeup > 0.001f ? 1.0f : 0.0f);
-        pigment("lens",GetContactShade(p.contactShade),p.contactLens);
         prog->SetUniformValue("lipFinish",p.lipFinish);
         prog->SetUniformValue("teeth",p.whitenTeeth*open);
         prog->SetUniformValue("contour",p.contour);

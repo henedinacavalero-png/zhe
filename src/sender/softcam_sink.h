@@ -20,9 +20,21 @@ struct SoftcamStats {
     double queueMs = 0, convertMs = 0, captureToSendMs = -1;
     // Every completed call, including repeats. No receiver acknowledgement implied.
     double sendMs = 0, gapMs = 0, maxGapMs = 0;
-    // Stats(true) only: nearest ranks over the last 4096 fresh frames.
+    // Fresh = a newly submitted slot actually sent, regardless of pixels or seq.
+    // The privacy placeholders are a subset of fresh, never counted again on repeat.
+    uint64_t backgroundFresh = 0;
+    uint64_t repeatStreak = 0, maxRepeatStreak = 0;  // consecutive repeat calls
+    uint64_t longFreshGaps = 0;  // closed fresh-to-fresh gaps > 2 target periods
+    // Ages since the last fresh / non-placeholder fresh send entry (Start until
+    // the first such frame). Sampled even during stalls; frozen at Stop.
+    double freshAgeMs = 0, pictureAgeMs = 0;
+    double maxFreshGapMs = 0;  // since Start, includes open gap after first fresh
+    // Stats(true) only: nearest ranks over the last 4096 fresh sends, not a
+    // wall-time window. Gaps are between send entries, indexed by the later
+    // fresh send; no sample for the first frame, repeats or open gap. -1 if empty.
     double queueP50Ms = -1, queueP95Ms = -1, captureP50Ms = -1, captureP95Ms = -1;
     double convertP50Ms = -1, convertP95Ms = -1, sendP50Ms = -1, sendP95Ms = -1;
+    double freshGapP95Ms = -1, freshGapP99Ms = -1;
 };
 
 class SoftcamSink {
@@ -34,7 +46,7 @@ public:
     void Stop();
     // Queues a top-down RGBA frame. Input geometry may change between pushes.
     void Push(const uint8_t* rgba, int width, int height, int64_t captureTickMs = 0,
-              uint64_t frameSeq = 0);
+              uint64_t frameSeq = 0, bool backgroundOnly = false);
 
     bool IsConnected() const;
     // Coherent snapshot, reset on successful Start. Request percentiles infrequently.
@@ -60,8 +72,9 @@ private:
         uint64_t seq;
         Clock::time_point queued;
         Clock::duration packed;  // producer-side conversion, attached to this slot
+        bool backgroundOnly;
     };
-    struct Timing { double queue, convert, capture, send; };
+    struct Timing { double queue, convert, capture, send, freshGap; };
     static constexpr size_t kHistory = 4096;
 
     // Serialize camera lifetime separately. Never hold mutex_ during a join or
@@ -85,5 +98,6 @@ private:
     bool hasNew_ = false;
     bool slotIsBgr_ = false;
     SoftcamStats stats_;
+    Clock::time_point lastFresh_{}, lastPicture_{}, stoppedAt_{};
     std::vector<Timing> history_;
 };

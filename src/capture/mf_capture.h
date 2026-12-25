@@ -30,19 +30,21 @@ public:
     bool WaitReady(int timeoutMs) override;
     void Stop() override;
 
-    int Width() const override { return width_.load(); }
-    int Height() const override { return height_.load(); }
-    const std::string& DeviceName() const override { return deviceName_; }
-    const std::string& LastError() const override { return lastError_; }
-    bool IsStreaming() const override { return streaming_.load(); }
-    CameraProps* Props() override { return props_.get(); }
+    int Width() const override;
+    int Height() const override;
+    const std::string& DeviceName() const override;
+    const std::string& LastError() const override;
+    bool IsStreaming() const override;
+    bool Finished() const override;
+    CameraProps* Props() override;
+    static bool WorkerActive();
 
     // 2B: negotiated mode + native capability enumeration.
-    const AppliedCapture& Applied() const override { return applied_; }
+    const AppliedCapture& Applied() const override;
     int EnumerateFormats(std::vector<NativeFormat>& out) const override;
 
     // Friendly names of all video capture devices (UTF-8). Returns count.
-    static int EnumerateDevices(std::vector<std::string>& names);
+    static int EnumerateDevices(std::vector<std::string>& names, std::vector<std::string>* paths = nullptr);
 
     // Opens the device, walks its native media types and merges duplicates.
     static int EnumerateFormatsForDevice(int deviceIndex, std::vector<NativeFormat>& out);
@@ -50,6 +52,15 @@ public:
     static CaptureConfig Recommend(const std::vector<NativeFormat>& formats);
 
 private:
+    // Only Session is visible to the worker. A driver blocked in ReadSample can
+    // outlive the UI owner, but not the storage it uses or a live app callback.
+    struct Session;
+    std::shared_ptr<Session> session_;
+    std::thread thread_;
+    mutable std::string errorCopy_;
+};
+
+struct MfCapture::Session {
     struct OpenProfile {
         const char* name = "";
         bool hwTransforms = true;
@@ -65,6 +76,7 @@ private:
     bool OpenInternal(const OpenProfile& prof);
     void CloseInternal();
     void SetError(const std::string& msg);
+    template<class... Args> void Trace(const char* format, Args... args);
     void RefreshCurrentFormat(IMFSourceReader* reader);
     bool DeliverSample(IMFSample* sample, long long timestamp);
 
@@ -73,21 +85,19 @@ private:
     bool ApplyCaptureConfig(IMFSourceReader* reader, const CaptureConfig& cfg,
                             bool preferUncompressed, std::string& why);
 
-    std::thread             thread_;
-    std::atomic<bool>       running_{false};
+    std::mutex              callbackMutex_;
+    std::atomic<bool>       running_{true};
+    std::atomic<bool>       finished_{false};
     std::atomic<bool>       ready_{false};
     std::atomic<bool>       streaming_{false};
-    std::atomic<bool>       openFailed_{false};
+    bool                    identityMismatch_ = false;
     std::atomic<int>        width_{0};
     std::atomic<int>        height_{0};
 
-    int                     reqWidth_ = 1280;
-    int                     reqHeight_ = 720;
-    int                     reqFps_ = 30;
     int                     deviceIndex_ = 0;
     CaptureConfig           cfg_;
     AppliedCapture          applied_;
-    FrameCallback           callback_;
+    ICaptureSource::FrameCallback callback_;
 
     std::mutex              readyMutex_;
     std::condition_variable readyCv_;

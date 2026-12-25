@@ -39,7 +39,7 @@ public:
     const AppliedCapture& Applied() const override;
     int EnumerateFormats(std::vector<NativeFormat>& out) const override;
 
-    static int EnumerateDevices(std::vector<std::string>& names);
+    static int EnumerateDevices(std::vector<std::string>& names, std::vector<std::string>* paths = nullptr);
     static int EnumerateFormatsForDevice(int deviceIndex, std::vector<NativeFormat>& out);
     static CaptureConfig Recommend(const std::vector<NativeFormat>& formats);
 

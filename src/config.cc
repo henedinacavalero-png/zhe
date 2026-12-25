@@ -266,13 +266,8 @@ void ApplyPreset(Preset p, BeautyParams& params) {
         params.eyeMakeup = 0.0f;
         params.eyeStyle = 0;
         params.aegyoSal = 0.0f;
-        params.contactLens = 0.0f;
-        params.contactShade = 0;
         params.brightEye = 0.0f;
         params.whitenTeeth = 0.0f;
-        params.videoFxStyle = 0;
-        params.lutPath.clear();
-        params.lutStrength = 0.0f;
     };
     switch (p) {
         case Preset::Natural:
@@ -403,7 +398,6 @@ void ApplyMakeupPreset(int index, BeautyParams& p) {
     p.contour = 0.0f;
     p.eyeMakeup = 0.0f; p.eyeStyle = 0;
     p.aegyoSal = 0.0f;
-    p.contactLens = 0.0f; p.contactShade = 0;
     p.eyebrow = 0.0f; p.browStyle = p.browColor = 0;
     p.brightEye = 0.0f;
     p.whitenTeeth = 0.0f;
@@ -418,13 +412,12 @@ void ApplyMakeupPreset(int index, BeautyParams& p) {
             p.brightEye = 3.0f;
             p.whitenTeeth = 2.5f;
             break;
-        case 2:  // 纯欲蜜桃妆: juicy peach bite lip + drunk blush + peach shadow + prominent aegyo-sal + brown contacts
+        case 2:  // 纯欲蜜桃妆: juicy peach bite lip + drunk blush + peach shadow + prominent aegyo-sal
             p.lipstick = 5.0f; p.lipstickColor = 2; p.lipFinish = 2;
             p.blusher = 4.6f;  p.blusherStyle = 1;
             p.contour = 2.5f;
             p.eyeMakeup = 4.5f; p.eyeStyle = 5;
             p.aegyoSal = 4.8f;
-            p.contactLens = 3.8f; p.contactShade = 0;
             p.eyebrow = 2.8f;  p.browColor = 2;
             p.brightEye = 4.0f;
             p.whitenTeeth = 3.0f;
@@ -435,7 +428,6 @@ void ApplyMakeupPreset(int index, BeautyParams& p) {
             p.contour = 4.0f;
             p.eyeMakeup = 4.5f; p.eyeStyle = 3;
             p.aegyoSal = 3.8f;
-            p.contactLens = 3.2f; p.contactShade = 3;
             p.eyebrow = 3.6f;  p.browColor = 0;
             p.brightEye = 4.2f;
             p.whitenTeeth = 3.5f;
@@ -456,18 +448,16 @@ void ApplyMakeupPreset(int index, BeautyParams& p) {
             p.contour = 3.4f;
             p.eyeMakeup = 5.0f; p.eyeStyle = 0;
             p.aegyoSal = 3.4f;
-            p.contactLens = 3.5f; p.contactShade = 0;
             p.eyebrow = 3.2f;  p.browColor = 2;
             p.brightEye = 3.5f;
             p.whitenTeeth = 2.8f;
             break;
-        case 6:  // 清冷轻欧美: dry-rose matte + sculpted contour + light smoky shadow + misty gray contacts
+        case 6:  // 清冷轻欧美: dry-rose matte + sculpted contour + light smoky shadow
             p.lipstick = 5.2f; p.lipstickColor = 7; p.lipFinish = 0;
             p.blusher = 3.2f;  p.blusherStyle = 3;
             p.contour = 5.8f;
             p.eyeMakeup = 5.5f; p.eyeStyle = 4;
             p.aegyoSal = 2.0f;
-            p.contactLens = 4.6f; p.contactShade = 1;
             p.eyebrow = 4.4f;  p.browColor = 0;
             p.brightEye = 4.0f;
             p.whitenTeeth = 3.5f;
@@ -522,17 +512,12 @@ void ApplyRecommendedBeauty(BeautyParams& params) {
     params.eyeMakeup = 0.0f;
     params.eyeStyle = 0;
     params.aegyoSal = 0.0f;
-    params.contactLens = 0.0f;
-    params.contactShade = 0;
     params.brightEye = 0.0f;
     params.whitenTeeth = 0.0f;
-    params.autoColorAlign = false;
     params.shadowLift = params.highlightRoll = params.faceLight = params.softGlow = 0.0f;
     params.contrast = params.vibrance = params.warmth = params.tint = 0.0f;
     params.toneStyle = 0;
     params.toneStrength = 0.0f;
-    params.lutPath.clear();
-    params.lutStrength = 0.0f;
     params.muteSkin = params.muteWarp = params.muteMakeup = params.muteFilter = false;
 }
 
@@ -602,8 +587,7 @@ Preset MatchPreset(const BeautyParams& params) {
             fabsf(probe.warmth - params.warmth) < 0.01f &&
             fabsf(probe.tint - params.tint) < 0.01f &&
             probe.toneStyle == params.toneStyle &&
-            fabsf(probe.toneStrength - params.toneStrength) < 0.01f &&
-            fabsf(probe.lutStrength - params.lutStrength) < 0.01f) {
+            fabsf(probe.toneStrength - params.toneStrength) < 0.01f) {
             return p;
         }
     }
@@ -642,8 +626,6 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     if (!GetFloat(json, "eye_makeup", cfg.beauty.eyeMakeup)) MigrateLegacyEyes(json, cfg.beauty);
     else GetInt(json, "eye_style", cfg.beauty.eyeStyle);
     GetFloat(json, "aegyo_sal", cfg.beauty.aegyoSal);
-    GetFloat(json, "contact_lens", cfg.beauty.contactLens);
-    GetInt(json, "contact_shade", cfg.beauty.contactShade);
     GetFloat(json, "bright_eye", cfg.beauty.brightEye);
     GetFloat(json, "whiten_teeth", cfg.beauty.whitenTeeth);
     {
@@ -651,9 +633,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
         GetFloat(json, "lipstick_color", lipColorIdx);
         cfg.beauty.lipstickColor = (int)lipColorIdx;
     }
-    // Colour / light / LUT pass. Old config.json files simply lack these keys
-    // and keep the clean defaults (autoColorAlign=true aligns dim/blue cams).
-    GetBool(json, "auto_color_align", cfg.beauty.autoColorAlign);
+    // Colour / light pass. Old config.json files simply lack these keys.
     GetFloat(json, "shadow_lift", cfg.beauty.shadowLift);
     GetFloat(json, "highlight_roll", cfg.beauty.highlightRoll);
     GetFloat(json, "face_light", cfg.beauty.faceLight);
@@ -668,8 +648,6 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
         cfg.beauty.toneStyle = (int)style;
     }
     GetFloat(json, "tone_strength", cfg.beauty.toneStrength);
-    GetString(json, "lut_path", cfg.beauty.lutPath);
-    GetFloat(json, "lut_strength", cfg.beauty.lutStrength);
 
     // Framing / transform pass
     GetFloat(json, "zoom", cfg.beauty.zoom);
@@ -694,16 +672,7 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     GetBool(json, "portrait_916", cfg.beauty.portrait916);
     GetBool(json, "portrait_native", cfg.beauty.portraitNative);
 
-    // GPU Douyin creative effects, ambient animations & face stickers
-    GetInt(json, "video_fx_style", cfg.beauty.videoFxStyle);
-    GetFloat(json, "video_fx_strength", cfg.beauty.videoFxStrength);
-    GetInt(json, "anim_style", cfg.beauty.animStyle);
-    GetFloat(json, "anim_strength", cfg.beauty.animStrength);
-    GetFloat(json, "anim_speed", cfg.beauty.animSpeed);
-    GetBool(json, "expr_smile", cfg.beauty.exprSmile);
-    GetBool(json, "expr_mouth", cfg.beauty.exprMouth);
-    GetBool(json, "expr_wink", cfg.beauty.exprWink);
-    GetBool(json, "expr_brow", cfg.beauty.exprBrow);
+    // Face stickers
     GetString(json, "sticker_path", cfg.beauty.stickerPath);
     GetFloat(json, "sticker_scale", cfg.beauty.stickerScale);
     GetFloat(json, "sticker_offset_y", cfg.beauty.stickerOffsetY);
@@ -711,14 +680,6 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
         cfg.beauty.stickerLegacyPlacement = !cfg.beauty.stickerPath.empty() &&
             (std::fabs(cfg.beauty.stickerScale-1) > 0.001f || std::fabs(cfg.beauty.stickerOffsetY) > 0.001f);
     }
-
-    // Overlay / PNG border & mask pass
-    GetString(json, "overlay_path", cfg.beauty.overlayPath);
-    GetInt(json, "overlay_mode", cfg.beauty.overlayMode);
-    GetInt(json, "overlay_blend", cfg.beauty.overlayBlend);
-    GetFloat(json, "overlay_opacity", cfg.beauty.overlayOpacity);
-    GetFloat(json, "overlay_scale", cfg.beauty.overlayScale);
-    GetFloat(json, "overlay_margin", cfg.beauty.overlayMargin);
 
     // Smart Matting (AI Portrait Matting + Green/Blue Screen + Bokeh Blur)
     GetBool(json, "chroma_enabled", cfg.beauty.chromaEnabled);
@@ -781,7 +742,6 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
         {"sc_small_face", &sc.smallFace, true},
         {"sc_carve_face", &sc.carveFace, true},
         {"sc_v_face", &sc.vFace, true},
-        {"sc_narrow_face", &sc.narrowFace, true},
         {"sc_cheekbone", &sc.cheekbone, false},
         {"sc_cheekbone_l", &sc.cheekboneL, false},
         {"sc_cheekbone_r", &sc.cheekboneR, false},
@@ -881,7 +841,6 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     clamp01(cfg.beauty.contour);
     clamp01(cfg.beauty.eyeMakeup);
     clamp01(cfg.beauty.aegyoSal);
-    clamp01(cfg.beauty.contactLens);
     clamp01(cfg.beauty.brightEye);
     clamp01(cfg.beauty.whitenTeeth);
     if (cfg.beauty.browStyle < 0 || cfg.beauty.browStyle >= kBrowStyleCount) cfg.beauty.browStyle = 0;
@@ -892,15 +851,6 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     if (cfg.beauty.blusherStyle < 0 || cfg.beauty.blusherStyle >= kBlushStyleCount)
         cfg.beauty.blusherStyle = 0;
     if (cfg.beauty.eyeStyle < 0 || cfg.beauty.eyeStyle >= kEyeStyleCount) cfg.beauty.eyeStyle = 0;
-    if (cfg.beauty.contactShade < 0 || cfg.beauty.contactShade >= kContactShadeCount)
-        cfg.beauty.contactShade = 0;
-    if (cfg.beauty.videoFxStyle < 0 || cfg.beauty.videoFxStyle >= kVideoFxCount)
-        cfg.beauty.videoFxStyle = 0;
-    clamp01(cfg.beauty.videoFxStrength);
-    if (cfg.beauty.animStyle < 0 || cfg.beauty.animStyle >= kAnimStyleCount)
-        cfg.beauty.animStyle = 0;
-    clamp01(cfg.beauty.animStrength);
-    clamp01(cfg.beauty.animSpeed);
     if (cfg.beauty.stickerScale < 0.4f) cfg.beauty.stickerScale = 0.4f;
     if (cfg.beauty.stickerScale > 2.2f) cfg.beauty.stickerScale = 2.2f;
     if (cfg.beauty.stickerOffsetY < -0.5f) cfg.beauty.stickerOffsetY = -0.5f;
@@ -910,7 +860,6 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     clamp01(cfg.beauty.faceLight);
     clamp01(cfg.beauty.softGlow);
     clamp01(cfg.beauty.toneStrength);
-    clamp01(cfg.beauty.lutStrength);
     auto clampSigned = [](float& v) { if (v < -5.0f) v = -5.0f; if (v > 5.0f) v = 5.0f; };
     clampSigned(cfg.beauty.chin);
     clampSigned(cfg.beauty.forehead);
@@ -927,14 +876,6 @@ bool LoadConfig(const std::string& path, AppConfig& cfg) {    const std::string 
     if (cfg.beauty.panY < -1.0f) cfg.beauty.panY = -1.0f;
     if (cfg.beauty.panY > 1.0f) cfg.beauty.panY = 1.0f;
     cfg.beauty.rotation = cfg.beauty.rotation & 3;
-    if (cfg.beauty.overlayMode < 0 || cfg.beauty.overlayMode >= kOverlayModeCount)
-        cfg.beauty.overlayMode = 0;
-    cfg.beauty.overlayBlend = (cfg.beauty.overlayBlend == 1) ? 1 : 0;
-    clamp01(cfg.beauty.overlayOpacity);
-    if (cfg.beauty.overlayScale < 0.05f) cfg.beauty.overlayScale = 0.05f;
-    if (cfg.beauty.overlayScale > 0.60f) cfg.beauty.overlayScale = 0.60f;
-    if (cfg.beauty.overlayMargin < 0.0f) cfg.beauty.overlayMargin = 0.0f;
-    if (cfg.beauty.overlayMargin > 0.12f) cfg.beauty.overlayMargin = 0.12f;
     auto clampUnit = [](float& v) { if (v < 0.0f) v = 0.0f; if (v > 1.0f) v = 1.0f; };
     cfg.beauty.chromaKeyMode = (cfg.beauty.chromaKeyMode == 1) ? 1 : 0;
     clampUnit(cfg.beauty.chromaKeyR);
@@ -1019,16 +960,9 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"aegyo_sal\": %.2f,\n", cfg.beauty.aegyoSal);
     out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"contact_lens\": %.2f,\n", cfg.beauty.contactLens);
-    out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"contact_shade\": %d,\n", cfg.beauty.contactShade);
-    out += buf;
     sprintf_s(buf, sizeof(buf), "  \"bright_eye\": %.2f,\n", cfg.beauty.brightEye);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"whiten_teeth\": %.2f,\n", cfg.beauty.whitenTeeth);
-    out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"auto_color_align\": %s,\n",
-              cfg.beauty.autoColorAlign ? "true" : "false");
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"shadow_lift\": %.2f,\n", cfg.beauty.shadowLift);
     out += buf;
@@ -1049,10 +983,6 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     sprintf_s(buf, sizeof(buf), "  \"tone_style\": %d,\n", cfg.beauty.toneStyle);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"tone_strength\": %.2f,\n", cfg.beauty.toneStrength);
-    out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"lut_path\": \"%s\",\n", EscapeJson(cfg.beauty.lutPath).c_str());
-    out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"lut_strength\": %.2f,\n", cfg.beauty.lutStrength);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"zoom\": %.2f,\n", cfg.beauty.zoom);
     out += buf;
@@ -1093,24 +1023,6 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     sprintf_s(buf, sizeof(buf), "  \"portrait_native\": %s,\n",
               cfg.beauty.portraitNative ? "true" : "false");
     out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"video_fx_style\": %d,\n", cfg.beauty.videoFxStyle);
-    out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"video_fx_strength\": %.2f,\n", cfg.beauty.videoFxStrength);
-    out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"anim_style\": %d,\n", cfg.beauty.animStyle);
-    out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"anim_strength\": %.2f,\n", cfg.beauty.animStrength);
-    out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"anim_speed\": %.2f,\n", cfg.beauty.animSpeed);
-    out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"expr_smile\": %s,\n", cfg.beauty.exprSmile ? "true" : "false");
-    out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"expr_mouth\": %s,\n", cfg.beauty.exprMouth ? "true" : "false");
-    out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"expr_wink\": %s,\n", cfg.beauty.exprWink ? "true" : "false");
-    out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"expr_brow\": %s,\n", cfg.beauty.exprBrow ? "true" : "false");
-    out += buf;
     sprintf_s(buf, sizeof(buf), "  \"sticker_path\": \"%s\",\n",
               EscapeJson(cfg.beauty.stickerPath).c_str());
     out += buf;
@@ -1119,19 +1031,6 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
     sprintf_s(buf, sizeof(buf), "  \"sticker_offset_y\": %.2f,\n", cfg.beauty.stickerOffsetY);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"sticker_legacy_placement\": %s,\n", cfg.beauty.stickerLegacyPlacement ? "true" : "false");
-    out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"overlay_path\": \"%s\",\n",
-              EscapeJson(cfg.beauty.overlayPath).c_str());
-    out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"overlay_mode\": %d,\n", cfg.beauty.overlayMode);
-    out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"overlay_blend\": %d,\n", cfg.beauty.overlayBlend);
-    out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"overlay_opacity\": %.2f,\n", cfg.beauty.overlayOpacity);
-    out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"overlay_scale\": %.3f,\n", cfg.beauty.overlayScale);
-    out += buf;
-    sprintf_s(buf, sizeof(buf), "  \"overlay_margin\": %.3f,\n", cfg.beauty.overlayMargin);
     out += buf;
     sprintf_s(buf, sizeof(buf), "  \"chroma_enabled\": %s,\n",
               cfg.beauty.chromaEnabled ? "true" : "false");
@@ -1196,8 +1095,7 @@ bool SaveConfig(const std::string& path, const AppConfig& cfg, std::string& erro
         {"sc_crown_w", sc.crownWidth},         {"sc_crown_wl", sc.crownWidthL},
         {"sc_crown_wr", sc.crownWidthR},       {"sc_mid_face", sc.midFace},
         {"sc_philtrum", sc.philtrum},          {"sc_lower_face", sc.lowerFace},
-        {"sc_small_face", sc.smallFace},        {"sc_carve_face", sc.carveFace},
-        {"sc_v_face", sc.vFace},               {"sc_narrow_face", sc.narrowFace},
+        {"sc_small_face", sc.smallFace},        {"sc_carve_face", sc.carveFace},        {"sc_v_face", sc.vFace},
         {"sc_cheekbone", sc.cheekbone},        {"sc_cheekbone_l", sc.cheekboneL},
         {"sc_cheekbone_r", sc.cheekboneR},     {"sc_jawbone", sc.jawbone},
         {"sc_jawbone_l", sc.jawboneL},         {"sc_jawbone_r", sc.jawboneR},

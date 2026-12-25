@@ -545,7 +545,7 @@ void BuildEye(Tile& tile, const Face& f, const EyeIds& ids, const NaturalMakeupP
     const EyeRecipe& recipe = EyeRecipeFor(p.eyeStyle);
     const EyeAmounts amount = StageEye(recipe,p.eyeMakeup);
     const bool shadow = eyeMakeup && amount.powder > 0.001f;
-    const bool iris = p.contactLens > 0.001f || p.brightEye > 0.001f;
+    const bool iris = p.brightEye > 0.001f;
     const Point axis = f[ids.upper[8]] - f[ids.upper[0]];
     const float width2 = Dot(axis,axis);
     if (width2 < 0.002f*0.002f) { tile.ResetBlink(); return; }

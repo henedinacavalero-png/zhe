@@ -287,6 +287,7 @@ bool SoftcamSink::Start(int width, int height, int targetFps, std::string& error
         // successful thread creation; concurrent Push cannot see partial setup.
         thread_ = std::thread(&SoftcamSink::ThreadMain, this);
         stats_ = {};
+        lastFresh_ = lastPicture_ = Clock::now();
         history_.clear();
         running_ = true;
     } catch (const std::exception& e) {
@@ -309,6 +310,7 @@ void SoftcamSink::Stop() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!running_.exchange(false)) return;
+        stoppedAt_ = Clock::now();
         if (hasNew_) ++stats_.cancelled;
         hasNew_ = false;
         SetEvent(wake_);
@@ -318,7 +320,7 @@ void SoftcamSink::Stop() {
 }
 
 void SoftcamSink::Push(const uint8_t* rgba, int width, int height, int64_t captureTickMs,
-                       uint64_t frameSeq) {
+                       uint64_t frameSeq, bool backgroundOnly) {
     if (!rgba || width < 1 || height < 1 || width > 16384 || height > 16384) return;
     std::lock_guard<std::mutex> lock(mutex_);
     if (!running_) return;
@@ -340,7 +342,8 @@ void SoftcamSink::Push(const uint8_t* rgba, int width, int height, int64_t captu
     }
     if (hasNew_) ++stats_.dropped;
     ++stats_.pushed;
-    slotInfo_ = {width, height, captureTickMs, frameSeq ? frameSeq : stats_.pushed, Clock::now(), packed};
+    slotInfo_ = {width, height, captureTickMs, frameSeq ? frameSeq : stats_.pushed,
+                 Clock::now(), packed, backgroundOnly};
     // SetEvent is sticky across the unlock -> wait transition, and coalesces
     // bursts. Keep the handle protected until the signal has been delivered.
     if (!hasNew_) SetEvent(wake_);
@@ -358,23 +361,31 @@ SoftcamStats SoftcamSink::Stats(bool percentiles) const {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         snapshot = stats_;
+        // A frame already dequeued at Stop may still enter scSendFrame afterwards.
+        const auto now = running_ ? Clock::now() : std::max(stoppedAt_, lastFresh_);
+        using Millis = std::chrono::duration<double, std::milli>;
+        snapshot.freshAgeMs = Millis(now - lastFresh_).count();
+        snapshot.pictureAgeMs = Millis(now - lastPicture_).count();
+        if (snapshot.fresh)
+            snapshot.maxFreshGapMs = std::max(snapshot.maxFreshGapMs, snapshot.freshAgeMs);
         if (!percentiles || history_.empty()) return snapshot;
         samples = history_;
     }
     std::vector<double> values;
     values.reserve(samples.size());
-    auto ranks = [&](double Timing::*field, double& p50, double& p95) {
+    auto ranks = [&](double Timing::*field, size_t low, size_t high, double& a, double& b) {
         values.clear();
         for (const Timing& item : samples) if (item.*field >= 0) values.push_back(item.*field);
         if (values.empty()) return;
         std::sort(values.begin(), values.end());
-        p50 = values[(values.size() - 1) / 2];
-        p95 = values[(values.size() * 95 - 1) / 100];
+        a = values[(values.size() * low - 1) / 100];
+        b = values[(values.size() * high - 1) / 100];
     };
-    ranks(&Timing::queue, snapshot.queueP50Ms, snapshot.queueP95Ms);
-    ranks(&Timing::convert, snapshot.convertP50Ms, snapshot.convertP95Ms);
-    ranks(&Timing::capture, snapshot.captureP50Ms, snapshot.captureP95Ms);
-    ranks(&Timing::send, snapshot.sendP50Ms, snapshot.sendP95Ms);
+    ranks(&Timing::queue, 50, 95, snapshot.queueP50Ms, snapshot.queueP95Ms);
+    ranks(&Timing::convert, 50, 95, snapshot.convertP50Ms, snapshot.convertP95Ms);
+    ranks(&Timing::capture, 50, 95, snapshot.captureP50Ms, snapshot.captureP95Ms);
+    ranks(&Timing::send, 50, 95, snapshot.sendP50Ms, snapshot.sendP95Ms);
+    ranks(&Timing::freshGap, 95, 99, snapshot.freshGapP95Ms, snapshot.freshGapP99Ms);
     return snapshot;
 }
 
@@ -382,6 +393,7 @@ void SoftcamSink::ThreadMain() {
     using namespace std::chrono;
     const auto ms = [](Clock::duration d) { return duration<double, std::milli>(d).count(); };
     const auto period = duration_cast<Clock::duration>(duration<double>(1.0 / targetFps_));
+    const double longGapMs = 2000.0 / targetFps_;
     // One grace per fresh frame; no grace accumulation while idle. Keep the
     // exact fractional period (e.g. 33.333ms) instead of flooring to 33ms.
     // Many 30 Hz UVC cameras exhibit occasional 16/54-56 ms USB transfer jitter;
@@ -470,22 +482,36 @@ void SoftcamSink::ThreadMain() {
                 stats_.convertMs = ms(frame.packed);
                 stats_.captureToSendMs = (frame.captureTickMs > 0 && tick >= frame.captureTickMs)
                     ? double(tick - frame.captureTickMs) : -1;
-                const Timing timing{stats_.queueMs, stats_.convertMs, stats_.captureToSendMs, stats_.sendMs};
+                const double freshGap = stats_.fresh ? ms(sending - lastFresh_) : -1;
+                stats_.maxFreshGapMs = std::max(stats_.maxFreshGapMs, freshGap);
+                if (freshGap > longGapMs) ++stats_.longFreshGaps;
+                lastFresh_ = sending;
+                if (frame.backgroundOnly) ++stats_.backgroundFresh;
+                else lastPicture_ = sending;
+                stats_.repeatStreak = 0;
+                const Timing timing{stats_.queueMs, stats_.convertMs, stats_.captureToSendMs,
+                                    stats_.sendMs, freshGap};
                 if (history_.size() < kHistory) history_.push_back(timing);
                 else history_[stats_.fresh % kHistory] = timing;
                 ++stats_.fresh;
             } else {
                 ++stats_.repeated;
+                ++stats_.repeatStreak;
+                stats_.maxRepeatStreak = std::max(stats_.maxRepeatStreak, stats_.repeatStreak);
             }
             trace = TraceEnabled() && stats_.sent % 30 == 0;
         }
         if (trace) {
             const auto s = Stats(true);
             Logf("[PUSH] fresh=%llu repeat=%llu overwritten=%llu seq=%llu queue=%.2f/%.2fms "
-                 "capture=%.1f/%.1fms convert=%.2f/%.2fms send=%.2f/%.2fms maxGap=%.2fms",
+                 "capture=%.1f/%.1fms convert=%.2f/%.2fms send=%.2f/%.2fms maxGap=%.2fms "
+                 "freshGapP95/P99/max=%.1f/%.1f/%.1fms long=%llu streak=%llu/%llu "
+                 "bgFresh=%llu freshAge=%.1fms pictureAge=%.1fms",
                  s.fresh, s.repeated, s.dropped, s.lastSeq, s.queueP50Ms, s.queueP95Ms,
                  s.captureP50Ms, s.captureP95Ms, s.convertP50Ms, s.convertP95Ms,
-                 s.sendP50Ms, s.sendP95Ms, s.maxGapMs);
+                 s.sendP50Ms, s.sendP95Ms, s.maxGapMs, s.freshGapP95Ms, s.freshGapP99Ms,
+                 s.maxFreshGapMs, s.longFreshGaps, s.repeatStreak, s.maxRepeatStreak,
+                 s.backgroundFresh, s.freshAgeMs, s.pictureAgeMs);
         }
     }
 }

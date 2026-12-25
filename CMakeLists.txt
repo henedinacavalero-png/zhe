@@ -43,17 +43,15 @@ add_executable(beauty_vcam
   src/capture/native_props.cc
   src/capture/camera_props.cc
   src/beauty/beauty_engine.cc
+  src/beauty/safe_composite.cc
   src/beauty/freq_skin_filter.cc
   src/beauty/portrait_detail.cc
   src/beauty/color_effect_filter.cc
-  src/beauty/cube_lut.cc
   src/beauty/transform_filter.cc
   src/beauty/chroma_key_filter.cc
   src/beauty/animated_fx_filter.cc
-  src/beauty/overlay_filter.cc
   src/beauty/natural_makeup_filter.cc
   src/beauty/face_warp_filter.cc
-  src/beauty/makeup_filter.cc
   src/sender/softcam_sink.cc
   src/ui/preview_window.cc
   src/ui/popup_preview.cc
@@ -143,12 +141,10 @@ add_custom_command(TARGET beauty_vcam POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory
           "${CMAKE_SOURCE_DIR}/models" "$<TARGET_FILE_DIR:beauty_vcam>/models"
   COMMAND ${CMAKE_COMMAND} -E copy_directory
-          "${CMAKE_SOURCE_DIR}/luts" "$<TARGET_FILE_DIR:beauty_vcam>/luts"
-  COMMAND ${CMAKE_COMMAND} -E copy_directory
           "${CMAKE_SOURCE_DIR}/backgrounds" "$<TARGET_FILE_DIR:beauty_vcam>/backgrounds"
   COMMAND ${CMAKE_COMMAND} -E copy_directory
           "${CMAKE_SOURCE_DIR}/stickers" "$<TARGET_FILE_DIR:beauty_vcam>/stickers"
-  COMMENT "Copying runtime DLLs, res/, models/, luts/, backgrounds/ and stickers/ next to beauty_vcam.exe")
+  COMMENT "Copying runtime DLLs, res/, models/, backgrounds/ and stickers/ next to beauty_vcam.exe")
 
 # Standalone camera driver property-sheet helper. Linked with static CRT (/MT)
 # and GUI subsystem so it lives in dist\tools\ with zero VC redist dependency

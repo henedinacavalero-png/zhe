@@ -54,7 +54,6 @@
   Ctrl + S       保存当前场景与系统偏好设置
 
 五、自定义资源目录
-  luts\         放入任意标准 .cube 3D LUT 文件自动识别
   backgrounds\  放入或导入任意 PNG/JPG/BMP 虚拟背景图（导入自动永久留存）
   stickers\     放入或导入任意透明 PNG 面部/头饰贴纸（导入自动永久留存）
   screenshots\  点击「拍照」或按 P 自动保存的高清 PNG 截图

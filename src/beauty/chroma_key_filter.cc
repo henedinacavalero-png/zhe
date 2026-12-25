@@ -337,7 +337,7 @@ const std::string kChromaKeyFragmentShader = std::string(R"(
                     vec2 inUv = clamp(textureCoordinate + (grad / gLen) * (mstep * 1.15),
                                       vec2(0.0), vec2(1.0));
                     vec3 innerCol = texture2D(inputImageTexture, inUv).rgb;
-                    float pull = smoothstep(0.98, 0.10, alpha) * spill * 0.92;
+                    float pull = (1.0 - smoothstep(0.10, 0.98, alpha)) * spill * 0.92;
                     cleanFg = mix(cleanFg, innerCol, pull);
                 }
             }
@@ -407,11 +407,15 @@ bool HasTexture(const std::shared_ptr<gpupixel::Source>& src) {
 
 // A pooled texture can still contain another frame after a failed glTexImage2D.
 // Validate creation before publishing it as a mask or a virtual background.
-std::shared_ptr<gpupixel::Source> UploadTexture(int w, int h, const uint8_t* rgba) {
+std::shared_ptr<gpupixel::Source> UploadTexture(int w, int h, const uint8_t* rgba, bool compat = false) {
     std::shared_ptr<gpupixel::Source> src;
-    if (!glfast::Ready()) src = gpupixel::SourceImage::CreateFromBuffer(w, h, 4, rgba);
+    const bool direct = glfast::Ready() && !compat;
+    if (!direct) {
+        gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([] { glfast::TakeError(); });
+        src = gpupixel::SourceImage::CreateFromBuffer(w, h, 4, rgba);
+    }
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
-        if (glfast::Ready()) {
+        if (direct) {
             ChromaKeyFilter::GlOkOnGlThread();  // discard unrelated prior error
             src = glfast::CreateTextureSourceOnGlThread(w, h, rgba);
         }
@@ -422,12 +426,18 @@ std::shared_ptr<gpupixel::Source> UploadTexture(int w, int h, const uint8_t* rgb
 
 }  // namespace
 
-bool ChromaKeyFilter::GlOkOnGlThread() {
-    using GetErrorProc = unsigned int(APIENTRY*)();
-    static const auto getError = reinterpret_cast<GetErrorProc>(
-        GetProcAddress(GetModuleHandleA("opengl32.dll"), "glGetError"));
-    return getError && getError() == 0;
+bool DecodeBackdrop(const std::string& path, std::vector<uint8_t>& rgba, int& w, int& h) {
+    return DecodeImageWicRgba(path, rgba, w, h);
 }
+
+static thread_local unsigned lastGlError = 0;
+
+bool ChromaKeyFilter::GlOkOnGlThread() {
+    lastGlError = glfast::TakeError();
+    return lastGlError == 0;
+}
+
+unsigned ChromaKeyFilter::LastGlErrorOnGlThread() { return lastGlError; }
 
 std::vector<BgEntry> ScanBackgroundDir(const std::string& dirUtf8) {
     std::vector<BgEntry> out;
@@ -475,9 +485,9 @@ bool ChromaKeyFilter::Init(const std::string& name) {
     }
 
     const uint8_t px[4] = {224, 229, 235, 255};
-    dummySource_ = UploadTexture(1, 1, px);
+    dummySource_ = UploadTexture(1, 1, px, compatible_);
     const uint8_t mpx[4] = {0, 0, 0, 255};  // fail closed even if sampled
-    dummyMaskSource_ = UploadTexture(1, 1, mpx);
+    dummyMaskSource_ = UploadTexture(1, 1, mpx, compatible_);
     if (!dummySource_ || !dummyMaskSource_) {
         Shutdown();
         return false;
@@ -533,7 +543,7 @@ void ChromaKeyFilter::SetImageSize(int width, int height) {
 
 bool ChromaKeyFilter::UploadBgRgba(const uint8_t* rgba, int w, int h) {
     if (!filter_ || !rgba || w <= 0 || h <= 0) return false;
-    auto src = UploadTexture(w, h, rgba);
+    auto src = UploadTexture(w, h, rgba, compatible_);
     if (!src) return false;
     src->AddSink(filter_, 1);
     bgSource_ = src;
@@ -559,7 +569,7 @@ bool ChromaKeyFilter::SetBackgroundFile(const std::string& utf8Path) {
 
     std::vector<uint8_t> rgba;
     int w = 0, h = 0;
-    if (!DecodeImageWicRgba(utf8Path, rgba, w, h)) {
+    if (!DecodeBackdrop(utf8Path, rgba, w, h)) {
         Logf("[CHROMA] failed to decode background '%s'", utf8Path.c_str());
         bgLoaded_ = false;
         bgSource_.reset();
@@ -600,7 +610,7 @@ void ChromaKeyFilter::ReleasePortraitMask() {
 }
 
 bool ChromaKeyFilter::CanUploadMaskInPlace(const PortraitMask& mask) const {
-    if (!filter_ || !maskSource_ || !glfast::Ready()) return false;
+    if (compatible_ || !filter_ || !maskSource_ || !glfast::Ready()) return false;
     const int mw = mask.width;
     const int mh = mask.height;
     const size_t expected = (mw > 0 && mh > 0) ? (size_t)mw * mh * 4 : 0;
@@ -661,7 +671,7 @@ void ChromaKeyFilter::SetPortraitMask(const PortraitMask& mask) {
 
     // Fast path: reuse existing GPU texture of the same dimensions via glTexSubImage2D
     // (eliminates per-frame SourceImage heap alloc, image_bytes_ copy and glTexImage2D churn).
-    if (maskSource_ && maskWidth_ == mw && maskHeight_ == mh && glfast::Ready()) {
+    if (!compatible_ && maskSource_ && maskWidth_ == mw && maskHeight_ == mh && glfast::Ready()) {
         bool subOk = false;
         gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
             SetPortraitMaskOnGlThread(mask);
@@ -673,7 +683,7 @@ void ChromaKeyFilter::SetPortraitMask(const PortraitMask& mask) {
         }
     }
 
-    auto src = UploadTexture(mw, mh, mask.rgba.data());
+    auto src = UploadTexture(mw, mh, mask.rgba.data(), compatible_);
     if (!src) {
         ReleasePortraitMask();
         return;
@@ -758,7 +768,8 @@ void ChromaKeyFilter::PrepareEdgesOnGlThread(const std::shared_ptr<gpupixel::Sou
                                              const FaceLandmarks& face, int64_t captureMs,
                                              bool bypass) {
     const bool key = params_.enabled && params_.keyMode == 1;
-    const bool history = key && previous_ && captureMs > previousMs_ && captureMs - previousMs_ <= 80;
+    const bool history = key && !bypass && previous_ && previous_ != source &&
+                         captureMs > previousMs_ && captureMs - previousMs_ <= 80;
     auto prior = history ? previous_ : dummySource_;
     const bool prevWasBgra = previousBgra_;
     if (!bypass) {

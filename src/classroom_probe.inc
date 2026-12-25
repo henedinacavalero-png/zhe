@@ -1,9 +1,12 @@
+#include "capture/capture_recovery_test.h"
+
 static bool RunClassroomRegression() {
     bool ok = true;
     auto check = [&](bool pass, const char* name) {
         if (!pass) printf("[classroom] FAIL %s\n", name);
         ok &= pass;
     };
+    check(CaptureRecoverySelfTest(), "camera recovery and identity");
     TransformParams p;
     float x, y;
     auto hit = [&](const chroma::Preview& view, float u, float v, float px, float py) {
@@ -151,6 +154,14 @@ static bool RunClassroomRegression() {
         check(policy.Engine()==E::RvmBalanced, "no early promotion");
         run(1);
         check(policy.Engine()==E::RvmHairHd, "auto recovers HD");
+        w.compositeFailures=30; w.backgroundOnly=30; w.missing=30;
+        run(10);
+        check(policy.Engine()==E::RvmHairHd && std::string(policy.Reason())=="composite",
+              "GPU errors do not lower segmentation quality");
+        w.compositeFailures=w.backgroundOnly=w.missing=0;
+        policy.Configure(true,0,true,true); run(25);
+        check(policy.Engine()==E::RvmHairHd && !policy.Fluent(), "auto not pinned by manual fluent");
+        policy.Configure(true,0,true,false); run(25);
         w.input=w.processed=w.fresh=10; w.inferenceMs=35;
         run(30);
         check(policy.Engine()==E::RvmHairHd && !policy.Fluent(), "low source is not overload");

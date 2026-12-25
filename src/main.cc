@@ -33,8 +33,6 @@
 #include <vector>
 
 #include "beauty/beauty_engine.h"
-#include "beauty/cube_lut.h"
-#include "beauty/overlay_filter.h"
 #include "capture/dshow_capture.h"
 #include "capture/mf_capture.h"
 #include "capture/native_props.h"
@@ -195,11 +193,8 @@ uint64_t ParamsDigest(const BeautyParams& p) {
     mixF(p.eyeMakeup);
     mixI(p.eyeStyle);
     mixF(p.aegyoSal);
-    mixF(p.contactLens);
-    mixI(p.contactShade);
     mixF(p.brightEye);
     mixF(p.whitenTeeth);
-    mixB(p.autoColorAlign);
     mixF(p.shadowLift);
     mixF(p.highlightRoll);
     mixF(p.faceLight);
@@ -210,8 +205,6 @@ uint64_t ParamsDigest(const BeautyParams& p) {
     mixF(p.tint);
     mixI(p.toneStyle);
     mixF(p.toneStrength);
-    mixS(p.lutPath);
-    mixF(p.lutStrength);
     mixF(p.zoom);
     mixF(p.panX);
     mixF(p.panY);
@@ -339,41 +332,14 @@ bool IsSelfVirtualCamera(const std::string& name) {
            name.find("\xe6\xb8\x85\xe9\xa2\x9c\xe7\x9b\xb8\xe6\x9c\xba") != std::string::npos;
 }
 
-std::string LowerAsciiTrim(const std::string& s) {
-    size_t a = 0;
-    while (a < s.size() && (unsigned char)s[a] <= ' ') ++a;
-    size_t b = s.size();
-    while (b > a && (unsigned char)s[b - 1] <= ' ') --b;
-    std::string out;
-    out.reserve(b - a);
-    for (size_t i = a; i < b; ++i) {
-        unsigned char c = (unsigned char)s[i];
-        out.push_back((c >= 'A' && c <= 'Z') ? (char)(c + 32) : (char)c);
-    }
-    return out;
+int FindDShowIndexByName(const std::string& targetName, const std::string& path = {}) {
+    std::vector<std::string> names, paths;
+    DShowCapture::EnumerateDevices(names, &paths);
+    return MatchCaptureDevice(names, targetName, paths, path);
 }
 
-int FindDShowIndexByName(const std::string& targetName) {
-    if (targetName.empty()) return -1;
-    std::vector<std::string> dsNames;
-    DShowCapture::EnumerateDevices(dsNames);
-    const std::string targetLo = LowerAsciiTrim(targetName);
-    for (int i = 0; i < (int)dsNames.size(); ++i) {
-        if (dsNames[(size_t)i] == targetName || LowerAsciiTrim(dsNames[(size_t)i]) == targetLo) {
-            return i;
-        }
-    }
-    for (int i = 0; i < (int)dsNames.size(); ++i) {
-        const std::string curLo = LowerAsciiTrim(dsNames[(size_t)i]);
-        if (!curLo.empty() &&
-            (curLo.find(targetLo) != std::string::npos || targetLo.find(curLo) != std::string::npos)) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-int EnumerateCaptureDevices(std::vector<std::string>& names);
+int EnumerateCaptureDevices(std::vector<std::string>& names,
+                            std::vector<CaptureDevice>* choices = nullptr);
 
 // ResilientCapture: tries Media Foundation first for MF-enumerated cameras
 // (with its internal 6-profile fallback ladder + automatic DirectShow fallback
@@ -394,45 +360,46 @@ public:
 
     bool Start(int deviceIndex, const CaptureConfig& cfg, FrameCallback callback) override {
         Stop();
-        lastIndex_ = deviceIndex;
         lastCfg_ = cfg;
         lastCb_ = std::move(callback);
         lastError_.clear();
-        targetName_.clear();
-        startedDShowDirect_ = false;
-
-        std::vector<std::string> mfNames;
-        MfCapture::EnumerateDevices(mfNames);
-        std::vector<std::string> allNames;
-        EnumerateCaptureDevices(allNames);
-
-        if (deviceIndex >= 0 && deviceIndex < (int)allNames.size()) {
-            targetName_ = allNames[(size_t)deviceIndex];
+        auto& target = lastCfg_.expected;
+        if (MfCapture::WorkerActive()) {
+            lastError_ = "previous camera worker still closing";
+            return false;
         }
-
-        // DirectShow-only virtual camera (appended after MF devices): open via DirectShow directly.
-        if (deviceIndex >= (int)mfNames.size() && !targetName_.empty()) {
-            const int dsIdx = FindDShowIndexByName(targetName_);
-            if (dsIdx < 0) {
-                lastError_ = "DirectShow device not found: " + targetName_;
+        if (target.name.empty()) {  // index-only CLI probes
+            std::vector<std::string> names;
+            std::vector<CaptureDevice> choices;
+            EnumerateCaptureDevices(names, &choices);
+            if (deviceIndex < 0 || deviceIndex >= (int)choices.size()) {
+                lastError_ = "camera index out of range";
                 return false;
             }
-            Logf("[CAM] opening DirectShow virtual camera '%s' (dsIdx=%d)", targetName_.c_str(), dsIdx);
-            startedDShowDirect_ = true;
-            active_.reset(new DShowCapture());
-            return active_->Start(dsIdx, cfg, lastCb_);
+            target = choices[deviceIndex];
         }
-
-        if (deviceIndex >= 0 && deviceIndex < (int)mfNames.size()) {
-            targetName_ = mfNames[(size_t)deviceIndex];
+        targetName_ = target.name;
+        if (IsSelfVirtualCamera(targetName_)) {
+            lastError_ = "cannot capture own virtual camera";
+            return false;
         }
-        active_.reset(new MfCapture());
-        return active_->Start(deviceIndex, cfg, lastCb_);
+        startedDShowDirect_ = target.directShow;
+        if (startedDShowDirect_) active_.reset(new DShowCapture());
+        else active_.reset(new MfCapture());
+        return active_->Start(target.index, lastCfg_, lastCb_);
     }
 
     bool WaitReady(int timeoutMs) override {
         if (!active_) return false;
         if (active_->WaitReady(timeoutMs)) return true;
+        // Polling a recovery is side-effect free. A timeout is not evidence
+        // that the synchronous MF reader has stopped or that fallback is safe.
+        if (timeoutMs == 0) return false;
+        if (!startedDShowDirect_ && !active_->Finished()) {
+            lastError_ = "camera open timed out";
+            Stop();
+            return false;
+        }
 
         if (startedDShowDirect_) {
             lastError_ = active_->LastError();
@@ -450,14 +417,9 @@ public:
         Logf("[CAM] MF failed for '%s' (%s); trying DirectShow fallback...",
              targetName_.c_str(), mfErr.c_str());
 
-        int dsIdx = FindDShowIndexByName(targetName_);
-        if (dsIdx < 0) {
-            std::vector<std::string> dsNames;
-            DShowCapture::EnumerateDevices(dsNames);
-            if (lastIndex_ >= 0 && lastIndex_ < (int)dsNames.size()) {
-                dsIdx = lastIndex_;
-            }
-        }
+        // A friendly name or a numeric index is not a cross-backend identity.
+        const auto& path = lastCfg_.expected.path;
+        const int dsIdx = path.empty() ? -1 : FindDShowIndexByName(targetName_, path);
 
         if (dsIdx >= 0) {
             std::unique_ptr<DShowCapture> ds(new DShowCapture());
@@ -495,6 +457,7 @@ public:
         return lastError_;
     }
     bool IsStreaming() const override { return active_ && active_->IsStreaming(); }
+    bool Finished() const override { return !active_ || active_->Finished(); }
     CameraProps* Props() override { return active_ ? active_->Props() : nullptr; }
     const AppliedCapture& Applied() const override {
         if (active_) return active_->Applied();
@@ -507,7 +470,6 @@ public:
 
 private:
     std::unique_ptr<ICaptureSource> active_;
-    int lastIndex_ = 0;
     CaptureConfig lastCfg_;
     FrameCallback lastCb_;
     std::string targetName_;
@@ -535,42 +497,27 @@ std::unique_ptr<ICaptureSource> CreateCaptureSource() {
     return std::unique_ptr<ICaptureSource>(new ResilientCapture());
 }
 
-int EnumerateCaptureDevices(std::vector<std::string>& names) {
+int EnumerateCaptureDevices(std::vector<std::string>& names, std::vector<CaptureDevice>* choices) {
     names.clear();
-    if (UseDShow()) {
-        return DShowCapture::EnumerateDevices(names);
+    if (choices) choices->clear();
+    std::vector<std::string> paths;
+    std::set<std::string> mfNames;
+    if (!UseDShow()) {
+        MfCapture::EnumerateDevices(names, &paths);
+        for (int i = 0; i < (int)names.size(); ++i) {
+            mfNames.insert(CaptureKey(names[i]));
+            if (choices) choices->push_back({names[i], paths[i], false, i});
+        }
     }
-
-    // Universal Windows camera discovery:
-    // 1) Media Foundation devices keep indices 0..mfCount-1 (fast hardware path).
-    // 2) Append any DirectShow-only third-party virtual cameras (OBS Virtual Camera,
-    //    YY, WebcastMate, ManyCam, DroidCam, etc.), deduplicated by name and excluding
-    //    our own "清颜相机" / "DirectShow Softcam" filter to prevent self-loopback.
-    std::vector<std::string> mfNames;
-    MfCapture::EnumerateDevices(mfNames);
-    std::vector<std::string> seenLower;
-    seenLower.reserve(mfNames.size() + 8);
-    for (const auto& m : mfNames) {
-        names.push_back(m);
-        seenLower.push_back(LowerAsciiTrim(m));
-    }
-
+    // Keep native indices alongside names. Do not collapse two DShow-only
+    // devices sharing a name: doing so makes an ambiguous binding look unique.
     std::vector<std::string> dsNames;
-    DShowCapture::EnumerateDevices(dsNames);
-    for (const auto& d : dsNames) {
-        if (d.empty() || IsSelfVirtualCamera(d)) continue;
-        const std::string lo = LowerAsciiTrim(d);
-        bool dup = false;
-        for (const auto& s : seenLower) {
-            if (s == lo) {
-                dup = true;
-                break;
-            }
-        }
-        if (!dup) {
-            names.push_back(d);
-            seenLower.push_back(lo);
-        }
+    DShowCapture::EnumerateDevices(dsNames, &paths);
+    for (int i = 0; i < (int)dsNames.size(); ++i) {
+        const auto& d = dsNames[i];
+        if (!UseDShow() && (d.empty() || IsSelfVirtualCamera(d) || mfNames.count(CaptureKey(d)))) continue;
+        names.push_back(d);
+        if (choices) choices->push_back({d, paths[i], true, i});
     }
     return (int)names.size();
 }
@@ -632,6 +579,46 @@ int EffectiveFps(const ICaptureSource& capture, int fallback) {
 static bool LoadBmpBgra(const std::string& path, std::vector<uint8_t>& out, int& w, int& h,
                         int& stride);  // defined below, used by the colour probe
 // ------------------------------------------------------------------
+int RunLoggingProbe(const std::string& root) {
+    const std::string dir = root + "\\probe-logs";
+    LogOpen(dir);
+    LogRuntimeInfo();
+    for (int i = 1; i <= 60; ++i) {
+        LogPerformanceWindow(i == 25 || i == 45);
+        Logf("[CADENCE] logprobe=%d", i);
+        Logf("[UI] logprobe=%d", i);
+        Logf("[WARN] probe failed value=%d", i);
+        Logf("[WARN] probe failed value=%d", i);
+        // Incident markers are separate from the performance window; the
+        // log probe checks sampling directly via LogPerformanceWindow below.
+        if (i == 25 || i == 45) Logf("[COMPOSITE] probe marker=%d", i);
+    }
+    LogClose();
+    // Inspect the actual UTF-8 file on disk (never stdout only).
+    const std::string path = dir + "\\beauty_vcam.log";
+    FILE* fp = fopen(path.c_str(), "rb");
+    if (!fp) return 2;
+    std::string text;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) text.append(buf, n);
+    fclose(fp);
+    int cadence = 0, ui = 0, warn = 0, composite = 0, backfill = 0, suppressed = 0;
+    for (size_t p = 0; (p = text.find("[CADENCE] logprobe=", p)) != std::string::npos; ++p) ++cadence;
+    for (size_t p = 0; (p = text.find("[UI] logprobe=", p)) != std::string::npos; ++p) ++ui;
+    for (size_t p = 0; (p = text.find("[WARN] probe failed value=", p)) != std::string::npos; ++p) ++warn;
+    for (size_t p = 0; (p = text.find("[COMPOSITE] probe marker=", p)) != std::string::npos; ++p) ++composite;
+    for (size_t p = 0; (p = text.find("performance backfill begin", p)) != std::string::npos; ++p) ++backfill;
+    for (size_t p = 0; (p = text.find("[LOG] suppressed=", p)) != std::string::npos; ++p) ++suppressed;
+    const bool ok = cadence > 0 && cadence < 60 && ui > 0 && ui < 60
+        && warn > 0 && warn <= 3 && composite == 2 && backfill >= 1 && suppressed >= 1 &&
+        text.find("backfill begin") != std::string::npos &&
+        text.find("backfill end") != std::string::npos;
+    printf("[logging-probe] %s cadence=%d ui=%d warn=%d composite=%d backfill=%d suppressed=%d\n",
+           ok ? "PASS" : "FAIL", cadence, ui, warn, composite, backfill, suppressed);
+    return ok ? 0 : 3;
+}
+
 int RunEngineColorProbe(const std::string& root) {
     BeautyEngine engine;
     if (!engine.Init(root)) {
@@ -1031,6 +1018,9 @@ struct AlignmentStats {
     int still = 0, busy = 0, duplicate = 0, submitted = 0, backoff = 0;
     int reused = 0, expired = 0, rejected = 0, empty = 0, cuts = 0;
     int backgroundOnly = 0, gpuFallback = 0, followed = 0, bridged = 0;
+    int aiFrames = 0, gpuErrors = 0, compatible = 0, cpu = 0, longFrames = 0;
+    int compositeFailures = 0;
+    double uploadMax = 0, drawMax = 0, readMax = 0, chainMax = 0;
     std::vector<double> maskLagMs;
 };
 
@@ -1135,6 +1125,7 @@ struct MatteMotion {
 #include "chroma_probe.inc"
 #include "face/mask_probe.inc"
 #include "classroom_probe.inc"
+#include "preview_probe.inc"
 
 int RunFaceImageProbe(const std::string& root, const std::string& imagePath) {
     std::vector<uint8_t> img;
@@ -2241,7 +2232,7 @@ int RunRecordClip(int deviceIndex, const std::string& dir, int seconds, int ever
 int RunRenderClip(const std::string& root, const std::string& rootUtf8, const std::string& dir,
                   const std::string& scene, const std::string& tag, float smoothOverride,
                   float whiteOverride, float slimOverride, float eyeOverride,
-                  float noseOverride, float vFaceOverride, float narrowOverride, bool realtime, bool fluent) {
+                  float noseOverride, float vFaceOverride, bool realtime, bool fluent) {
     std::vector<std::string> files;
     {
         WIN32_FIND_DATAA fd;
@@ -2282,10 +2273,9 @@ int RunRenderClip(const std::string& root, const std::string& rootUtf8, const st
     }
     if (noseOverride >= 0.0f) params.noseSlim = noseOverride;
     if (vFaceOverride >= 0.0f) params.sculpt.vFace = vFaceOverride / 10.0f;
-    if (narrowOverride >= 0.0f) params.sculpt.narrowFace = narrowOverride / 10.0f;
-    printf("[render] smooth %.2f white %.2f slim %.2f eye %.2f nose %.2f vface %.2f narrow %.2f\n",
+    printf("[render] smooth %.2f white %.2f slim %.2f eye %.2f nose %.2f vface %.2f\n",
            params.smooth, params.white, params.slimFace, params.bigEye, params.noseSlim,
-           params.sculpt.vFace, params.sculpt.narrowFace);
+           params.sculpt.vFace);
 
     FaceTracker tracker;
     std::string err;
@@ -2442,7 +2432,7 @@ int RunPortraitBench(const std::string& root, const std::string& imagePath, int 
         // the timed run above used changing tracker snapshots and a temporal EMA.
         engine.SetLandmarks(lm);
         engine.SetFluentMode(true);
-        engine.ResetAutoColorAlign();
+        engine.ResetTemporalState();
         if (!engine.Process(sample, skin)) return 11;
         std::vector<uint8_t> gpu(engine.Output(), engine.Output() + n);
         engine.SetFluentMode(false);
@@ -2563,32 +2553,9 @@ int RunBeautyProbe(const std::string& root) {
         float shadow = 0.0f, glow = 0.0f, warmth = 0.0f, toneStrength = 0.0f;
         int toneStyle = 0;
         float highlightRoll = 0.0f, faceLight = 0.0f, contrast = 0.0f, vibrance = 0.0f, tint = 0.0f;
-        const char* lutFile = nullptr;
-        float lutStrength = 0.0f;
         float zoom = 1.0f;
         bool crop43 = false;
     };
-    // Write a deterministic 2^3 R<->B swap .cube LUT to logs/ so --beauty-probe
-    // verifies the real .cube parser + GPU 3D trilinear lookup end-to-end.
-    const std::string probeCubePath = root + "\\logs\\probe_rb_swap.cube";
-    {
-        CreateDirectoryA((root + "\\logs").c_str(), nullptr);
-        FILE* lf = nullptr;
-        if (fopen_s(&lf, probeCubePath.c_str(), "wb") == 0 && lf) {
-            fprintf(lf,
-                    "TITLE \"Probe RB Swap\"\n"
-                    "LUT_3D_SIZE 2\n"
-                    "0.0 0.0 0.0\n"
-                    "0.0 0.0 1.0\n"
-                    "0.0 1.0 0.0\n"
-                    "0.0 1.0 1.0\n"
-                    "1.0 0.0 0.0\n"
-                    "1.0 0.0 1.0\n"
-                    "1.0 1.0 0.0\n"
-                    "1.0 1.0 1.0\n");
-            fclose(lf);
-        }
-    }
 
     const Case cases[] = {
         {"original", 0.0f, 0.0f, 0.0f, 0.0f, false},
@@ -2611,10 +2578,9 @@ int RunBeautyProbe(const std::string& root) {
         {"tone1/8", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 8.0f, 1},
         {"tone5_jp/8", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 8.0f, 5},
         {"tone8_film/8", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 8.0f, 8},
-        {"cube_rb_swap", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, probeCubePath.c_str(), 10.0f},
-        {"zoom1.5", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, nullptr, 0.0f, 1.5f, false},
-        {"crop43", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, nullptr, 0.0f, 1.0f, true},
-        {"bypass(all)", 4.0f, 3.0f, 2.0f, 0.2f, true, 5.0f, 5.0f, 5.0f, 3.0f, 6.0f, 5, 5.0f, 5.0f, 3.0f, 3.0f, 3.0f, probeCubePath.c_str(), 10.0f, 1.0f, false},
+        {"zoom1.5", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.5f, false},
+        {"crop43", 0.0f, 0.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, true},
+        {"bypass(all)", 4.0f, 3.0f, 2.0f, 0.2f, true, 5.0f, 5.0f, 5.0f, 3.0f, 6.0f, 5, 5.0f, 5.0f, 3.0f, 3.0f, 3.0f, 1.0f, false},
     };
 
     printf("\n=========== beauty probe (synthetic chart %dx%d) ===========\n", W, H);
@@ -2622,10 +2588,8 @@ int RunBeautyProbe(const std::string& root) {
            "G", "B");
     double detailOrig = -1.0, detailSharpAlone = -1.0, detailSmooth = -1.0, detailSharp = -1.0,
            detailBypass = -1.0;
-    double lutPatchR = 0.0, lutPatchB = 0.0;
     for (const Case& c : cases) {
         BeautyParams p;
-        p.autoColorAlign = false;
         p.smooth = c.smooth;
         p.white = c.white;
         p.sharpen = c.sharpen;
@@ -2642,8 +2606,6 @@ int RunBeautyProbe(const std::string& root) {
         p.tint = c.tint;
         p.toneStyle = c.toneStyle;
         p.toneStrength = c.toneStrength;
-        if (c.lutFile) p.lutPath = c.lutFile;
-        p.lutStrength = c.lutStrength;
         p.zoom = c.zoom;
         p.crop43 = c.crop43;
         if (!engine.Process(in, p)) {
@@ -2684,10 +2646,6 @@ int RunBeautyProbe(const std::string& root) {
         if (strcmp(c.name, "sharpen5_alone") == 0) detailSharpAlone = detail;
         if (strcmp(c.name, "smooth4") == 0) detailSmooth = detail;
         if (strcmp(c.name, "smooth4+sha2") == 0) detailSharp = detail;
-        if (strcmp(c.name, "cube_rb_swap") == 0) {
-            lutPatchR = pr / pn;
-            lutPatchB = pb / pn;
-        }
         if (c.bypass) detailBypass = detail;
     }
 
@@ -2703,10 +2661,6 @@ int RunBeautyProbe(const std::string& root) {
                detailSharpAlone, 100.0 * (detailSharpAlone - detailOrig) / detailOrig);
     }
     const bool sharpAloneOk = (detailSharpAlone > detailOrig * 1.10);
-    // Custom 3D .cube LUT removed from UI/engine; skip legacy RB-swap LUT check.
-    const bool lutOk = true;
-    (void)lutPatchR;
-    (void)lutPatchB;
     // Stage 5: synthetic green-screen keying test (green backdrop + warm skin
     // square, replaced with the shipped Chinese-named blue gradient backdrop).
     bool chromaOk = false;
@@ -2724,7 +2678,6 @@ int RunBeautyProbe(const std::string& root) {
             }
         }
         BeautyParams cp;
-        cp.autoColorAlign = false;
         cp.chromaEnabled = true;
         cp.chromaKeyMode = 1;
         cp.chromaKeyR = 34.0f / 255.0f;
@@ -2770,7 +2723,6 @@ int RunBeautyProbe(const std::string& root) {
         }
         engine.SetPortraitMask(pm);
         BeautyParams ap;
-        ap.autoColorAlign = false;
         ap.chromaEnabled = true;
         ap.chromaKeyMode = 0;
         ap.chromaSimilarity = 4.0f;
@@ -2910,28 +2862,13 @@ int RunBeautyProbe(const std::string& root) {
         }
         engine.SetPortraitMask(PortraitMask{});
     }
-    // Animated FX + 9:16 portrait crop (compat pillarbox + native vertical) check
+    // Free crop + 4:3 portrait crop check
     bool animFxOk = false;
     {
-        BeautyParams fp;
-        fp.autoColorAlign = false;
-        fp.animStyle = 1;  // 星光闪烁
-        fp.animStrength = 10.0f;
-        fp.animSpeed = 5.0f;
-        bool aOk = false;
-        if (engine.Process(in, fp)) {
-            const uint8_t* ao = engine.Output();
-            const double dAnim = DetailEnergy(ao, engine.OutputWidth(), engine.OutputHeight(),
-                                              engine.OutputWidth() * 4);
-            aOk = (dAnim > 0.0 && fabs(dAnim - detailOrig) > 0.02);
-            printf("gpu anim fx      : detail %.3f vs orig %.3f -> %s\n", dAnim, detailOrig,
-                   aOk ? "OK" : "FAIL");
-        }
         // Task 1: free crop + canvas placement (replaces the removed 9:16 tests).
         // Cropping the sides and scaling down must black out the surrounding
         // canvas and keep the surviving centre pixel intact.
         BeautyParams cp;
-        cp.autoColorAlign = false;
         cp.cropL = 0.20f;
         cp.cropR = 0.20f;
         cp.canvasScale = 0.60f;
@@ -2962,7 +2899,6 @@ int RunBeautyProbe(const std::string& root) {
                 }
             }
             BeautyParams p43;
-            p43.autoColorAlign = false;
             p43.crop43 = true;
             p43.crop43AutoCenter = false;
             p43.crop43Pan = 0.0f;
@@ -2976,36 +2912,7 @@ int RunBeautyProbe(const std::string& root) {
             printf("true 4:3 crop    : 640x360 -> %dx%d -> %s\n",
                    engine.OutputWidth(), engine.OutputHeight(), c43Ok ? "OK" : "FAIL");
         }
-        // v5.2 Douyin real-time GPU creative camera effects (Comic + Quad split-screen)
-        bool vfxOk = false;
-        {
-            BeautyParams vp1;
-            vp1.autoColorAlign = false;
-            vp1.videoFxStyle = 1;  // 二次元漫画
-            vp1.videoFxStrength = 8.5f;
-            bool c1 = false;
-            double dComic = 0.0;
-            if (engine.Process(in, vp1) && engine.Output()) {
-                dComic = DetailEnergy(engine.Output(), engine.OutputWidth(), engine.OutputHeight(),
-                                      engine.OutputWidth() * 4);
-                c1 = (dComic > 0.0 && fabs(dComic - detailOrig) > 0.05);
-            }
-            BeautyParams vp8;
-            vp8.autoColorAlign = false;
-            vp8.videoFxStyle = 8;  // 四格分身
-            vp8.videoFxStrength = 9.0f;
-            bool c8 = false;
-            double dQuad = 0.0;
-            if (engine.Process(in, vp8) && engine.Output()) {
-                dQuad = DetailEnergy(engine.Output(), engine.OutputWidth(), engine.OutputHeight(),
-                                     engine.OutputWidth() * 4);
-                c8 = (dQuad > 0.0 && fabs(dQuad - detailOrig) > 0.05);
-            }
-            vfxOk = c1 && c8;
-            printf("douyin video fx  : comic=%.3f quad=%.3f vs orig=%.3f -> %s\n", dComic, dQuad,
-                   detailOrig, vfxOk ? "OK" : "FAIL");
-        }
-        animFxOk = aOk && cOk && c43Ok && vfxOk;
+        animFxOk = cOk && c43Ok;
     }
 
     // Verify new v5.0 GPU 16-bit dense displacement field face sculpt engine:
@@ -3052,7 +2959,6 @@ int RunBeautyProbe(const std::string& root) {
         bool makeupV2Ok = false;
         {
             BeautyParams mp;
-            mp.autoColorAlign = false;
             ApplyMakeupPreset(1, mp);
             if (engine.Process(in, mp) && engine.Output()) {
                 const double dMk = DetailEnergy(engine.Output(), engine.OutputWidth(),
@@ -3063,7 +2969,6 @@ int RunBeautyProbe(const std::string& root) {
             }
         }
         BeautyParams wp;
-        wp.autoColorAlign = false;
         wp.slimFace = 7.0f;
         wp.bigEye = 6.0f;
         wp.sculpt.headShrink = 0.5f;
@@ -3173,7 +3078,6 @@ int RunBeautyProbe(const std::string& root) {
             return true;
         };
         BeautyParams off;
-        off.autoColorAlign = false;
         Stat base;
         faceSkinOk = run(off, base);
         printf("\n=========== face controls (canonical 468 mesh, cheek ROI) ===========\n");
@@ -3321,7 +3225,6 @@ int RunBeautyProbe(const std::string& root) {
         flm.boxX = fx0; flm.boxY = fy0; flm.boxW = fx1 - fx0; flm.boxH = fy1 - fy0;
 
         auto makeCase = [](const char* n, BeautyParams bp) {
-            bp.autoColorAlign = false;
             return std::make_pair(n, bp);
         };
         BeautyParams pOrig;
@@ -3426,7 +3329,7 @@ int RunBeautyProbe(const std::string& root) {
     const bool mask = RunMaskRegression(ExeDirUtf8());
     const bool classroom = RunClassroomRegression();
     engine.Shutdown();
-    return (color && sticker && mask && classroom && detailSharp > detailSmooth && sharpAloneOk && lutOk && chromaOk && aiMatteOk &&
+    return (color && sticker && mask && classroom && detailSharp > detailSmooth && sharpAloneOk && chromaOk && aiMatteOk &&
             animFxOk && bypassOk && portraitOk)
                ? 0
                : 3;
@@ -3770,8 +3673,6 @@ int RunConfigProbe(const std::string& root) {
     a.beauty.eyeMakeup = 7.25f;
     a.beauty.eyeStyle = 4;
     a.beauty.aegyoSal = 3.5f;
-    a.beauty.contactLens = 4.0f;
-    a.beauty.contactShade = 3;
     a.beauty.brightEye = 4.0f;
     a.beauty.whitenTeeth = 3.0f;
     a.beauty.highlightRoll = 4.5f;
@@ -3781,8 +3682,6 @@ int RunConfigProbe(const std::string& root) {
     a.beauty.tint = 0.8f;
     a.beauty.toneStyle = 7;
     a.beauty.toneStrength = 5.5f;
-    a.beauty.lutPath = "luts\\sample.cube";
-    a.beauty.lutStrength = 6.5f;
     a.beauty.zoom = 1.45f;
     a.beauty.panX = -0.35f;
     a.beauty.panY = 0.20f;
@@ -3793,24 +3692,9 @@ int RunConfigProbe(const std::string& root) {
     a.beauty.crop43Pan = 0.35f;
     a.beauty.portrait916 = true;
     a.beauty.portraitNative = false;
-    a.beauty.animStyle = 3;
-    a.beauty.animStrength = 7.5f;
-    a.beauty.animSpeed = 6.0f;
-    a.beauty.videoFxStyle = 5;
-    a.beauty.videoFxStrength = 7.5f;
-    a.beauty.exprSmile = true;
-    a.beauty.exprMouth = true;
-    a.beauty.exprWink = true;
-    a.beauty.exprBrow = true;
     a.beauty.stickerPath = "stickers\\crown.png";
     a.beauty.stickerScale = 1.25f;
     a.beauty.stickerOffsetY = -0.15f;
-    a.beauty.overlayPath = "overlays\\frame.png";
-    a.beauty.overlayMode = 2;
-    a.beauty.overlayBlend = 1;
-    a.beauty.overlayOpacity = 8.5f;
-    a.beauty.overlayScale = 0.25f;
-    a.beauty.overlayMargin = 0.04f;
     a.beauty.chromaEnabled = true;
     a.beauty.chromaKeyMode = 1;
     a.beauty.chromaKeyR = 0.14f;
@@ -3901,8 +3785,6 @@ int RunConfigProbe(const std::string& root) {
                         fabs(b.beauty.eyeMakeup - a.beauty.eyeMakeup) < 0.01f &&
                         b.beauty.eyeStyle == a.beauty.eyeStyle &&
                         fabs(b.beauty.aegyoSal - a.beauty.aegyoSal) < 0.01f &&
-                        fabs(b.beauty.contactLens - a.beauty.contactLens) < 0.01f &&
-                        b.beauty.contactShade == a.beauty.contactShade &&
                         fabs(b.beauty.brightEye - a.beauty.brightEye) < 0.01f &&
                         fabs(b.beauty.whitenTeeth - a.beauty.whitenTeeth) < 0.01f);
     check("highlight_roll", fabs(b.beauty.highlightRoll - a.beauty.highlightRoll) < 0.01f);
@@ -3912,8 +3794,6 @@ int RunConfigProbe(const std::string& root) {
     check("tint", fabs(b.beauty.tint - a.beauty.tint) < 0.01f);
     check("tone_style/strength", b.beauty.toneStyle == a.beauty.toneStyle &&
                                      fabs(b.beauty.toneStrength - a.beauty.toneStrength) < 0.01f);
-    check("lut_path/strength", b.beauty.lutPath == a.beauty.lutPath &&
-                                   fabs(b.beauty.lutStrength - a.beauty.lutStrength) < 0.01f);
     check("zoom/pan/flip/rot/43",
           fabs(b.beauty.zoom - a.beauty.zoom) < 0.01f &&
               fabs(b.beauty.panX - a.beauty.panX) < 0.01f &&
@@ -3923,25 +3803,10 @@ int RunConfigProbe(const std::string& root) {
               fabs(b.beauty.crop43Pan - a.beauty.crop43Pan) < 0.01f &&
               b.beauty.portrait916 == a.beauty.portrait916 &&
               b.beauty.portraitNative == a.beauty.portraitNative);
-    check("anim/fx/expr/sticker",
-          b.beauty.animStyle == a.beauty.animStyle &&
-              fabs(b.beauty.animStrength - a.beauty.animStrength) < 0.01f &&
-              fabs(b.beauty.animSpeed - a.beauty.animSpeed) < 0.01f &&
-              b.beauty.videoFxStyle == a.beauty.videoFxStyle &&
-              fabs(b.beauty.videoFxStrength - a.beauty.videoFxStrength) < 0.01f &&
-              b.beauty.exprSmile == a.beauty.exprSmile &&
-              b.beauty.exprMouth == a.beauty.exprMouth &&
-              b.beauty.exprWink == a.beauty.exprWink && b.beauty.exprBrow == a.beauty.exprBrow &&
-              b.beauty.stickerPath == a.beauty.stickerPath &&
+    check("sticker",
+          b.beauty.stickerPath == a.beauty.stickerPath &&
               fabs(b.beauty.stickerScale - a.beauty.stickerScale) < 0.01f &&
               fabs(b.beauty.stickerOffsetY - a.beauty.stickerOffsetY) < 0.01f);
-    check("overlay",
-          b.beauty.overlayPath == a.beauty.overlayPath &&
-              b.beauty.overlayMode == a.beauty.overlayMode &&
-              b.beauty.overlayBlend == a.beauty.overlayBlend &&
-              fabs(b.beauty.overlayOpacity - a.beauty.overlayOpacity) < 0.01f &&
-              fabs(b.beauty.overlayScale - a.beauty.overlayScale) < 0.01f &&
-              fabs(b.beauty.overlayMargin - a.beauty.overlayMargin) < 0.01f);
     check("chroma",
           b.beauty.chromaEnabled == a.beauty.chromaEnabled &&
               b.beauty.chromaKeyMode == a.beauty.chromaKeyMode &&
@@ -4343,25 +4208,6 @@ bool LaunchRegisterSoftcamElevated(HWND owner) {
     return code == 0;
 }
 
-// Native Windows file picker for importing a .cube 3D LUT (UTF-8 return).
-std::string PickCubeLutFile(HWND owner) {
-    wchar_t fileBuf[MAX_PATH * 2] = {};
-    OPENFILENAMEW ofn = {};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = owner;
-    ofn.lpstrFilter = L"3D LUT (*.cube)\0*.cube\0All Files (*.*)\0*.*\0";
-    ofn.lpstrFile = fileBuf;
-    ofn.nMaxFile = (DWORD)(sizeof(fileBuf) / sizeof(fileBuf[0]));
-    ofn.lpstrTitle = L"选择 .cube 3D LUT 滤镜文件";
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    if (!GetOpenFileNameW(&ofn)) return {};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, fileBuf, -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 1) return {};
-    std::string utf8((size_t)n - 1, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, fileBuf, -1, utf8.data(), n, nullptr, nullptr);
-    return utf8;
-}
-
 std::string PickStickerFile(HWND owner) {
     wchar_t fileBuf[MAX_PATH * 2] = {};
     OPENFILENAMEW ofn = {};
@@ -4480,15 +4326,14 @@ int main(int argc, char** argv) {
     ColorRange argColorRange = ColorRange::Default;
     bool beautyProbe = false, portraitBench = false;
     bool senderProbe = false, classroomProbe = false, diagnosticProbe = false;
-    bool configProbe = false;
+    bool configProbe = false, previewProbe = false, compositeProbe = false, logProbe = false;
     bool pushOverrideSet = false;
     bool minimizedOverride = false;
     std::string snapshotPath;
     std::string recordClipDir, renderClipDir;
     std::string clipScene = "场景1", clipTag = "cur";
     bool sceneSpecified = false;
-    float clipSlim = -1.0f, clipEye = -1.0f, clipNose = -1.0f, clipVFace = -1.0f,
-          clipNarrow = -1.0f;
+    float clipSlim = -1.0f, clipEye = -1.0f, clipNose = -1.0f, clipVFace = -1.0f;
     int clipEvery = 3;
     bool clipRealtime = false;
     int seconds = 10;
@@ -4519,6 +4364,12 @@ int main(int argc, char** argv) {
             beautyProbe = true;
         } else if (strcmp(a, "--sender-probe") == 0) {
             senderProbe = true;
+        } else if (strcmp(a, "--preview-probe") == 0) {
+            previewProbe = true;
+        } else if (strcmp(a, "--composite-probe") == 0) {
+            compositeProbe = true;
+        } else if (strcmp(a, "--logging-probe") == 0) {
+            logProbe = true;
         } else if (strcmp(a, "--classroom-probe") == 0) {
             classroomProbe = true;
         } else if (strcmp(a, "--diagnostic-probe") == 0) {
@@ -4608,8 +4459,6 @@ int main(int argc, char** argv) {
             clipNose = (float)atof(a + 7);
         } else if (strncmp(a, "--vface=", 8) == 0) {
             clipVFace = (float)atof(a + 8);
-        } else if (strncmp(a, "--narrow=", 9) == 0) {
-            clipNarrow = (float)atof(a + 9);
         } else if (strncmp(a, "--tag=", 6) == 0) {
             clipTag = a + 6;
         } else if (strncmp(a, "--every=", 8) == 0) {
@@ -4644,6 +4493,14 @@ int main(int argc, char** argv) {
         return rc;
     }
     if (senderProbe) return RunSenderProbe();
+    if (previewProbe) return RunPreviewProbe();
+    if (compositeProbe) {
+        LogOpen(ExeDirUtf8() + "\\probe-logs");
+        const bool ok = BeautyEngine::ProbeRecovery(root);
+        LogClose();
+        return ok ? 0 : 3;
+    }
+    if (logProbe) return RunLoggingProbe(root);
     if (classroomProbe) return RunClassroomRegression() ? 0 : 3;
     if (diagnosticProbe) {
         LogOpen(ExeDirUtf8() + "\\probe-logs");
@@ -4694,7 +4551,8 @@ int main(int argc, char** argv) {
     g_capCfg.colorRange = argColorRange;
 
     std::vector<std::string> devices;
-    EnumerateCaptureDevices(devices);
+    std::vector<CaptureDevice> cameraChoices;
+    EnumerateCaptureDevices(devices, &cameraChoices);
 
     if (listOnly) {
         SetConsoleOutputCP(CP_UTF8);
@@ -4742,7 +4600,7 @@ int main(int argc, char** argv) {
         return RunRenderClip(root, rootUtf8, renderClipDir, clipScene, clipTag,
                              argSmooth ? argParams.smooth : -1.0f,
                              argWhite ? argParams.white : -1.0f,
-                             clipSlim, clipEye, clipNose, clipVFace, clipNarrow, clipRealtime, cfg.fluentMode);
+                             clipSlim, clipEye, clipNose, clipVFace, clipRealtime, cfg.fluentMode);
     }
     if (matteProbe || probeMatteMs) {
         if (!matteProbe || faceImage.empty() || (probeMatteMs && !sceneSpecified)) return 2;
@@ -4845,12 +4703,14 @@ int main(int argc, char** argv) {
     // condition_variable wakeup for the dedicated video processing thread.
     std::atomic<uint64_t> captureCount{0};
     double latestMs = 0;
+    double arrivalTickMs = 0;  // sleep-inclusive, unlike some steady clocks
     CaptureHealth health; // frameMutex; UI samples even when no frames are rendered
     auto frameCallback = [&](Frame& f) {
         const double stamp = NowMs();
         {
             std::lock_guard<std::mutex> lock(frameMutex);
             health.Arrive(stamp, hasNew);
+            arrivalTickMs = double(GetTickCount64());
             latestMs = stamp;
             ++captureCount;
             std::swap(latest, f);  // recycle old buffer back to capture (zero 8.3 MB/frame heap churn)
@@ -4925,8 +4785,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    const std::string lutDir = rootUtf8 + "\\luts";
-    const auto startupLuts = ScanCubeLutDir(lutDir);
     const std::string bgDir = rootUtf8 + "\\backgrounds";
     const auto startupBackgrounds = ScanBackgroundDir(bgDir);
     const std::string stickerDir = rootUtf8 + "\\stickers";
@@ -4941,7 +4799,6 @@ int main(int argc, char** argv) {
     for (const auto& p : startupUserPresets) extraGlyphUtf8 += p.name;
     for (const auto& b : startupBackgrounds) extraGlyphUtf8 += b.name;
     for (const auto& s : startupStickers) extraGlyphUtf8 += s.name;
-    for (const auto& l : startupLuts) extraGlyphUtf8 += l.name;
 
     PreviewWindow window;
     // Fit the window to the desktop work area: a fixed 1180x790 client area
@@ -4973,7 +4830,6 @@ int main(int argc, char** argv) {
     ui.captureAlive = autoOpenForSnapshot && capture.IsStreaming();
     ui.pushEnabled = pushEnabled;
     ui.props = autoOpenForSnapshot ? capture.Props() : nullptr;
-    ui.luts = startupLuts;
     ui.backgrounds = startupBackgrounds;
     ui.stickers = startupStickers;
     ui.userPresets = startupUserPresets;
@@ -5019,24 +4875,20 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Determine startup physical camera for default "场景1":
-    // prefer saved physical camera (config.json) if still present, otherwise first physical camera.
+    // Only an unbound scene defaults to a physical camera. An absent or
+    // ambiguous saved binding is not consent to open a different camera.
     int startupAutoAttachIdx = -1;
     if (!autoOpenForSnapshot && !devices.empty()) {
         if (!cfg.deviceName.empty() && !IsVirtualCameraName(cfg.deviceName)) {
-            for (int i = 0; i < (int)devices.size(); ++i) {
-                if (devices[i] == cfg.deviceName) {
-                    startupAutoAttachIdx = i;
-                    break;
-                }
-            }
+            startupAutoAttachIdx = MatchCaptureDevice(devices, cfg.deviceName);
         }
-        if (startupAutoAttachIdx < 0) {
+        if (cfg.deviceName.empty()) {
             for (int i = 0; i < (int)devices.size(); ++i) {
                 if (devices[i].find("DirectShow Softcam") != std::string::npos ||
                     devices[i].find("清颜相机") != std::string::npos)
                     continue;
-                if (!IsVirtualCameraName(devices[i])) {
+                if (!IsVirtualCameraName(devices[i]) && devices[i] != "<unnamed camera>" &&
+                    MatchCaptureDevice(devices, devices[i]) == i) {
                     startupAutoAttachIdx = i;
                     break;
                 }
@@ -5064,7 +4916,11 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> standbyRgba;
     int standbyW = 0, standbyH = 0;
     double nextStandbyPushMs = 0.0;
+    // Serialize sender publication with source invalidation: an in-flight old
+    // camera frame may never overwrite the standby placeholder after a fence.
+    std::mutex publishMu;
     auto pushStandbyToOutputs = [&]() {
+        std::lock_guard<std::mutex> pub(publishMu);
         int w = 0, h = 0;
         if (sink.Running()) { w = sink.Width(); h = sink.Height(); }
         else desiredOutput(w,h);
@@ -5080,7 +4936,7 @@ int main(int argc, char** argv) {
             }
         }
         if (pushEnabled && sink.Running()) {
-            sink.Push(standbyRgba.data(), standbyW, standbyH);
+            sink.Push(standbyRgba.data(), standbyW, standbyH, 0, 0, true);
         }
         if (popupWin.IsOpen()) {
             popupWin.PresentRgba(standbyRgba.data(), standbyW, standbyH);
@@ -5125,22 +4981,22 @@ int main(int argc, char** argv) {
     struct VideoTelemetry {
         bool hasLiveFrame = false;
         int outW = 0, outH = 0;
-        double fps = 0.0;
-        uint64_t processedFrames = 0;
+        uint64_t source = 0;
+        preview::Pictures pictures;
+        uint64_t freshPictureBase = 0;
         int faceTrackState = 0;
         int segState = 0;
         bool chromaProtectActive = false;
-        ExpressionLiveState liveExpr{};
         std::string pendingToast;
         double pendingToastDurationMs = 0.0;
         bool snapshotDone = false;
-    };
-    struct PreviewShared {
-        std::vector<uint8_t> beautyRgba;
-        std::vector<uint8_t> rawRgba;
-        int w = 0, h = 0;
-        bool hasSplit = false;
-        uint64_t stamp = 0;
+        // Latest UI-thread cadence/presentation diagnostics for compact logs.
+        int capState = 0, targetFps = 30;
+        double capFps = 0, capGapMs = 0, capAgeMs = 0, deliveredAgeMs = 0;
+        double previewFps = 0, pictureAgeMs = 0;
+        int previewState = 0;
+        uint64_t repeated = 0, maxRepeatStreak = 0, longFreshGaps = 0, backgroundFresh = 0;
+        double freshGapP95 = 0, freshGapP99 = 0;
     };
     struct PickBridge {
         bool pending = false;
@@ -5150,7 +5006,7 @@ int main(int argc, char** argv) {
         chroma::Result result{};
     };
 
-    std::mutex ctrlMu, telMu, previewMu, pickMu;
+    std::mutex ctrlMu, telMu, pickMu;
     VideoControl sharedCtrl;
     sharedCtrl.params = ui.params;
     sharedCtrl.cameraAdded = ui.cameraAdded;
@@ -5163,11 +5019,16 @@ int main(int argc, char** argv) {
     sharedCtrl.targetFps = sinkFps;
 
     VideoTelemetry sharedTel;
-    PreviewShared sharedPreview;
+    preview::Mailbox sharedPreview;
+    preview::FramePair uiFrame;
+    preview::Meter pictureMeter;
+    uint64_t popupStamp = 0;
     PickBridge sharedPick;
     std::atomic<bool> videoStop{false};
+    int compositeRoute_ = 0;
 
     auto pushVideoControl = [&]() {
+        const bool visible = window.CanPresent();
         std::lock_guard<std::mutex> lk(ctrlMu);
         sharedCtrl.params = ui.params;
         sharedCtrl.cropMode = ui.cropMode;
@@ -5179,7 +5040,7 @@ int main(int argc, char** argv) {
         sharedCtrl.aiMatteQuality = ui.aiMatteQuality;
         sharedCtrl.portraitOutput = ui.portraitOutput;
         sharedCtrl.splitCompare = ui.splitCompare;
-        sharedCtrl.previewVisible = window.IsVisibleAndRestored();
+        sharedCtrl.previewVisible = visible;
         sharedCtrl.popupOpen = popupWin.IsOpen();
         sharedCtrl.mattePanel = sharedCtrl.previewVisible && ui.drawer == 4;
         sharedCtrl.targetFps =
@@ -5235,13 +5096,17 @@ int main(int argc, char** argv) {
 
     bool hasLiveFrame = false;
     int liveOutW = 0, liveOutH = 0;
-    double fps = 0.0;
-    uint64_t processedFrames = 0;
-    std::string activeCameraName;
-    double nextHealthMs = 0, nextReconnectMs = 0;
-    int reconnectFailures = 0;
-    std::set<std::string> lightHintDoneCams;
-    int lightDiagStreak = 0;
+    CaptureDevice activeCamera;
+    if (autoOpenForSnapshot && deviceIndex >= 0 && deviceIndex < (int)cameraChoices.size())
+        activeCamera = cameraChoices[deviceIndex];
+    auto activeCameraIndex = [&]() {
+        for (int i = 0; i < (int)cameraChoices.size(); ++i)
+            if (SameCaptureDevice(cameraChoices[i], activeCamera)) return i;
+        return -1;
+    };
+    CaptureRecovery recovery;
+    bool retryOpening = false;
+    double nextHealthMs = 0, nextSlowLogMs = 0, standbySinceMs = 0;
     uint64_t lastObservedDigest = ParamsDigest(ui.params);
     uint64_t lastSavedDigest = lastObservedDigest;
     uint64_t autoSaveTriedForDigest = 0;  // digest whose save already failed; retry only on new edit or manual save
@@ -5288,15 +5153,16 @@ int main(int argc, char** argv) {
     };
 
     auto clearSourcePreview = [&]() {
-        {
-            std::lock_guard<std::mutex> lk(previewMu);
-            sharedPreview.beautyRgba.clear();
-            sharedPreview.rawRgba.clear();
-            sharedPreview.hasSplit = false;
-        }
+        sharedPreview.Clear();
+        uiFrame = {};
+        popupStamp = 0;
+        nextPopupMs = 0;
+        hasLiveFrame = false;
+        liveOutW = liveOutH = 0;
+        pictureMeter = {};
         {
             std::lock_guard<std::mutex> lk(telMu);
-            sharedTel.hasLiveFrame = false;
+            sharedTel = {};
         }
         pushStandbyToOutputs();
     };
@@ -5314,26 +5180,16 @@ int main(int argc, char** argv) {
             hasNew = false;
             latest = Frame{};
         }
-        {
-            std::lock_guard<std::mutex> lk(previewMu);
-            std::vector<uint8_t>().swap(sharedPreview.beautyRgba);
-            std::vector<uint8_t>().swap(sharedPreview.rawRgba);
-            sharedPreview.w = sharedPreview.h = 0;
-            sharedPreview.hasSplit = false;
-            ++sharedPreview.stamp;
-        }
-        hasLiveFrame = false;
-        liveOutW = liveOutH = 0;
-        activeCameraName.clear();
-        lightDiagStreak = 0;
-        ui.lightHintVisible = false;
-        ui.lightHintText.clear();
+        activeCamera = {};
+        retryOpening = false;
+        recovery.Reset(double(GetTickCount64()));
         ui.cameraAdded = false;
         ui.cameraReconnecting = false;
         ui.cameraError.clear();
         ui.deviceIndex = -1;
         ui.captureAlive = false;
         ui.props = nullptr;
+        standbySinceMs = 0;
         ui.splitCompare = false;
         ui.chromaPicking = false;
         ui.chromaProtectActive = false;
@@ -5346,19 +5202,20 @@ int main(int argc, char** argv) {
         }
         pushVideoControl();
         bumpResetSource();
-        pushStandbyToOutputs();
+        clearSourcePreview();
     };
 
     auto attachCameraNow = [&](int idx, bool showToast, int waitTimeoutMs = 14000) -> bool {
         if (idx < 0 || idx >= (int)devices.size()) return false;
-        // Zero-flicker fast path: skip re-attach only when the requested device is
-        // already the one actually streaming. Compare by name (activeCameraName is
-        // updated only after a successful attach), not by ui.deviceIndex which the
-        // UI layer writes before we get here, making the index comparison always true.
-        if (ui.cameraAdded && !ui.cameraReconnecting && capture.IsStreaming() && activeCameraName == devices[idx]) {
+        const auto& selected = cameraChoices[idx];
+        if (IsSelfVirtualCamera(selected.name)) return false;
+        if (ui.cameraAdded && SameCaptureDevice(activeCamera, selected) &&
+            (capture.IsStreaming() || ui.cameraReconnecting)) {
+            ui.deviceIndex = idx;
             if (!ui.activeUserPreset.empty()) sessionSceneCamera[ui.activeUserPreset] = devices[idx];
             return true;
         }
+        retryOpening = false;
         Logf("[CAM] attaching [%d] %s", idx, devices[idx].c_str());
         // Fence the old source before the new device can deliver even a same-size frame.
         {
@@ -5375,29 +5232,19 @@ int main(int argc, char** argv) {
         }
         hasLiveFrame = false;
         liveOutW = liveOutH = 0;
-        lightDiagStreak = 0;
-        ui.lightHintVisible = false;
-        ui.lightHintText.clear();
 
-        capture.Start(idx, g_capCfg, frameCallback);
-        if (!capture.WaitReady(waitTimeoutMs)) {
+        auto request = g_capCfg;
+        request.expected = selected;
+        if (!capture.Start(idx, request, frameCallback) || !capture.WaitReady(waitTimeoutMs) ||
+            CaptureKey(capture.DeviceName()) != CaptureKey(selected.name)) {
             const std::string rawErr = capture.LastError();
             Logf("[ERR] camera attach failed: %s", rawErr.c_str());
-            if (!ui.cameraReconnecting) {
-                detachCameraNow(true);
-                ui.cameraError = FriendlyCameraErrorZh(rawErr);
-                if (showToast) {
-                    ui.toastText = ui.cameraError;
-                    ui.toastUntilMs = NowMs() + 4000.0;
-                }
+            detachCameraNow(showToast);
+            ui.cameraError = FriendlyCameraErrorZh(rawErr);
+            if (showToast) {
+                ui.toastText = ui.cameraError;
+                ui.toastUntilMs = NowMs() + 4000.0;
             }
-            return false;
-        }
-        // Enumeration can change while opening, especially on MF -> DShow
-        // fallback. Never publish a different camera on an unattended retry.
-        if (ui.cameraReconnecting && !showToast && capture.DeviceName() != activeCameraName) {
-            Logf("[CAM] reconnect device mismatch; keeping standby");
-            capture.Stop();
             return false;
         }
         const auto& ap = capture.Applied();
@@ -5407,14 +5254,13 @@ int main(int argc, char** argv) {
         // Camera is live: release the 8.3 MB standby frame buffer immediately.
         std::vector<uint8_t>().swap(standbyRgba);
         standbyW = standbyH = 0;
-        activeCameraName = devices[idx];
+        activeCamera = selected;
         {
             std::lock_guard<std::mutex> lock(frameMutex);
             health.Reset(NowMs());
         }
         nextHealthMs = NowMs() + 1000;
-        reconnectFailures = 0;
-        nextReconnectMs = 0;
+        recovery.Reset(double(GetTickCount64()));
         ui.cameraAdded = true;
         ui.cameraReconnecting = false;
         ui.cameraError.clear();
@@ -5478,16 +5324,23 @@ int main(int argc, char** argv) {
         bool lastAppliedPortrait = startPortrait;
         bool localHasLive = false;
         uint64_t localProcessed = 0;
-        uint64_t inputBase = 0, freshBase = 0;
+        uint64_t inputBase = 0, freshBase = 0, freshRepeatedBase = 0;
         bool reducible = false;
         double chainTotal = 0;
         std::vector<double> waitTimes, chainTimes;
+        uint64_t freshPictureBase = 0, bgFreshBase = 0;
+        int compositeRoute = 0;
+        bool compositeFailureLogged = false;
         int framesInWindow = 0;
         double localFps = 0.0;
         auto fpsStart = std::chrono::steady_clock::now();
+        const auto fpsWindowStart = fpsStart;
+        double fpsWindowEnd = 0;
         int64_t lastReport = 0;
         double lastConsumeMs = 0.0;
-        std::vector<uint8_t> splitBeautyStage, splitRawStage;
+        preview::FramePair stage;
+        preview::Pictures pictures;
+        double nextEngineErrorMs = 0;
         // Fast 2x2 box-filter preview downsampler: turns 1920x1080 (8.3 MB) into
         // crisp anti-aliased 960x540 (2.0 MB) for the DX11 UI preview while keeping
         // Softcam output and 1080p PNG screenshots at 100% full native resolution.
@@ -5537,7 +5390,13 @@ int main(int argc, char** argv) {
             aiWaitTimes.clear();
             alignment = {};
             inputBase = captureCount.load();
-            freshBase = sink.Stats().fresh;
+            {
+                const auto st = sink.Stats();
+                freshBase = st.fresh;
+                freshRepeatedBase = st.repeated;
+                freshPictureBase = st.fresh - st.backgroundFresh;
+                bgFreshBase = st.backgroundFresh;
+            }
             fpsStart = std::chrono::steady_clock::now();
         };
         auto resetSourceLocal = [&]() {
@@ -5547,6 +5406,8 @@ int main(int argc, char** argv) {
             performance.Reset();
             continuity.Reset();
             nextPreviewMs = 0;
+            pictures = {};
+            nextEngineErrorMs = 0;
             engine.ResetChromaHistory();
             segMode = 0;
             engine.SetLandmarks({});
@@ -5559,18 +5420,17 @@ int main(int argc, char** argv) {
             clearStats();
         };
         auto publishTelemetry = [&](int outW, int outH, int faceSt, int segSt, bool protectAct,
-                                    const ExpressionLiveState& expr,
                                     const std::string& toast, double toastDurMs, bool snapDone) {
             std::lock_guard<std::mutex> lk(telMu);
             sharedTel.hasLiveFrame = localHasLive;
             sharedTel.outW = outW;
             sharedTel.outH = outH;
-            sharedTel.fps = localFps;
-            sharedTel.processedFrames = localProcessed;
+            sharedTel.source = lastResetSourceEpoch;
+            sharedTel.pictures = pictures;
+            sharedTel.freshPictureBase = freshPictureBase;
             sharedTel.faceTrackState = faceSt;
             sharedTel.segState = segSt;
             sharedTel.chromaProtectActive = protectAct;
-            sharedTel.liveExpr = expr;
             if (!toast.empty()) {
                 sharedTel.pendingToast = toast;
                 sharedTel.pendingToastDurationMs = toastDurMs;
@@ -5587,7 +5447,7 @@ int main(int argc, char** argv) {
             }
             if (ctrl.resetColorEpoch != lastResetColorEpoch) {
                 lastResetColorEpoch = ctrl.resetColorEpoch;
-                engine.ResetAutoColorAlign();
+                engine.ResetTemporalState();
             }
             if (ctrl.resetSourceEpoch != lastResetSourceEpoch) {
                 lastResetSourceEpoch = ctrl.resetSourceEpoch;
@@ -5595,8 +5455,7 @@ int main(int argc, char** argv) {
                 if (!ctrl.cameraAdded) {
                     work = Frame{};
                     localHasLive = false;
-                    std::vector<uint8_t>().swap(splitBeautyStage);
-                    std::vector<uint8_t>().swap(splitRawStage);
+                    stage = {};
                 }
             }
             if (ctrl.resetStatsEpoch != lastResetStatsEpoch) {
@@ -5642,14 +5501,10 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // 3) Release preview buffers while window is hidden in tray & popup closed.
+            // 3) No preview work when both consumers are hidden.
             if (!ctrl.previewVisible && !ctrl.popupOpen) {
-                std::lock_guard<std::mutex> lk(previewMu);
-                if (!sharedPreview.beautyRgba.empty() || !sharedPreview.rawRgba.empty()) {
-                    std::vector<uint8_t>().swap(sharedPreview.beautyRgba);
-                    std::vector<uint8_t>().swap(sharedPreview.rawRgba);
-                    sharedPreview.hasSplit = false;
-                }
+                if (stage.stamp) stage = {};
+                nextPreviewMs = 0;
             }
 
             // 4) Event-driven frame wait: wakes within <0.3 ms when camera delivers a frame!
@@ -5723,8 +5578,7 @@ int main(int argc, char** argv) {
                             }
                         });
                     }
-                    if (warm && !preloadIssued && segState.load() == 2 && ctrl.aiMatteQuality != 3 &&
-                        !(ctrl.fluentMode && ctrl.aiMatteQuality == 0)) {
+                    if (warm && !preloadIssued && segState.load() == 2 && ctrl.aiMatteQuality != 3) {
                         personSegmenter.PreloadRvm();
                         preloadIssued = true;
                     }
@@ -5757,11 +5611,6 @@ int main(int argc, char** argv) {
                 lastInput = workMs;
                 pickView = {};
                 BeautyParams bp0 = ctrl.params;
-                bp0.exprSmile = bp0.exprMouth = bp0.exprWink = bp0.exprBrow = false;
-                bp0.overlayPath.clear();
-                bp0.overlayOpacity = 0.0f;
-                bp0.videoFxStyle = 0;
-                bp0.animStyle = 0;
 
                 const bool needWarp = !bp0.muteWarp &&
                                       (bp0.slimFace > 0.01f || bp0.bigEye > 0.01f ||
@@ -5774,8 +5623,7 @@ int main(int argc, char** argv) {
                                         (bp0.eyebrow > 0.01f || bp0.lipstick > 0.01f ||
                                          bp0.blusher > 0.01f || bp0.contour > 0.01f ||
                                          bp0.eyeMakeup > 0.01f || bp0.aegyoSal > 0.01f ||
-                                         bp0.contactLens > 0.01f || bp0.brightEye > 0.01f ||
-                                         bp0.whitenTeeth > 0.01f);
+                                         bp0.brightEye > 0.01f || bp0.whitenTeeth > 0.01f);
                 const bool needExpr = !bp0.muteExpr && !bp0.stickerPath.empty();
                 const bool needSkinGate =
                     (!bp0.muteSkin && (bp0.smooth > 0.01f || bp0.white > 0.01f || bp0.ruddy > 0.01f)) ||
@@ -5933,10 +5781,40 @@ int main(int argc, char** argv) {
 
                 const bool procOk = engine.Process(renderFrame, displayParams);
                 if (procOk) {
-                    const bool backgroundOnly = ai && engine.LastBackgroundOnly();
+                    const bool backgroundOnly = engine.LastBackgroundOnly() &&
+                                                (ai || protect || (displayParams.chromaEnabled &&
+                                                 displayParams.chromaKeyMode == 0));
                     if (backgroundOnly) {
                         ++alignment.backgroundOnly;
                         if (pm.valid) ++alignment.gpuFallback;
+                    }
+                    if (displayParams.chromaEnabled && displayParams.chromaKeyMode == 0 &&
+                        !displayParams.bypass && !displayParams.muteChroma) {
+                        const auto& h = engine.Health();
+                        ++alignment.aiFrames;
+                        if (h.gpuFailed) ++alignment.gpuErrors;
+                        if (h.route == BeautyEngine::Route::Compatible) ++alignment.compatible;
+                        if (h.route == BeautyEngine::Route::Cpu) ++alignment.cpu;
+                        if (pm.valid && backgroundOnly) ++alignment.compositeFailures;
+                        alignment.uploadMax = std::max(alignment.uploadMax, h.uploadMs);
+                        alignment.drawMax = std::max(alignment.drawMax, h.renderMs);
+                        alignment.readMax = std::max(alignment.readMax, h.readMs);
+                        compositeRoute = int(h.route);
+                        if (h.gpuFailed) {
+                            if (!compositeFailureLogged) {
+                                compositeFailureLogged = true;
+                                Logf("[COMPOSITE] failure path=%s mask=%d bgOnly=%d err=%s route=%d",
+                                     h.route == BeautyEngine::Route::Cpu ? "cpu" :
+                                     h.route == BeautyEngine::Route::Compatible ? "compatible" : "direct",
+                                     int(pm.valid), int(backgroundOnly), engine.LastError().c_str(),
+                                     int(h.route));
+                            }
+                        } else {
+                            compositeFailureLogged = false;
+                        }
+                    } else {
+                        compositeRoute = -1;
+                        compositeFailureLogged = false;
                     }
                     if (!needSeg || (pm.valid && !backgroundOnly)) missingSince = 0;
                     else if (!missingSince) missingSince = chainStart;
@@ -5959,13 +5837,24 @@ int main(int argc, char** argv) {
 
                     // A priming preview has no AI yet. Replace any prior unprotected
                     // sender frame immediately, rather than repeating it until N+1.
+                    auto pushFenced = [&](const uint8_t* rgba, int w, int h, int64_t tick,
+                                          uint64_t seq, bool bg) {
+                        std::lock_guard<std::mutex> pub(publishMu);
+                        {
+                            std::lock_guard<std::mutex> lk(ctrlMu);
+                            if (sharedCtrl.resetSourceEpoch != ctrl.resetSourceEpoch ||
+                                !sharedCtrl.cameraAdded || !sharedCtrl.pushEnabled) return;
+                        }
+                        sink.Push(rgba, w, h, tick, seq, bg);
+                    };
                     if (ctrl.pushEnabled && priming && ai) {
-                        sink.Push(engine.Output(), ow, oh);
+                        pushFenced(engine.Output(), ow, oh, 0, 0, true);
                     } else if (ctrl.pushEnabled && !priming) {
                         if (renderSeq <= lastPushedSeq) {
                             ++alignment.duplicate;
                         } else {
-                            sink.Push(engine.Output(), ow, oh, renderFrame.captureTickMs, renderSeq);
+                            pushFenced(engine.Output(), ow, oh, renderFrame.captureTickMs,
+                                       renderSeq, backgroundOnly);
                             lastPushedSeq = renderSeq;
                         }
                     }
@@ -5999,6 +5888,7 @@ int main(int argc, char** argv) {
                         }
                     }
 
+                    pictures.Record(renderSeq, NowMs(), priming, backgroundOnly, ai && segSt == 3);
                     const bool visible = ctrl.previewVisible || ctrl.popupOpen;
                     const bool wantPreview = visible && (frameNowMs >= nextPreviewMs ||
                         !performance.ReducePreview() || priming || backgroundOnly);
@@ -6008,72 +5898,56 @@ int main(int argc, char** argv) {
                         nextPreviewMs = performance.ReducePreview()
                             ? std::clamp(nextPreviewMs + interval, frameNowMs + 10.0, frameNowMs + interval) : 0.0;
                     }
-                    const bool wantSplit = ctrl.splitCompare && ctrl.previewVisible && wantPreview && !backgroundOnly;
-                    bool snapDone = false;
-                    if (wantSplit) {
-                        if (!snapshotPath.empty() && localProcessed == 20) {
-                            if (SaveSnapshotBmp(snapshotPath.c_str(), engine.Output(), ow, oh)) {
-                                printf("[SNAP] saved %s\n", snapshotPath.c_str());
+                    const bool snapDone = !snapshotPath.empty() && localProcessed == 20;
+                    if (snapDone) {
+                        if (SaveSnapshotBmp(snapshotPath.c_str(), engine.Output(), ow, oh)) {
+                            printf("[SNAP] saved %s\n", snapshotPath.c_str());
+                        }
+                        fflush(stdout);
+                    }
+                    if (wantPreview) {
+                        stage.source = ctrl.resetSourceEpoch;
+                        stage.stamp = localProcessed;
+                        stage.picture = priming || backgroundOnly || pictures.failed ? 0 : renderSeq;
+                        stage.portrait = ctrl.portraitOutput;
+                        stage.ai = ai;
+                        fillPreviewRgba(engine.Output(), ow, oh, stage.beauty, stage.w, stage.h);
+                        stage.raw.clear();
+                        if (ctrl.splitCompare && ctrl.previewVisible && !backgroundOnly && !pictures.failed) {
+                            BeautyParams rawP = displayParams;
+                            rawP.bypass = true;
+                            if (engine.Process(renderFrame, rawP) && engine.OutputWidth() == ow &&
+                                engine.OutputHeight() == oh) {
+                                int rw, rh;
+                                fillPreviewRgba(engine.Output(), ow, oh, stage.raw, rw, rh);
                             }
-                            fflush(stdout);
-                            snapDone = true;
+                        } else if (!ctrl.splitCompare || !ctrl.previewVisible) {
+                            std::vector<uint8_t>().swap(stage.raw);
                         }
-                        int pvW = 0, pvH = 0;
-                        fillPreviewRgba(engine.Output(), ow, oh, splitBeautyStage, pvW, pvH);
-                        BeautyParams rawP = displayParams;
-                        rawP.bypass = true;
-                        int rawPvW = 0, rawPvH = 0;
-                        bool rawOk = engine.Process(renderFrame, rawP) && engine.OutputWidth() == ow &&
-                                     engine.OutputHeight() == oh;
-                        if (rawOk) {
-                            fillPreviewRgba(engine.Output(), ow, oh, splitRawStage, rawPvW, rawPvH);
-                        } else {
-                            splitRawStage.clear();
-                        }
-                        std::lock_guard<std::mutex> lk(previewMu);
-                        sharedPreview.beautyRgba.swap(splitBeautyStage);
-                        sharedPreview.rawRgba.swap(splitRawStage);
-                        sharedPreview.w = pvW;
-                        sharedPreview.h = pvH;
-                        sharedPreview.hasSplit = rawOk;
-                        sharedPreview.stamp = localProcessed;
-                    } else {
-                        if (!ctrl.splitCompare || !ctrl.previewVisible) {
-                            if (!splitBeautyStage.empty()) std::vector<uint8_t>().swap(splitBeautyStage);
-                            if (!splitRawStage.empty()) std::vector<uint8_t>().swap(splitRawStage);
-                        }
-                        if (!snapshotPath.empty() && localProcessed == 20) {
-                            if (SaveSnapshotBmp(snapshotPath.c_str(), engine.Output(), ow, oh)) {
-                                printf("[SNAP] saved %s\n", snapshotPath.c_str());
-                            }
-                            fflush(stdout);
-                            snapDone = true;
-                        }
-                        if (wantPreview) {
-                            int pvW = 0, pvH = 0;
-                            std::lock_guard<std::mutex> lk(previewMu);
-                            fillPreviewRgba(engine.Output(), ow, oh, sharedPreview.beautyRgba, pvW, pvH);
-                            if (!sharedPreview.rawRgba.empty()) {
-                                std::vector<uint8_t>().swap(sharedPreview.rawRgba);
-                            }
-                            sharedPreview.w = pvW;
-                            sharedPreview.h = pvH;
-                            sharedPreview.hasSplit = false;
-                            sharedPreview.stamp = localProcessed;
-                        }
+                        sharedPreview.Publish(stage);
                     }
 
                     // Background decisions never write back to scene settings or generate UI events.
                     const auto now = std::chrono::steady_clock::now();
                     const double elapsed = std::chrono::duration<double>(now - fpsStart).count();
                     if (elapsed >= 1.0) {
+                        fpsWindowEnd = std::chrono::duration<double>(now - fpsWindowStart).count();
                         localFps = framesInWindow / elapsed;
                         const auto stats = sink.Stats(true);
                         const uint64_t inputs = captureCount.load();
                         const double inputFps = (inputs - inputBase) / elapsed;
+                        const uint64_t pictureFresh =
+                            stats.fresh >= stats.backgroundFresh
+                                ? stats.fresh - stats.backgroundFresh : 0;
                         const double freshFps =
-                            stats.fresh >= freshBase ? (stats.fresh - freshBase) / elapsed : 0;
+                            pictureFresh >= freshPictureBase ? (pictureFresh - freshPictureBase) / elapsed : 0;
                         const double chainAvg = framesInWindow ? chainTotal / framesInWindow : 0;
+                        const double longMs = inputFps > 0 ? 2000.0 / inputFps : 66.0;
+                        for (double t : waitTimes) alignment.chainMax = std::max(alignment.chainMax, t);
+                        for (double t : chainTimes) {
+                            alignment.chainMax = std::max(alignment.chainMax, t);
+                            if (t > longMs) ++alignment.longFrames;
+                        }
                         auto quantiles = [](std::vector<double>& times, double& p50, double& p95) {
                             std::sort(times.begin(), times.end());
                             p50 = times.empty() ? -1 : times[(times.size() - 1) / 2];
@@ -6111,10 +5985,29 @@ int main(int argc, char** argv) {
                         sample.failures = segReady ? personSegmenter.ConsecutiveFailures() : 0;
                         sample.pushing = ctrl.pushEnabled && sink.Running() && sink.IsConnected();
                         sample.reducible = reducible;
+                        sample.compositeFailures = alignment.compositeFailures;
+                        sample.backgroundOnly = framesInWindow > 0 &&
+                            alignment.backgroundOnly >= framesInWindow;
+                        sample.longFrames = alignment.longFrames;
+                        sample.compatibility = alignment.compatible > 0;
+                        sample.outputStalled = sample.pushing && framesInWindow > 0 &&
+                            stats.pictureAgeMs >= 1000.0 && ctrl.cameraAdded;
                         if (ctrl.cameraAdded && ctrl.captureStreaming && !ctrl.cameraReconnecting) {
                             performance.Observe(sample);
                             periodMs = 1000.0 / std::clamp(inputFps, 5.0, double(std::max(5,ctrl.targetFps)));
                         }
+                        const bool routeChanged = compositeRoute != compositeRoute_;
+                        compositeRoute_ = compositeRoute;
+                        const uint64_t bgFresh = stats.backgroundFresh >= bgFreshBase
+                            ? stats.backgroundFresh - bgFreshBase : 0;
+                        const bool abnormal = performance.Reason() != "ok" ||
+                            alignment.compositeFailures > 0 || routeChanged ||
+                            alignment.longFrames > 0 || sample.outputStalled ||
+                            inputFps < sample.target * 0.8 || localFps < sample.target * 0.9 ||
+                            stats.repeated > freshRepeatedBase ||
+                            (stats.fresh >= freshBase &&
+                             (stats.fresh - freshBase) < 0.9 * framesInWindow);
+                        LogPerformanceWindow(abnormal);
                         Logf("[PERF] source=%dx%d render=%dx%d sink=%dx%d target=%d connected=%d "
                              "reason=%s preference=%d nextTier=%d previewLimited=%d faceMs=%.1f/%.1f",
                              sourceW, sourceH, ow, oh, sink.Width(), sink.Height(), ctrl.targetFps,
@@ -6143,8 +6036,36 @@ int main(int argc, char** argv) {
                              stats.queueP50Ms, stats.queueP95Ms, stats.convertP50Ms, stats.convertP95Ms,
                              stats.sendP50Ms, stats.sendP95Ms, stats.captureP50Ms, stats.captureP95Ms,
                              stats.repeated, stats.dropped, stats.maxGapMs, stats.lastSeq);
+                        const char* pstate = pictures.failed ? "failed" :
+                                             pictures.backgroundOnly ? "background" : "live";
+                        Logf("[CADENCE] window=%.3f input=%.1f processed=%.1f fresh=%.1f "
+                             "sender=%.1f bgFresh=%llu repeat=%llu streak=%llu/%llu longGaps=%llu "
+                             "freshGapP95/P99=%.1f/%.1f pictureAge=%.1f pictureState=%s reason=%s "
+                             "ai=%d gpuErr=%d compat=%d cpu=%d fallback=%d upload/draw/read/chainMax=%.2f/%.2f/%.2f/%.2f",
+                             fpsWindowEnd, inputFps, localFps, freshFps,
+                             stats.fresh >= freshBase ? (stats.fresh - freshBase) / elapsed : 0,
+                             bgFresh, stats.repeated, stats.repeatStreak,
+                             stats.maxRepeatStreak, stats.longFreshGaps,
+                             stats.freshGapP95Ms, stats.freshGapP99Ms, stats.pictureAgeMs, pstate,
+                             performance.Reason(), alignment.aiFrames, alignment.gpuErrors,
+                             alignment.compatible, alignment.cpu, alignment.gpuFallback,
+                             alignment.uploadMax, alignment.drawMax, alignment.readMax, alignment.chainMax);
+                        {
+                            std::lock_guard<std::mutex> lk(telMu);
+                            sharedTel.deliveredAgeMs = stats.pictureAgeMs;
+                            sharedTel.pictureAgeMs = stats.pictureAgeMs;
+                            sharedTel.repeated = stats.repeated;
+                            sharedTel.maxRepeatStreak = stats.maxRepeatStreak;
+                            sharedTel.longFreshGaps = stats.longFreshGaps;
+                            sharedTel.backgroundFresh = stats.backgroundFresh;
+                            sharedTel.freshGapP95 = stats.freshGapP95Ms;
+                            sharedTel.freshGapP99 = stats.freshGapP99Ms;
+                        }
                         inputBase = inputs;
                         freshBase = stats.fresh;
+                        freshRepeatedBase = stats.repeated;
+                        freshPictureBase = pictureFresh;
+                        bgFreshBase = stats.backgroundFresh;
                         chainTotal = 0;
                         framesInWindow = 0;
                         fpsStart = now;
@@ -6153,23 +6074,24 @@ int main(int argc, char** argv) {
                             std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
                         if (ms - lastReport >= 1000) {
                             lastReport = ms;
-                            printf("[STAT] %dx%d  %.1f fps  sent=%llu\n", ow, oh, localFps,
-                                   (unsigned long long)sink.Stats().sent);
                             Logf("[STAT] %dx%d %.1f fps wait_p95=%.1fms sent=%llu", ow, oh,
                                  localFps, w95, (unsigned long long)sink.Stats().sent);
-                            fflush(stdout);
                         }
                     }
 
-                    publishTelemetry(ow, oh, faceSt, segSt, protectAct, engine.LiveExpressions(),
+                    publishTelemetry(ow, oh, faceSt, segSt, protectAct,
                                      shotToast, shotToastDur, snapDone);
                     if (snapDone) break;
                 } else {
-                    static int reported = 0;
-                    if (reported < 3) {
-                        ++reported;
-                        printf("[ERR] engine.Process failed: %s\n", engine.LastError().c_str());
-                        fflush(stdout);
+                    pictures.failed = true;
+                    {
+                        std::lock_guard<std::mutex> lk(telMu);
+                        sharedTel.source = ctrl.resetSourceEpoch;
+                        sharedTel.pictures = pictures;
+                    }
+                    if (frameNowMs >= nextEngineErrorMs) {
+                        Logf("[ENGINE] Process failed: %s", engine.LastError().c_str());
+                        nextEngineErrorMs = frameNowMs + 5000;
                     }
                 }
             }
@@ -6183,7 +6105,7 @@ int main(int argc, char** argv) {
     };
     TrackerCleanupGuard videoGuard{stopVideoThread};
 
-    // UI pacing target (60 Hz foreground via VSync, 6 Hz when background streaming).
+    // Budget from pump start, not from completion: Present already waits for VSync.
     double nextUiMs = NowMs();
 
     while (!window.ShouldClose()) {
@@ -6216,22 +6138,9 @@ int main(int argc, char** argv) {
         // ---- refresh device list ----
         if (ui.deviceRefreshRequested) {
             ui.deviceRefreshRequested = false;
-            const std::string curDev =
-                (ui.cameraAdded && ui.deviceIndex >= 0 && ui.deviceIndex < (int)devices.size())
-                    ? devices[ui.deviceIndex]
-                    : "";
-            EnumerateCaptureDevices(devices);
+            EnumerateCaptureDevices(devices, &cameraChoices);
             ui.devices = devices;
-            if (ui.cameraAdded && !curDev.empty()) {
-                int found = -1;
-                for (int i = 0; i < (int)devices.size(); ++i) {
-                    if (devices[i] == curDev) {
-                        found = i;
-                        break;
-                    }
-                }
-                ui.deviceIndex = found;
-            }
+            if (ui.cameraAdded) ui.deviceIndex = activeCameraIndex();
             ui.toastText = "已刷新摄像头列表";
             ui.toastUntilMs = NowMs() + 2000.0;
         }
@@ -6265,48 +6174,98 @@ int main(int argc, char** argv) {
                 changed = health.Sample(now, target, report);
                 state = health.Current();
             }
-            if (changed) {
+            if (changed || (state == CaptureHealth::State::Slow && now >= nextSlowLogMs)) {
                 const char* status = state == CaptureHealth::State::Silent ? "silent" :
                                      state == CaptureHealth::State::Slow ? "slow" : "recovered";
-                Logf("[CAM] cadence=%s target=%d callbacks=%.1f gapMs=%.1f ageMs=%.1f superseded=%d",
-                     status, target, report.fps, report.gapMs, report.ageMs, report.superseded);
+                Logf("[CAM] cadence=%s requested=%d target=%d callbacks=%.1f gapMs=%.1f ageMs=%.1f "
+                     "superseded=%d mode=%dx%d/%s", status, g_capCfg.fps, target, report.fps,
+                     report.gapMs, report.ageMs, report.superseded, capture.Width(), capture.Height(),
+                     CaptureFormatKey(capture.Applied().format));
+                nextSlowLogMs = now + 30000;
+            }
+            {
+                std::lock_guard<std::mutex> lk(telMu);
+                sharedTel.capState = int(state);
+                sharedTel.targetFps = target;
+                sharedTel.capFps = report.fps;
+                sharedTel.capGapMs = report.gapMs;
+                sharedTel.capAgeMs = report.ageMs;
             }
         }
 
-        // ---- USB camera auto-reconnect only after the backend reports a stop ----
-        if (ui.cameraAdded && (ui.cameraReconnecting || !capture.IsStreaming())) {
-            if (!ui.cameraReconnecting) {
+        // A blocked reader still owns its device. Fence stale frames and wait for
+        // a new callback on that very session, even after a sleep/wake gap.
+        if (ui.cameraAdded) {
+            using Action = CaptureRecovery::Action;
+            const double nowR = double(GetTickCount64());
+            const bool streaming = capture.IsStreaming();
+            Action action = Action::None;
+            {
+                std::lock_guard<std::mutex> lock(frameMutex);
+                if (!retryOpening) {
+                    action = recovery.Poll(nowR, arrivalTickMs, captureCount.load(), streaming);
+                    if (action == Action::Standby) hasNew = false;
+                } else if (streaming && hasNew && nowR - arrivalTickMs < 1000) {
+                    action = Action::Resume;
+                }
+            }
+            if (action == Action::Standby) {
                 ui.cameraReconnecting = true;
+                standbySinceMs = nowR;
                 pushVideoControl();
                 bumpResetSource();
                 clearSourcePreview();
-                Logf("[CAM] stream interrupted for '%s': %s", activeCameraName.c_str(),
-                     capture.LastError().c_str());
-            }
-            const double nowR = NowMs();
-            if (nowR >= nextReconnectMs) {
-                nextReconnectMs = nowR + 2500.0;
-                EnumerateCaptureDevices(devices);
-                ui.devices = devices;
-                int foundIdx = -1;
-                if (!activeCameraName.empty()) {
-                    for (int i = 0; i < (int)devices.size(); ++i) {
-                        if (devices[i] == activeCameraName) {
-                            if (foundIdx >= 0) { foundIdx = -1; break; } // ambiguous device name
-                            foundIdx = i;
-                        }
-                    }
+                Logf("[CAM] standby reason=%s %s", streaming ? "silent" : "stopped",
+                     streaming ? "waiting for fresh callback" : capture.LastError().c_str());
+            } else if (ui.cameraReconnecting && !retryOpening && standbySinceMs &&
+                       nowR - standbySinceMs >= 8000.0 && streaming) {
+                // A driver stuck without callbacks must release its reader so a
+                // fresh open can be verified. MF detaches a blocked worker; the
+                // retry gate waits until it has actually exited.
+                capture.Stop();
+                {
+                    std::lock_guard<std::mutex> lock(frameMutex);
+                    hasNew = false;
                 }
-                if (foundIdx >= 0) {
-                    if (attachCameraNow(foundIdx, false, 2500)) {
-                        Logf("[CAM] auto-reconnected '%s'", activeCameraName.c_str());
-                    } else {
-                        const int delay = 2500 << reconnectFailures;
-                        reconnectFailures = std::min(3, reconnectFailures + 1);
-                        nextReconnectMs = NowMs() + delay;
-                        Logf("[CAM] retry open in %d ms", delay);
-                    }
+                retryOpening = false;
+                Logf("[CAM] standby timeout: releasing silent reader %s", capture.LastError().c_str());
+            } else if (action == Action::Resume) {
+                // The backend verified identity before activation, not after delivery.
+                Logf("[CAM] recovered via %s, mode=%dx%d@%d", retryOpening ? "reopen" : "callback",
+                     capture.Width(), capture.Height(), EffectiveFps(capture, g_capCfg.fps));
+                retryOpening = false;
+                standbySinceMs = 0;
+                recovery.Reset(nowR);
+                {
+                    std::lock_guard<std::mutex> lock(frameMutex);
+                    health.Reset(NowMs());
                 }
+                nextHealthMs = NowMs() + 1000;
+                ui.cameraReconnecting = false;
+                ui.deviceIndex = activeCameraIndex();
+                std::vector<uint8_t>().swap(standbyRgba);
+                standbyW = standbyH = 0;
+                bumpResetColor();
+                bumpResetSource();
+                pushVideoControl();
+            } else if (retryOpening) {
+                if (capture.Finished()) {
+                    retryOpening = false;
+                    Logf("[CAM] reopen failed: %s; retry in %d ms", capture.LastError().c_str(),
+                         recovery.Failed(nowR));
+                }
+            } else if (action == Action::Retry && capture.Finished() && !MfCapture::WorkerActive() &&
+                       !activeCamera.path.empty()) {
+                // MF/DirectShow perform fresh enumeration, exact match and first-frame
+                // verification on their own thread. Never wait for a driver on retry.
+                auto request = g_capCfg;
+                request.expected = activeCamera;
+                {
+                    std::lock_guard<std::mutex> lock(frameMutex);
+                    hasNew = false;
+                }
+                retryOpening = capture.Start(activeCamera.index, request, frameCallback);
+                if (!retryOpening) Logf("[CAM] retry start failed; retry in %d ms", recovery.Failed(nowR));
             }
         }
 
@@ -6350,20 +6309,6 @@ int main(int argc, char** argv) {
                 Logf("[CFG] save failed: %s", err.c_str());
             }
             fflush(stdout);
-        }
-
-        // ---- LUT scan / import ----
-        if (ui.lutRefreshRequested) {
-            ui.lutRefreshRequested = false;
-            ui.luts = ScanCubeLutDir(lutDir);
-        }
-        if (ui.lutImportRequested) {
-            ui.lutImportRequested = false;
-            const std::string picked = PickCubeLutFile(window.Handle());
-            if (!picked.empty()) {
-                ui.params.lutPath = picked;
-                if (ui.params.lutStrength < 1.0f) ui.params.lutStrength = 6.0f;
-            }
         }
 
         // ---- Background image scan / import / delete & Chroma Key eyedropper ----
@@ -6612,13 +6557,7 @@ int main(int argc, char** argv) {
                 if (targetDev.empty()) {
                     detachCameraNow(false);
                 } else {
-                    int idx = -1;
-                    for (int i = 0; i < (int)devices.size(); ++i) {
-                        if (devices[i] == targetDev) {
-                            idx = i;
-                            break;
-                        }
-                    }
+                    const int idx = MatchCaptureDevice(devices, targetDev);
                     if (idx >= 0) {
                         attachCameraNow(idx, false);
                     } else {
@@ -6751,20 +6690,6 @@ int main(int argc, char** argv) {
             ShellExecuteW(window.Handle(), L"open", logsDirW.c_str(), nullptr, nullptr,
                           SW_SHOWNORMAL);
         }
-        if (ui.lightHintAcceptRequested) {
-            ui.lightHintAcceptRequested = false;
-            ui.params.autoColorAlign = true;
-            ui.lightHintVisible = false;
-            ui.lightHintText.clear();
-            if (!activeCameraName.empty()) lightHintDoneCams.insert(activeCameraName);
-            Logf("[LIGHT] user accepted smart color align hint for '%s'", activeCameraName.c_str());
-        }
-        if (ui.lightHintDismissRequested) {
-            ui.lightHintDismissRequested = false;
-            ui.lightHintVisible = false;
-            ui.lightHintText.clear();
-            if (!activeCameraName.empty()) lightHintDoneCams.insert(activeCameraName);
-        }
 
         // ---- Debounced silent auto-save for active scene (1.5s after slider edits stop) ----
         {
@@ -6890,19 +6815,28 @@ int main(int argc, char** argv) {
 
         // ---- Sync UI <-> Video Thread ----
         const double frameNowMs = NowMs();
-        if (!ui.cameraAdded && frameNowMs >= nextStandbyPushMs) {
+        if ((!ui.cameraAdded || ui.cameraReconnecting) && frameNowMs >= nextStandbyPushMs) {
             pushStandbyToOutputs();
         }
         pushVideoControl();
-
+        // Only this thread writes control state; publication from old, in-flight
+        // work can race a clear, so check the epoch at *consumption* as well.
+        const auto epoch = sharedCtrl.resetSourceEpoch;
+        const bool uiVisible = sharedCtrl.previewVisible;
+        if (uiVisible) {
+            const double left = nextUiMs - NowMs();
+            if (left > 0) precise::SleepMs(left);
+        } else {
+            precise::SleepMs(16.0);
+        }
+        VideoTelemetry telSnap;
         {
-            VideoTelemetry telSnap;
-            {
-                std::lock_guard<std::mutex> lk(telMu);
-                telSnap = sharedTel;
-                sharedTel.pendingToast.clear();
-                sharedTel.pendingToastDurationMs = 0.0;
-            }
+            std::lock_guard<std::mutex> lk(telMu);
+            if (sharedTel.source == epoch) telSnap = sharedTel;
+            sharedTel.pendingToast.clear();
+            sharedTel.pendingToastDurationMs = 0.0;
+        }
+        {
             if (telSnap.snapshotDone) {
                 stopVideoThread();
                 sink.Stop();
@@ -6911,100 +6845,72 @@ int main(int argc, char** argv) {
                 engine.Shutdown();
                 return 0;
             }
-            hasLiveFrame = telSnap.hasLiveFrame;
+            hasLiveFrame = ui.cameraAdded && !ui.cameraReconnecting && telSnap.hasLiveFrame;
             liveOutW = telSnap.outW;
             liveOutH = telSnap.outH;
-            fps = telSnap.fps;
-            processedFrames = telSnap.processedFrames;
             ui.faceTrackState = telSnap.faceTrackState;
             ui.segState = telSnap.segState;
             ui.chromaProtectActive = telSnap.chromaProtectActive;
-            ui.liveExpr = telSnap.liveExpr;
-            ui.lightHintVisible = false;
-            lightDiagStreak = 0;
             if (!telSnap.pendingToast.empty()) {
                 ui.toastText = telSnap.pendingToast;
                 ui.toastUntilMs = double(GetTickCount64()) + telSnap.pendingToastDurationMs;
             }
         }
 
-        if (popupWin.IsOpen() && ui.cameraAdded && hasLiveFrame && NowMs() >= nextPopupMs) {
-            std::lock_guard<std::mutex> lk(previewMu);
-            if (!sharedPreview.beautyRgba.empty() && sharedPreview.w > 0 && sharedPreview.h > 0) {
-                popupWin.PresentRgba(sharedPreview.beautyRgba.data(), sharedPreview.w, sharedPreview.h);
-                nextPopupMs = NowMs() + 50.0;  // smooth 20 Hz mini-preview
-            }
-        }
-
-        char status[512];
-        if (ui.cameraAdded && hasLiveFrame && liveOutW > 0 && liveOutH > 0) {
-            const bool sending = pushEnabled && sink.Running();
-            ui.outW = sending ? sink.Width() : liveOutW;
-            ui.outH = sending ? sink.Height() : liveOutH;
-            sprintf_s(status, sizeof(status), "分辨率 %dx%d   |   %.1f fps   |   摄像头 %s",
-                      ui.outW, ui.outH, fps,
-                      capture.DeviceName().empty() ? "-" : capture.DeviceName().c_str());
-            ui.fps = (float)fps;
-        } else {
-            sprintf_s(status, sizeof(status), "待机中   |   当前场景未添加摄像头");
-            ui.outW = 0;
-            ui.outH = 0;
-            ui.fps = 0.0f;
-        }
-        ui.status = status;
-        ui.frameStamp = processedFrames;
+        const bool sending = pushEnabled && sink.Running();
+        ui.outW = !hasLiveFrame ? 0 : sending ? sink.Width() : liveOutW;
+        ui.outH = !hasLiveFrame ? 0 : sending ? sink.Height() : liveOutH;
         ui.pushEnabled = pushEnabled;
-        ui.props = ui.cameraAdded ? capture.Props() : nullptr;
+        ui.props = (ui.cameraAdded && !ui.cameraReconnecting) ? capture.Props() : nullptr;
         ui.capW = cfg.width > 0 ? cfg.width : 1920;
         ui.capH = cfg.height > 0 ? cfg.height : 1080;
-        ui.captureAlive = ui.cameraAdded && capture.IsStreaming();
+        ui.captureAlive = ui.cameraAdded && !ui.cameraReconnecting && capture.IsStreaming();
         ui.pushConnected = pushEnabled && sink.IsConnected();
-        ui.sentFrames = sink.Stats().sent;
+        const auto output = sink.Stats();
+        ui.sentFrames = output.sent;
         window.SetCloseToTray(pushEnabled);
-
-        const bool uiVisible = window.IsVisibleAndRestored();
-        const bool bgThrottled = uiVisible && ui.pushConnected && !window.IsForeground();
-
-        // Pure UI thread sleep/pacing: zero video processing runs on this thread!
-        if (!uiVisible) {
-            precise::SleepMs(16.0);
+        const double pumpMs = NowMs();
+        if (!ui.captureAlive || ui.cameraReconnecting || (!hasLiveFrame && !telSnap.pictures.failed)) {
+            pictureMeter = {};
         } else {
-            const double t0 = NowMs();
-            if (nextUiMs > t0 + 0.8) {
-                precise::SleepMs(std::min(nextUiMs - t0, 16.0));
-            }
+            const uint64_t pictureCount = output.fresh - output.backgroundFresh;
+            pictureMeter.Sample(pumpMs, telSnap.pictures, ui.pushConnected,
+                                pictureCount >= telSnap.freshPictureBase &&
+                                    pictureCount - telSnap.freshPictureBase <= telSnap.pictures.count
+                                    ? pictureCount - telSnap.freshPictureBase
+                                    : telSnap.pictures.count,
+                                output.pictureAgeMs,
+                                telSnap.targetFps > 0 ? telSnap.targetFps : 30);
+        }
+        ui.pictureState = pictureMeter.state;
+        ui.fps = float(pictureMeter.fps);
+
+        // Both consumers run on this thread. Take the newest complete pair once,
+        // then convert the popup and upload DX textures without any shared lock.
+        if (uiVisible || ui.popupOpen) {
+            sharedPreview.TakeLatest(uiFrame);
+        } else if (uiFrame.stamp) {
+            uiFrame = {};
+            sharedPreview.Clear();
+        }
+        const bool requireAi = ui.params.chromaEnabled && ui.params.chromaKeyMode == 0 &&
+                               !ui.params.muteChroma && !ui.params.bypass;
+        const bool showVideo = hasLiveFrame && uiFrame.Matches(epoch, ui.portraitOutput, requireAi);
+        if (!ui.popupOpen) {
+            popupStamp = 0;
+        } else if (showVideo && popupStamp != uiFrame.stamp && pumpMs >= nextPopupMs) {
+            popupWin.PresentRgba(uiFrame.beauty.data(), uiFrame.w, uiFrame.h);
+            popupStamp = uiFrame.stamp;
+            nextPopupMs = std::max(nextPopupMs + 50.0, pumpMs + 10.0);
         }
 
-        if (uiVisible && NowMs() >= nextUiMs) {
-            const bool showVideo = ui.cameraAdded && hasLiveFrame;
+        if (uiVisible) {
             const bool wasFluent = ui.fluentMode;
             const int wasMatteQ = ui.aiMatteQuality;
             const bool wasPortrait = ui.portraitOutput;
             const bool wasCrop43 = ui.params.crop43;
 
-            // Upload latest preview frame under a tiny ~0.3 ms lock, then release
-            // previewMu BEFORE ImGui rendering & DX11 VSync Present so videoThread
-            // is 100% isolated from VSync and UI work.
-            int pw = 0, ph = 0;
-            {
-                std::lock_guard<std::mutex> lk(previewMu);
-                const bool haveBuf = showVideo && !sharedPreview.beautyRgba.empty() &&
-                                     sharedPreview.w > 0 && sharedPreview.h > 0;
-                const bool haveSplit = haveBuf && ui.splitCompare && sharedPreview.hasSplit &&
-                                       !sharedPreview.rawRgba.empty();
-                if (haveBuf) {
-                    pw = sharedPreview.w;
-                    ph = sharedPreview.h;
-                    ui.frameStamp = sharedPreview.stamp;
-                    window.UploadFrame(sharedPreview.beautyRgba.data(), pw, ph,
-                                       haveSplit ? sharedPreview.rawRgba.data() : nullptr,
-                                       sharedPreview.stamp, haveSplit, ui.portraitOutput);
-                } else {
-                    ui.frameStamp = 0;
-                    window.UploadFrame(nullptr, 0, 0, nullptr, 0, false, ui.portraitOutput);
-                }
-            }
-            window.Pump(ui, nullptr, pw, ph, nullptr);
+            window.Pump(ui, showVideo ? &uiFrame : nullptr);
             if (ui.aiMatteQuality != wasMatteQ) {
                 ui.aiMatteQuality = std::clamp(ui.aiMatteQuality, 0, 3);
                 cfg.aiMatteQuality = ui.aiMatteQuality;
@@ -7074,9 +6980,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (startupPumpCount < 2) ++startupPumpCount;
-            // Throttle background D3D11/ImGui preview to 6 Hz while streaming behind the
-            // teaching app (30fps Softcam output is untouched); foreground stays 60 Hz.
-            nextUiMs = NowMs() + (bgThrottled ? (1000.0 / 6.0) : (1000.0 / 60.0));
+            nextUiMs = pumpMs + 1000.0 / 60.0;
         }
         // Catch 4:3 / orientation changes triggered outside the button (e.g. scene switch or reset).
         if (ui.params.crop43 != lastSinkCrop43 || ui.portraitOutput != lastSinkPortrait) {

@@ -81,6 +81,35 @@ std::string Utf8(const WCHAR* w) {
     return s;
 }
 
+CaptureDevice ReadDevice(IMoniker* mon) {
+    CaptureDevice device;
+    IPropertyBag* bag = nullptr;
+    if (SUCCEEDED(mon->BindToStorage(nullptr, nullptr, IID_PPV_ARGS(&bag))) && bag) {
+        auto read = [&](const wchar_t* key, std::string& out) {
+            VARIANT v;
+            VariantInit(&v);
+            if (SUCCEEDED(bag->Read(key, &v, nullptr)) && v.vt == VT_BSTR) out = Utf8(v.bstrVal);
+            VariantClear(&v);
+        };
+        read(L"FriendlyName", device.name);
+        read(L"DevicePath", device.path);
+        bag->Release();
+    }
+    if (device.path.empty()) {
+        // Software filters often only have a moniker display name.
+        IBindCtx* context = nullptr;
+        if (SUCCEEDED(CreateBindCtx(0, &context))) {
+            LPOLESTR text = nullptr;
+            if (SUCCEEDED(mon->GetDisplayName(context, nullptr, &text))) {
+                device.path = Utf8(text);
+                CoTaskMemFree(text);
+            }
+            context->Release();
+        }
+    }
+    return device;
+}
+
 std::string HrText(HRESULT hr) {
     char b[48];
     sprintf_s(b, "0x%08lX", (unsigned long)hr);
@@ -264,12 +293,10 @@ struct DShowCapture::Impl : public ISampleGrabberCBX {
         if (!gotFirstFrame.exchange(true)) {
             readyCv.notify_all();
         }
-        FrameCallback cb;
-        {
-            std::lock_guard<std::mutex> lock(mtx);
-            cb = callback;
-        }
-        if (cb) cb(f);
+        // Keep the callback protected while it runs: Stop must not return (and
+        // let the owner release its frame handoff) before this call finishes.
+        std::lock_guard<std::mutex> lock(mtx);
+        if (running.load() && callback) callback(f);
         return S_OK;
     }
 
@@ -320,8 +347,9 @@ DShowCapture::~DShowCapture() {
     Stop();
 }
 
-int DShowCapture::EnumerateDevices(std::vector<std::string>& names) {
+int DShowCapture::EnumerateDevices(std::vector<std::string>& names, std::vector<std::string>* paths) {
     names.clear();
+    if (paths) paths->clear();
     const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const bool uninit = SUCCEEDED(co);
 
@@ -334,15 +362,10 @@ int DShowCapture::EnumerateDevices(std::vector<std::string>& names) {
             enumMon) {
             IMoniker* mon = nullptr;
             while (enumMon->Next(1, &mon, nullptr) == S_OK && mon) {
-                IPropertyBag* bag = nullptr;
-                if (SUCCEEDED(mon->BindToStorage(nullptr, nullptr, IID_PPV_ARGS(&bag))) && bag) {
-                    VARIANT v;
-                    VariantInit(&v);
-                    if (SUCCEEDED(bag->Read(L"FriendlyName", &v, nullptr)) && v.bstrVal)
-                        names.push_back(Utf8(v.bstrVal));
-                    VariantClear(&v);
-                    bag->Release();
-                }
+                const auto device = ReadDevice(mon);
+                // Preserve moniker indices even for a broken property bag.
+                names.push_back(device.name.empty() ? "<unnamed camera>" : device.name);
+                if (paths) paths->push_back(device.path);
                 mon->Release();
             }
             enumMon->Release();
@@ -535,16 +558,11 @@ bool DShowCapture::Start(int deviceIndex, const CaptureConfig& cfg, FrameCallbac
             break;
         }
 
-        {
-            IPropertyBag* bag = nullptr;
-            if (SUCCEEDED(mon->BindToStorage(nullptr, nullptr, IID_PPV_ARGS(&bag))) && bag) {
-                VARIANT v;
-                VariantInit(&v);
-                if (SUCCEEDED(bag->Read(L"FriendlyName", &v, nullptr)) && v.bstrVal)
-                    d.deviceName = Utf8(v.bstrVal);
-                VariantClear(&v);
-                bag->Release();
-            }
+        const auto device = ReadDevice(mon);
+        d.deviceName = device.name;
+        if (!cfg.expected.name.empty() && !SameCaptureDevice(cfg.expected, device)) {
+            d.SetError("DirectShow device changed or cannot be identified");
+            break;
         }
 
         if (FAILED(mon->BindToObject(nullptr, nullptr, IID_PPV_ARGS(&d.cam))) || !d.cam) {
@@ -789,13 +807,13 @@ bool DShowCapture::Start(int deviceIndex, const CaptureConfig& cfg, FrameCallbac
             }
         }
 
+        d.running.store(true);
         hr = d.control->Run();
         if (FAILED(hr)) {
+            d.running.store(false);
             d.SetError("graph Run failed " + HrText(hr));
             break;
         }
-
-        d.running.store(true);
         {
             std::lock_guard<std::mutex> lock(d.readyMtx);
             d.ready = true;
@@ -841,6 +859,12 @@ bool DShowCapture::IsStreaming() const {
 
 void DShowCapture::Stop() {
     Impl& d = *impl_;
+    d.running.store(false);
+    // Wait for any in-flight callback before releasing the graph or returning.
+    {
+        std::lock_guard<std::mutex> lock(d.mtx);
+        d.callback = {};
+    }
     if (d.graph || d.cam) d.ReleaseGraph();
     {
         std::lock_guard<std::mutex> lock(d.readyMtx);

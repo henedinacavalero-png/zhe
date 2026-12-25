@@ -51,11 +51,11 @@ struct Receiver {
     }
 };
 
-static bool Wait(SoftcamSink& sink, uint64_t seq, uint64_t repeats = 0) {
+static bool Wait(SoftcamSink& sink, uint64_t seq, uint64_t repeats = 0, uint64_t fresh = 0) {
     const auto end = Clock::now() + std::chrono::seconds(1);
     do {
         const auto s = sink.Stats();
-        if (s.lastSeq == seq && s.repeated >= repeats) return true;
+        if (s.lastSeq == seq && s.repeated >= repeats && s.fresh >= fresh) return true;
         precise::SleepMs(1);
     } while (Clock::now() < end);
     return false;
@@ -212,15 +212,19 @@ static bool Stable(int fps, int seconds, int w, int h, int dw, int dh, bool bars
     const bool queueGoal = s.queueP95Ms >= 0 && s.queueP95Ms <= 250.0 / fps;
     const bool ok = consistent && delivered && s.sent == receiver.calls && !s.cancelled &&
         s.sent == s.fresh + s.repeated && s.fresh + s.dropped == s.pushed &&
+        !s.backgroundFresh && s.freshGapP95Ms > 0 && s.freshGapP95Ms <= s.freshGapP99Ms &&
+        s.freshGapP99Ms <= s.maxFreshGapMs && s.maxRepeatStreak <= s.repeated &&
         s.queueP50Ms >= 0 && s.queueP50Ms <= s.queueP95Ms && s.captureP50Ms >= 0 &&
         s.sendP50Ms >= 0 && s.convertP50Ms >= 0 && freshFps >= fps * 0.9 && repeats <= 10 &&
         (fps != 30 || queueGoal) && receiver.corner == (bars ? 0 : 77) &&
         s.maxGapMs <= 3000.0 / fps;
     printf("[sender] %s mock %dx%d->%dx%d %dfps span=%.2fs pushed=%llu fresh=%llu "
            "fps=%.2f repeat=%llu(%.2f%%) overwritten=%llu maxGap=%.2fms "
+           "freshGapP95/P99/max=%.2f/%.2f/%.2fms long=%llu maxRepeatStreak=%llu "
            "p50/p95(ms) queue=%.3f/%.3f convert=%.3f/%.3f send=%.3f/%.3f "
            "capture=%.1f/%.1f quarterFrame=%s\n", ok ? "PASS" : "FAIL", w, h, dw, dh, fps, span,
            s.pushed, s.fresh, freshFps, s.repeated, repeats, s.dropped, s.maxGapMs,
+           s.freshGapP95Ms, s.freshGapP99Ms, s.maxFreshGapMs, s.longFreshGaps, s.maxRepeatStreak,
            s.queueP50Ms, s.queueP95Ms, s.convertP50Ms, s.convertP95Ms,
            s.sendP50Ms, s.sendP95Ms, s.captureP50Ms, s.captureP95Ms, queueGoal ? "yes" : "no");
     fflush(stdout);
@@ -247,6 +251,48 @@ static bool UnevenCadence() {
     return ok;
 }
 
+// Identical pixels and sequence throughout: only the worker's fresh vs repeat
+// decision matters. A single stall should land in P99 but not P95 at 20 gaps.
+static bool FreshCadence() {
+    Receiver receiver(8, 8);
+    SoftcamSink sink(Receiver::Send, &receiver);
+    std::string error;
+    if (!sink.Start(8, 8, 30, error)) return false;
+    const uint8_t rgba[8 * 8 * 4] = {};
+    sink.Push(rgba, 8, 8, 0, 42);
+    if (!Wait(sink, 42, 3)) return false;
+    const auto idle = sink.Stats(true);
+    bool ok = idle.fresh == 1 && !idle.longFreshGaps && idle.freshGapP95Ms < 0 &&
+        idle.freshGapP99Ms < 0 && idle.freshAgeMs > 100 && idle.maxFreshGapMs == idle.freshAgeMs &&
+        idle.repeatStreak == idle.repeated && idle.maxRepeatStreak == idle.repeatStreak;
+
+    sink.Push(rgba, 8, 8, 0, 42, true);
+    if (!Wait(sink, 42, 0, 2)) return false;
+    const auto bg = sink.Stats(true);
+    ok &= bg.backgroundFresh == 1 && bg.longFreshGaps == 1 && bg.freshGapP95Ms >= idle.freshAgeMs &&
+          bg.freshGapP99Ms == bg.freshGapP95Ms && bg.pictureAgeMs >= idle.pictureAgeMs &&
+          bg.pictureAgeMs > bg.freshAgeMs && !bg.repeatStreak && bg.maxRepeatStreak >= idle.repeated;
+    for (uint64_t n = 3; n <= 21; ++n) {
+        sink.Push(rgba, 8, 8, 0, 42);
+        if (!Wait(sink, 42, 0, n)) return false;
+    }
+    sink.Stop();
+    const auto s = sink.Stats(true);
+    ok &= s.fresh == 21 && s.backgroundFresh == 1 && s.longFreshGaps == 1 &&
+          s.pictureAgeMs == s.freshAgeMs && s.freshAgeMs == sink.Stats().freshAgeMs &&
+          s.freshGapP95Ms >= 0 && s.freshGapP95Ms < s.freshGapP99Ms &&
+          s.freshGapP99Ms == bg.freshGapP99Ms && s.maxFreshGapMs == s.freshGapP99Ms;
+    if (!sink.Start(8, 8, 30, error)) return false;
+    const auto reset = sink.Stats(true);
+    sink.Stop();
+    ok &= !reset.fresh && !reset.backgroundFresh && !reset.longFreshGaps && !reset.maxFreshGapMs &&
+          !reset.maxRepeatStreak && !reset.repeatStreak && reset.freshGapP95Ms < 0 && reset.freshGapP99Ms < 0;
+    printf("[sender] %s fresh cadence idle=%.1fms streak=%llu background=%llu "
+           "p95/p99=%.2f/%.2fms long=%llu\n", ok ? "PASS" : "FAIL", idle.freshAgeMs,
+           s.maxRepeatStreak, s.backgroundFresh, s.freshGapP95Ms, s.freshGapP99Ms, s.longFreshGaps);
+    return ok;
+}
+
 static bool Burst() {
     Receiver receiver(320, 240);
     receiver.block = true;
@@ -254,7 +300,9 @@ static bool Burst() {
     std::string error;
     if (!sink.Start(320, 240, 30, error)) return false;
     precise::SleepMs(50);
-    bool ok = sink.Stats().sent == 0;
+    const auto startup = sink.Stats(true);
+    bool ok = !startup.sent && startup.freshAgeMs >= 40 && startup.freshAgeMs == startup.pictureAgeMs &&
+              !startup.maxFreshGapMs && startup.freshGapP95Ms < 0 && startup.freshGapP99Ms < 0;
     std::vector<uint8_t> rgba(320 * 240 * 4, 11);
     sink.Push(rgba.data(), 320, 240, 0, 101);
     {
@@ -263,9 +311,11 @@ static bool Burst() {
     }
     for (int i = 1; i <= 15; ++i) {
         std::fill(rgba.begin(), rgba.end(), uint8_t(i));
-        sink.Push(rgba.data(), 320, 240, 0, 101 + i);
+        sink.Push(rgba.data(), 320, 240, 0, 101 + i, true);
     }
-    ok &= sink.Stats().dropped == 14;
+    const auto blocked = sink.Stats();
+    ok &= blocked.dropped == 14 && !blocked.backgroundFresh && !blocked.fresh &&
+          blocked.freshAgeMs >= startup.freshAgeMs;
     {
         std::lock_guard<std::mutex> guard(receiver.mutex);
         receiver.block = false;
@@ -273,7 +323,7 @@ static bool Burst() {
     }
     ok &= Wait(sink, 116, 3);
     const auto idle = sink.Stats(true);
-    ok &= idle.fresh == 2 && idle.repeated >= 3 && idle.dropped == 14 &&
+    ok &= idle.fresh == 2 && idle.backgroundFresh == 1 && idle.repeated >= 3 && idle.dropped == 14 &&
           idle.captureP50Ms < 0 && idle.queueP95Ms >= 0 && idle.maxGapMs >= 38 &&
           idle.maxGapMs < 250;
     // Change geometry during the same stream; check BGR packing and letterbox.
@@ -325,6 +375,7 @@ static int RunSenderProbe() {
     }
     printf("[sender] mock transport only, %d x %ds each; no Softcam/DShow/teacher receiver\n", runs, seconds);
     bool ok = sender_probe::Restart();
+    ok &= sender_probe::FreshCadence();
     ok &= sender_probe::Burst();
     ok &= sender_probe::UnevenCadence();
     ok &= sender_probe::Pixels();

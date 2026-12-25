@@ -73,6 +73,26 @@ inline const Procs& GetProcs() {
 
 inline bool Ready() { return GetProcs().ready; }
 
+// GL errors are sticky and there can be more than one. Drain a bounded batch
+// on the context thread and keep the original code for stage diagnostics.
+inline unsigned TakeError() {
+    using Proc = unsigned(APIENTRY*)();
+    static const auto get = reinterpret_cast<Proc>(
+        GetProcAddress(GetModuleHandleW(L"opengl32.dll"), "glGetError"));
+    if (!get) return 0xffffffffu;
+    const unsigned first = get();
+    if (first) for (int i = 0; i < 15 && get(); ++i) {}
+    return first;
+}
+
+inline const char* DriverString(unsigned what) {
+    using Proc = const unsigned char*(APIENTRY*)(unsigned);
+    static const auto get = reinterpret_cast<Proc>(
+        GetProcAddress(GetModuleHandleW(L"opengl32.dll"), "glGetString"));
+    const auto* text = get ? get(what) : nullptr;
+    return text ? reinterpret_cast<const char*>(text) : "unavailable";
+}
+
 // GL 1.1 standard constants (never conflict with glad / gl.h).
 constexpr unsigned int kGlTexture2D = 0x0DE1u;
 constexpr unsigned int kGlRgba = 0x1908u;

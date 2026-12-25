@@ -14,7 +14,7 @@
 ; =============================================================================
 
 #ifndef AppVersion
-  #define AppVersion "5.5.0"
+  #define AppVersion "5.5.1"
 #endif
 
 #ifndef DistDir
@@ -26,7 +26,7 @@
 #endif
 
 #ifndef OutBaseName
-  #define OutBaseName "清颜相机_v5.5.0_Win64_Setup"
+  #define OutBaseName "清颜相机_v5.5.1_Win64_Setup"
 #endif
 
 #define AppName "清颜相机"
@@ -90,7 +90,7 @@ Name: "{app}\stickers"; Permissions: users-modify
 [Files]
 ; Keep existing user config.json on upgrade; grant users-modify on fresh install.
 Source: "{#DistDir}\config.json"; DestDir: "{app}"; Flags: onlyifdoesntexist; Permissions: users-modify
-; Ship all remaining runtime files, DLLs, models, stickers, LUTs, drivers, scripts.
+; Ship all remaining runtime files, DLLs, models, stickers, drivers, scripts.
 Source: "{#DistDir}\*"; DestDir: "{app}"; Excludes: "config.json,logs\*,presets\*,screenshots\*,.sfx_stamp,README_使用说明.txt"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]

@@ -5,13 +5,11 @@
 
 #include <gpupixel/gpupixel.h>
 
-#include "beauty/cube_lut.h"
 #include "core/gpupixel_context.h"
 #include "core/gpupixel_program.h"
 #include "log.h"
 
 #include <cmath>
-#include <cstdlib>
 #include <string>
 
 const char* ToneStyleNameZh(int index) {
@@ -25,15 +23,13 @@ const char* ToneStyleNameZh(int index) {
 
 namespace {
 
-// Single-pass 2-texture GLSL 1.20 fragment shader.
+// Single-pass GLSL 1.20 fragment shader.
 // IMPORTANT: Never add a `precision` declaration here - Windows GPUPixel
 // compiles GLSL 1.20 where `precision` is a syntax error that silently drops
 // the entire pass.
 const char* kColorEffectFragmentShader = R"(
     varying vec2 textureCoordinate;
-    varying vec2 textureCoordinate1;
     uniform sampler2D inputImageTexture;
-    uniform sampler2D inputImageTexture1;  // 2D-unwrapped 3D .cube LUT strip (N*N x N)
 
     uniform vec2 texelSize;
     uniform float sharpen;
@@ -48,35 +44,12 @@ const char* kColorEffectFragmentShader = R"(
     uniform int toneStyle;
     uniform float toneStrength;
     uniform float sceneLight;
-    uniform float lutStrength;
-    uniform float lutSize;
     uniform float exposure;
     uniform float ruddy;
-    uniform float autoAlignOn;
-    uniform float autoWbR;
-    uniform float autoWbG;
-    uniform float autoWbB;
-    uniform float autoExp;
-    uniform float autoWdr;
 
     vec3 softCurve(vec3 c, float amount) {
         vec3 s = c * c * (3.0 - 2.0 * c);
         return mix(c, s, amount * 0.35);
-    }
-
-    vec3 sampleLut3D(vec3 rgb, float N) {
-        vec3 c = clamp(rgb, 0.0, 1.0);
-        float bScaled = c.b * (N - 1.0);
-        float b0 = floor(bScaled);
-        float b1 = min(b0 + 1.0, N - 1.0);
-        float bf = bScaled - b0;
-        float invW = 1.0 / (N * N);
-        float u0 = (b0 * N + 0.5 + c.r * (N - 1.0)) * invW;
-        float u1 = (b1 * N + 0.5 + c.r * (N - 1.0)) * invW;
-        float v  = (0.5 + c.g * (N - 1.0)) / N;
-        vec3 s0 = texture2D(inputImageTexture1, vec2(u0, v)).rgb;
-        vec3 s1 = texture2D(inputImageTexture1, vec2(u1, v)).rgb;
-        return mix(s0, s1, bf);
     }
 
     // Photoshop-style Soft Light blend: adds real atmospheric "colour wash /
@@ -186,31 +159,6 @@ const char* kColorEffectFragmentShader = R"(
     void main() {
         vec3 base = texture2D(inputImageTexture, textureCoordinate).rgb;
 
-        // ---- 00. Automatic camera WB + backlight WDR alignment ----
-        // Neutralises icy-blue / underexposed external webcams (e.g. Logitech C930c
-        // in front of a bright whiteboard) to match clean, bright laptop cameras,
-        // while staying an automatic no-op on already-balanced cameras.
-        if (autoAlignOn > 0.5) {
-            vec3 a = base * vec3(autoWbR, autoWbG, autoWbB);
-            a = a * autoExp;
-            vec3 hiEx = max(a - vec3(0.84), vec3(0.0));
-            a = mix(a, vec3(0.84) + hiEx / (vec3(1.0) + hiEx * 1.15), step(vec3(0.84), a));
-            a = clamp(a, 0.0, 1.0);
-            if (autoWdr > 0.005) {
-                float gam = 1.0 - 0.40 * autoWdr;
-                vec3 lifted = pow(max(a, vec3(0.0001)), vec3(gam));
-                float l0 = dot(a, vec3(0.299, 0.587, 0.114));
-                float toe = clamp((l0 - 0.015) / 0.075, 0.0, 1.0);
-                a = a + (lifted - a) * (0.48 + 0.52 * toe);
-                float cl = dot(a, vec3(0.299, 0.587, 0.114));
-                a = clamp(mix(vec3(cl), a, 1.0 + 0.16 * autoWdr), 0.0, 1.0);
-                float midW = 4.0 * cl * (1.0 - cl);
-                a.r = clamp(a.r + 0.025 * autoWdr * midW, 0.0, 1.0);
-                a.b = clamp(a.b - 0.015 * autoWdr * midW, 0.0, 1.0);
-            }
-            base = clamp(a, 0.0, 1.0);
-        }
-
         // ---- 0a. independent edge-aware USM clarity sharpen (works even at smooth=0) ----
         if (sharpen > 0.001) {
             vec3 n = texture2D(inputImageTexture, textureCoordinate + vec2(0.0, -texelSize.y)).rgb;
@@ -246,12 +194,6 @@ const char* kColorEffectFragmentShader = R"(
 
         // ---- 1. built-in portrait style grade (split-tone + soft-light wash) ----
         vec3 c = applyTone(base, textureCoordinate);
-
-        // ---- 1b. custom .cube 3D LUT ----
-        if (lutStrength > 0.001 && lutSize >= 2.0) {
-            vec3 lutCol = sampleLut3D(c, lutSize);
-            c = mix(c, lutCol, lutStrength);
-        }
 
         // ---- 2. white balance: warmth (blue<->amber) & tint (green<->magenta) ----
         if (abs(warmth) > 0.001) {
@@ -348,16 +290,10 @@ bool Diff(float a, float b) {
 }  // namespace
 
 bool ColorEffectFilter::Init(const std::string& name) {
-    // A/B switch: BEAUTY_NO_COLOR=1 keeps the classic chain for comparison.
-    if (std::getenv("BEAUTY_NO_COLOR")) return false;
     bool ok = false;
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
-        // Create through the DLL factory (never subclass Filter in the exe),
-        // then re-init with input_number=2 so slot 1 accepts our 3D LUT texture.
-        filter_ = gpupixel::Filter::CreateWithFragmentShaderString(
-            "varying vec2 textureCoordinate; uniform sampler2D inputImageTexture; "
-            "void main() { gl_FragColor = texture2D(inputImageTexture, textureCoordinate); }");
-        if (filter_ && filter_->InitWithFragmentShaderString(kColorEffectFragmentShader, 2)) {
+        filter_ = gpupixel::Filter::CreateWithFragmentShaderString(kColorEffectFragmentShader);
+        if (filter_) {
             filter_->SetFilterClassName(name);
             ok = true;
         }
@@ -366,98 +302,15 @@ bool ColorEffectFilter::Init(const std::string& name) {
         filter_.reset();
         return false;
     }
-
-    // Build a permanent 2x2x2 identity LUT strip for slot 1 so the 2-input
-    // filter is always ready even when no custom .cube file is selected.
-    const CubeLutData id = MakeIdentityCubeLut();
-    identityLut_ =
-        gpupixel::SourceImage::CreateFromBuffer(id.width, id.height, 4, id.rgba.data());
-    if (!identityLut_) {
-        Shutdown();
-        return false;
-    }
-    BindLutSource(identityLut_, (float)id.size);
     return true;
-}
-
-void ColorEffectFilter::BindLutSource(const std::shared_ptr<gpupixel::SourceImage>& src,
-                                      float lutSize) {
-    if (!filter_ || !src) return;
-    if (activeLut_ && activeLut_ != src) {
-        activeLut_->RemoveAllSinks();
-    }
-    activeLut_ = src;
-    activeLut_->AddSink(filter_, 1);
-    lutSize_ = lutSize;
-    gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
-        gpupixel::GPUPixelGLProgram* p = filter_->GetGlProgram();
-        if (p) p->SetUniformValue("lutSize", lutSize_);
-    });
-}
-
-bool ColorEffectFilter::SetLutFile(const std::string& path) {
-    if (!filter_) return false;
-    if (path == loadedLutPath_) return lutLoaded_ || path.empty();
-
-    loadedLutPath_ = path;
-    lastLutError_.clear();
-    if (path.empty()) {
-        lutLoaded_ = false;
-        BindLutSource(identityLut_, 2.0f);
-        return true;
-    }
-
-    CubeLutData data;
-    std::string err;
-    if (!LoadCubeLutFile(path, data, err)) {
-        lastLutError_ = err;
-        lutLoaded_ = false;
-        BindLutSource(identityLut_, 2.0f);
-        Logf("[LUT] load failed (%s): %s", path.c_str(), err.c_str());
-        return false;
-    }
-
-    auto tex =
-        gpupixel::SourceImage::CreateFromBuffer(data.width, data.height, 4, data.rgba.data());
-    if (!tex) {
-        lastLutError_ = "GPU texture upload failed";
-        lutLoaded_ = false;
-        BindLutSource(identityLut_, 2.0f);
-        return false;
-    }
-
-    lutLoaded_ = true;
-    BindLutSource(tex, (float)data.size);
-    Logf("[LUT] loaded '%s' (%d^3 -> %dx%d)", path.c_str(), data.size, data.width, data.height);
-    return true;
-}
-
-void ColorEffectFilter::RenderLutInput() {
-    if (activeLut_) activeLut_->Render();
-}
-
-void ColorEffectFilter::BindLutInputOnGlThread() {
-    if (filter_ && activeLut_) {
-        filter_->SetInputFramebuffer(activeLut_->GetFramebuffer(), gpupixel::NoRotation, 1);
-    }
 }
 
 void ColorEffectFilter::Shutdown() {
-    if (!filter_ && !activeLut_ && !identityLut_) return;
+    if (!filter_) return;
     auto f = filter_;
-    auto a = activeLut_;
-    auto id = identityLut_;
     filter_.reset();
-    activeLut_.reset();
-    identityLut_.reset();
-    loadedLutPath_.clear();
-    lutLoaded_ = false;
     gradeUploaded_ = false;
     gpupixel::GPUPixelContext::GetInstance()->SyncRunWithContext([&] {
-        if (a) a->RemoveAllSinks();
-        if (id) id->RemoveAllSinks();
-        a.reset();
-        id.reset();
         f.reset();
     });
 }
@@ -504,11 +357,8 @@ void ColorEffectFilter::SetGrade(const ColorGradeParams& g) {
                          Diff(g.softGlow, grade_.softGlow) || Diff(g.contrast, grade_.contrast) ||
                          Diff(g.vibrance, grade_.vibrance) || Diff(g.warmth, grade_.warmth) ||
                          Diff(g.tint, grade_.tint) || g.toneStyle != grade_.toneStyle ||
-                         Diff(g.toneStrength, grade_.toneStrength) || Diff(g.sceneLight, grade_.sceneLight) ||
-                         Diff(g.lutStrength, grade_.lutStrength) ||
-                         g.autoAlign != grade_.autoAlign || Diff(g.autoWbR, grade_.autoWbR) ||
-                         Diff(g.autoWbG, grade_.autoWbG) || Diff(g.autoWbB, grade_.autoWbB) ||
-                         Diff(g.autoExp, grade_.autoExp) || Diff(g.autoWdr, grade_.autoWdr);
+                         Diff(g.toneStrength, grade_.toneStrength) ||
+                         Diff(g.sceneLight, grade_.sceneLight);
     if (!changed) return;
 
     grade_ = g;
@@ -529,13 +379,5 @@ void ColorEffectFilter::SetGrade(const ColorGradeParams& g) {
         p->SetUniformValue("toneStyle", grade_.toneStyle);
         p->SetUniformValue("toneStrength", grade_.toneStrength);
         p->SetUniformValue("sceneLight", grade_.sceneLight);
-        p->SetUniformValue("lutStrength", grade_.lutStrength);
-        p->SetUniformValue("lutSize", lutSize_);
-        p->SetUniformValue("autoAlignOn", grade_.autoAlign ? 1.0f : 0.0f);
-        p->SetUniformValue("autoWbR", grade_.autoWbR);
-        p->SetUniformValue("autoWbG", grade_.autoWbG);
-        p->SetUniformValue("autoWbB", grade_.autoWbB);
-        p->SetUniformValue("autoExp", grade_.autoExp);
-        p->SetUniformValue("autoWdr", grade_.autoWdr);
     });
 }

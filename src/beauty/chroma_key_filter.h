@@ -43,6 +43,8 @@ struct BgEntry {
 
 // Scans <dir> for *.png / *.jpg / *.jpeg / *.bmp (sorted, UTF-8).
 std::vector<BgEntry> ScanBackgroundDir(const std::string& dirUtf8);
+// Top-down RGBA8, capped at 1280x720 like the GPU background texture.
+bool DecodeBackdrop(const std::string& path, std::vector<uint8_t>& rgba, int& w, int& h);
 
 struct SolidBgPreset {
     const char* nameZh;
@@ -97,6 +99,8 @@ public:
     bool SetParams(const ChromaKeyParams& p);
     // glfast upload/readback helpers only check arguments, not GL driver errors.
     static bool GlOkOnGlThread();
+    static unsigned LastGlErrorOnGlThread();
+    void SetCompatibility(bool compatible) { compatible_ = compatible; }
     void ResetHistory();
     bool UsesSource(const std::shared_ptr<gpupixel::Source>& s) const {
         return previous_ && previous_ == s;
@@ -130,6 +134,7 @@ private:
     int bgHeight_ = 1;
     std::string loadedPath_;
     bool bgLoaded_ = false;
+    bool compatible_ = false;
     bool maskValid_ = false;
     int maskWidth_ = 0;
     int maskHeight_ = 0;

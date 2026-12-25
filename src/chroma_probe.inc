@@ -41,12 +41,13 @@ static bool RunChromaRegression(BeautyEngine& engine) {
         p.chromaSolidIndex = 1;
         return render(f, p, light);
     };
-    const auto alpha = [&](size_t i) {
+    const auto compositeAlpha = [](const Pixels& lo, const Pixels& hi, size_t i) {
         const auto& a = GetSolidBgPreset(1);
         const auto& b = GetSolidBgPreset(4);
-        const int delta = light[i] - dark[i] + light[i + 1] - dark[i + 1] + light[i + 2] - dark[i + 2];
+        const int delta = hi[i] - lo[i] + hi[i + 1] - lo[i + 1] + hi[i + 2] - lo[i + 2];
         return 1.0f - delta / (255.0f * (a.r + a.g + a.b - b.r - b.g - b.b));
     };
+    const auto alpha = [&](size_t i) { return compositeAlpha(dark, light, i); };
     const auto check = [&](const Frame& f, int x0, int y0, int x1, int y1, bool fg, const char* name) {
         int bad = 0, longest = 0;
         for (int y = y0; y < y1; ++y) {
@@ -84,6 +85,8 @@ static bool RunChromaRegression(BeautyEngine& engine) {
     for (int y = 16; y < 28; ++y) for (int x = 14; x < 26; ++x) paint(chart, x, y, green);
     ok &= automatic().status != Status::Ok;  // one vivid patch is not a screen
     printf("[chroma] bounds / conflict / no screen / lone sample %s\n", ok ? "OK" : "FAIL");
+
+#include "beauty/screen_temporal_probe.inc"
 
     const Rgb clothes[] = {{0,0,0}, {33,57,57}, {44,68,72}, {28,32,52}, {126,126,126},
                            {240,240,245}, {225,165,130}, {223,201,41}};
@@ -232,6 +235,7 @@ static bool RunChromaRegression(BeautyEngine& engine) {
         if (!pair(motion,extreme)) return false;
         pass &= check(motion,117,12,188,165,false,"moving edge");
         engine.ResetChromaHistory();
+        ok &= temporalScreen(keyParams(manual), key, isBlue);
         printf("[chroma] %s protection on/off/revision/invalid + AI round trip %s\n",
                isBlue ? "blue" : "green", pass ? "OK" : "FAIL");
         ok &= pass;
@@ -280,7 +284,8 @@ static bool RunChromaRegression(BeautyEngine& engine) {
                 BeautyParams effects = ai;
                 effects.smooth = effects.lipstick = 8.0f;
                 effects.brightness = 0.4f;
-                effects.animStyle = 1;
+                effects.toneStyle = 2;
+                effects.toneStrength = 8.0f;
                 if (!render(chart, effects, result)) return false;
                 pass &= solid(result.data(), w*h);
             }

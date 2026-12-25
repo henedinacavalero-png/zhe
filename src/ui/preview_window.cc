@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -400,8 +401,23 @@ bool PreviewWindow::IsVisibleAndRestored() const {
     return hwnd_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_);
 }
 
-bool PreviewWindow::IsForeground() const {
-    return hwnd_ && GetForegroundWindow() == hwnd_;
+bool PreviewWindow::CanPresent() {
+    if (!IsVisibleAndRestored()) {
+        occluded_ = false;
+        presentation_ = {};
+        pumpFrames_ = 0;
+        pumpStartMs_ = 0;
+        return false;
+    }
+    // Never infer occlusion from focus. DXGI_PRESENT_TEST is only for waking
+    // from an explicit DXGI_STATUS_OCCLUDED, not for entering power saving.
+    if (occluded_) {
+        const auto now = GetTickCount64();
+        if (now < nextTestMs_) return false;
+        nextTestMs_ = now + 100;
+        occluded_ = swapChain_->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED;
+    }
+    return !occluded_;
 }
 
 void PreviewWindow::OnTrayMessage(LPARAM lParam) {
@@ -537,7 +553,7 @@ void PreviewWindow::HandleResize() {
 }
 
 bool PreviewWindow::EnsureTexture(int width, int height) {
-    if (frameTexture_ && texWidth_ == width && texHeight_ == height) return true;
+    if (frameTexture_ && frameSrv_ && texWidth_ == width && texHeight_ == height) return true;
 
     if (frameSrv_) {
         frameSrv_->Release();
@@ -573,12 +589,11 @@ bool PreviewWindow::EnsureTexture(int width, int height) {
     return true;
 }
 
-void PreviewWindow::UpdateTexture(const uint8_t* rgba, int width, int height) {
-    if (!rgba || width <= 0 || height <= 0) return;
-    if (!EnsureTexture(width, height)) return;
+bool PreviewWindow::UpdateTexture(const uint8_t* rgba, int width, int height) {
+    if (!EnsureTexture(width, height)) return false;
 
     D3D11_MAPPED_SUBRESOURCE mapped = {};
-    if (FAILED(context_->Map(frameTexture_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
+    if (FAILED(context_->Map(frameTexture_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
 
     const int rowBytes = width * 4;
     const uint8_t* src = rgba;
@@ -617,10 +632,11 @@ void PreviewWindow::UpdateTexture(const uint8_t* rgba, int width, int height) {
                srcc[2], srcc[3], dstc[0], dstc[1], dstc[2], dstc[3]);
     }
     context_->Unmap(frameTexture_, 0);
+    return true;
 }
 
 bool PreviewWindow::EnsureRawTexture(int width, int height) {
-    if (rawTexture_ && rawTexWidth_ == width && rawTexHeight_ == height) return true;
+    if (rawTexture_ && rawSrv_ && rawTexWidth_ == width && rawTexHeight_ == height) return true;
     if (rawSrv_) { rawSrv_->Release(); rawSrv_ = nullptr; }
     if (rawTexture_) { rawTexture_->Release(); rawTexture_ = nullptr; }
     D3D11_TEXTURE2D_DESC desc = {};
@@ -645,17 +661,17 @@ bool PreviewWindow::EnsureRawTexture(int width, int height) {
     return true;
 }
 
-void PreviewWindow::UpdateRawTexture(const uint8_t* rgba, int width, int height) {
-    if (!rgba || width <= 0 || height <= 0) return;
-    if (!EnsureRawTexture(width, height)) return;
+bool PreviewWindow::UpdateRawTexture(const uint8_t* rgba, int width, int height) {
+    if (!EnsureRawTexture(width, height)) return false;
     D3D11_MAPPED_SUBRESOURCE mapped = {};
-    if (FAILED(context_->Map(rawTexture_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
+    if (FAILED(context_->Map(rawTexture_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
     const int rowBytes = width * 4;
     for (int y = 0; y < height; ++y) {
         memcpy(static_cast<uint8_t*>(mapped.pData) + (size_t)y * mapped.RowPitch,
                rgba + (size_t)y * rowBytes, (size_t)rowBytes);
     }
     context_->Unmap(rawTexture_, 0);
+    return true;
 }
 
 const PreviewWindow::StickerThumb* PreviewWindow::GetOrLoadStickerThumb(
@@ -714,29 +730,30 @@ void PreviewWindow::ReleaseStickerThumbs() {
     stickerThumbs_.clear();
 }
 
-void PreviewWindow::UploadFrame(const uint8_t* rgba, int imgWidth, int imgHeight,
-                                const uint8_t* rawRgba, uint64_t frameStamp, bool splitCompare,
-                                bool portraitOutput) {
-    if (closed_) return;
-    const bool splitPair = splitCompare && rawRgba != nullptr;
-    if (!splitPair && (rawSrv_ || rawTexture_)) {
+bool PreviewWindow::UploadFrame(const preview::FramePair* frame, bool splitCompare) {
+    if (!splitCompare || !frame) {
         if (rawSrv_) { rawSrv_->Release(); rawSrv_ = nullptr; }
         if (rawTexture_) { rawTexture_->Release(); rawTexture_ = nullptr; }
         rawTexWidth_ = rawTexHeight_ = 0;
+        lastSplitPair_ = false;
     }
-    if (rgba && imgWidth > 0 && imgHeight > 0 &&
-        (frameStamp != lastFrameStamp_ || imgWidth != texWidth_ || imgHeight != texHeight_ ||
-         splitPair != lastSplitPair_ || portraitOutput != lastPortraitOutput_)) {
-        UpdateTexture(rgba, imgWidth, imgHeight);
-        if (splitPair) UpdateRawTexture(rawRgba, imgWidth, imgHeight);
-        lastFrameStamp_ = frameStamp;
-        lastSplitPair_ = splitPair;
-        lastPortraitOutput_ = portraitOutput;
+    if (!frame) {
+        lastFrameStamp_ = 0;
+        return false;
     }
+    if (frame->stamp != lastFrameStamp_) {
+        lastSplitPair_ = false;
+        if (!UpdateTexture(frame->beauty.data(), frame->w, frame->h)) return false;
+        lastFrameStamp_ = frame->stamp;
+    }
+    // Never draw an old raw texture against a new beauty texture on Map failure.
+    if (splitCompare && !lastSplitPair_ && frame->raw.size() == frame->beauty.size()) {
+        lastSplitPair_ = UpdateRawTexture(frame->raw.data(), frame->w, frame->h);
+    }
+    return true;
 }
 
-bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int imgHeight,
-                         const uint8_t* rawRgba) {
+bool PreviewWindow::Pump(UiState& ui, const preview::FramePair* frame) {
     if (closed_) return false;
 
     if (resizePending_) {
@@ -744,13 +761,9 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         HandleResize();
     }
 
-    // Upload only when caller passed pixel buffers directly (legacy single-thread path).
-    // When decoupled, UploadFrame() already ran under a short lock before Pump().
-    if (rgba != nullptr) {
-        UploadFrame(rgba, imgWidth, imgHeight, rawRgba, ui.frameStamp, ui.splitCompare,
-                    ui.portraitOutput);
-    }
-    const bool splitPair = ui.splitCompare && rawSrv_ != nullptr;
+    const bool uploaded = UploadFrame(frame, ui.splitCompare);
+    const int imgWidth = uploaded ? frame->w : 0, imgHeight = uploaded ? frame->h : 0;
+    const bool splitPair = uploaded && ui.splitCompare && lastSplitPair_;
 
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
@@ -1019,6 +1032,14 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
 
     // ---- video, fitted inside the canvas and centred -------------------
     const bool hasPreview = ui.cameraAdded && frameSrv_ && imgWidth > 0 && imgHeight > 0;
+    const auto steadyMs = [] {
+        return std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    const bool previewStalled = hasPreview && presentation_.lastMs >= 0 &&
+        frame->picture == presentation_.lastPicture && steadyMs() - presentation_.lastMs >= 1000;
+    const bool pictureHealthy = hasPreview && frame->picture && !previewStalled &&
+        ui.captureAlive && !ui.cameraReconnecting && ui.pictureState == preview::State::Live;
     if (!hasPreview || ui.params.chromaKeyMode != 1) ui.chromaPicking = false;
     if (hasPreview) {
         const float pad = 12.0f * S;
@@ -1443,12 +1464,22 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
             std::snprintf(pill, sizeof(pill), "采集已中断 · 请检查摄像头");
             dotCol = IM_COL32(220, 68, 68, 255);
             txtCol = IM_COL32(185, 28, 28, 255);
-        } else if (ui.outW <= 0 || ui.outH <= 0) {
-            std::snprintf(pill, sizeof(pill), "摄像头启动中…");
+        } else if (ui.pictureState == preview::State::Failed || (frame && !uploaded)) {
+            std::snprintf(pill, sizeof(pill), "%s", frame && !uploaded ? "预览异常" : "画面处理异常");
+            dotCol = IM_COL32(220, 68, 68, 255);
+        } else if (ui.pictureState == preview::State::Background) {
+            std::snprintf(pill, sizeof(pill), "抠图恢复中 · 仅显示背景");
+            dotCol = JellyU32(theme_.amber);
+        } else if (ui.pictureState == preview::State::Stalled || previewStalled) {
+            std::snprintf(pill, sizeof(pill), "%s", previewStalled ? "预览停滞" : "画面停滞");
+            dotCol = IM_COL32(220, 68, 68, 255);
+        } else if (!hasPreview || !frame->picture || ui.pictureState == preview::State::Starting) {
+            std::snprintf(pill, sizeof(pill), "%s", hasPreview ? "帧率测量中…" : "摄像头启动中…");
             dotCol = JellyU32(theme_.amber);
         } else {
             std::snprintf(pill, sizeof(pill), "%dx%d · %d fps", ui.outW, ui.outH,
                           (int)(ui.fps + 0.5f));
+            if (!pictureHealthy) dotCol = JellyU32(theme_.amber);
         }
         const float pw = measureSize(fontBody_, 13.0f * S, pill).x;
         const ImVec2 pMax(cw - 20.0f * S, topH * 0.5f + 13.0f * S);
@@ -1748,7 +1779,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                               7.0f * S);
             dl->AddRect(cbMin, cbMax, cam.first ? colInkDim : colLine, 7.0f * S, 0, 1.0f);
             const ImU32 camDot = !ui.captureAlive ? IM_COL32(220, 68, 68, 255)
-                               : (imgWidth > 0)   ? JellyU32(theme_.mintB)
+                               : pictureHealthy   ? JellyU32(theme_.mintB)
                                                   : JellyU32(theme_.amber);
             dl->AddCircleFilled(ImVec2(cbMin.x + 11.0f * S, (cbMin.y + cbMax.y) * 0.5f), 4.0f * S,
                                 camDot);
@@ -1891,7 +1922,6 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     if (lr.targetDrawer == 1) ui.beautySubTab = lr.targetSub;
                     else if (lr.targetDrawer == 3) ui.colorSubTab = lr.targetSub;
                     else if (lr.targetDrawer == 5) ui.exprSubTab = lr.targetSub;
-                    else if (lr.targetDrawer == 6) ui.fxSubTab = lr.targetSub;
                 }
 
                 // Eye mute toggle button (temporary hide without losing parameters)
@@ -1952,8 +1982,6 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     } else if (lr.clearKind == 3) {
                         ui.params.toneStyle = 0;
                         ui.params.toneStrength = 0.0f;
-                        ui.params.lutPath.clear();
-                        ui.params.lutStrength = 0.0f;
                         ui.params.shadowLift = ui.params.highlightRoll = ui.params.faceLight =
                             ui.params.softGlow = ui.params.brightness = ui.params.contrast =
                                 ui.params.vibrance = ui.params.warmth = ui.params.tint = 0.0f;
@@ -1961,12 +1989,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                         ui.params.chromaEnabled = false;
                         ui.chromaPicking = false;
                     } else if (lr.clearKind == 5) {
-                        ui.params.exprSmile = ui.params.exprMouth = ui.params.exprWink =
-                            ui.params.exprBrow = false;
                         ui.params.stickerPath.clear();
-                    } else if (lr.clearKind == 6) {
-                        ui.params.videoFxStyle = 0;
-                        ui.params.animStyle = 0;
                     }
                 }
                 lcy += rowStep;
@@ -2268,7 +2291,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                         ui.params.slimFace = ui.params.chin = ui.params.forehead = 0.0f;
                         sc.slimFace = sc.chin = sc.forehead = 0.0f;
                         sc.smallFace = sc.carveFace = 0.0f;
-                        sc.vFace = sc.narrowFace = sc.cheekbone = sc.cheekboneL = sc.cheekboneR =
+                        sc.vFace = sc.cheekbone = sc.cheekboneL = sc.cheekboneR =
                             sc.jawbone = sc.jawboneL = sc.jawboneR = 0.0f;
                     } else if (ui.sculptTab == 2) {
                         ui.params.bigEye = 0.0f;
@@ -2298,8 +2321,6 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 } else if (ui.drawer == 3 && ui.colorSubTab == 0) {
                     ui.params.toneStyle = 0;
                     ui.params.toneStrength = 0.0f;
-                    ui.params.lutPath.clear();
-                    ui.params.lutStrength = 0.0f;
                 } else if (ui.drawer == 3 && ui.colorSubTab == 1) {
                     ui.params.shadowLift = ui.params.highlightRoll = ui.params.faceLight =
                         ui.params.softGlow = ui.params.brightness = ui.params.contrast =
@@ -2325,18 +2346,11 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     ui.params.muteChroma = false;
                     ui.chromaPicking = false;
                 } else if (ui.drawer == 5) {
-                    ui.params.exprSmile = ui.params.exprMouth = ui.params.exprWink =
-                        ui.params.exprBrow = false;
                     ui.params.stickerPath.clear();
                     ui.params.stickerScale = 1.0f;
                     ui.params.stickerOffsetY = 0.0f;
                     ui.params.stickerLegacyPlacement = false;
                     ui.params.muteExpr = false;
-                } else if (ui.drawer == 6) {
-                    ui.params.animStyle = 0;
-                    ui.params.animStrength = 6.0f;
-                    ui.params.animSpeed = 5.0f;
-                    ui.params.muteAnim = false;
                 } else if (ui.drawer == 7) {
                     ui.params.zoom = 1.0f;
                     ui.params.panX = 0.0f;
@@ -2632,7 +2646,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                     nz(sc.crownWidthL) || nz(sc.crownWidthR) || nz(sc.midFace) ||
                     nz(sc.philtrum) || nz(sc.lowerFace),
                 nz(sc.smallFace) || nz(sc.carveFace) ||
-                    nz(ui.params.slimFace) || nz(sc.vFace) || nz(sc.narrowFace) || nz(sc.cheekbone) ||
+                    nz(ui.params.slimFace) || nz(sc.vFace) || nz(sc.cheekbone) ||
                     nz(sc.cheekboneL) || nz(sc.cheekboneR) || nz(sc.jawbone) || nz(sc.jawboneL) ||
                     nz(sc.jawboneR) || nz(ui.params.chin) || nz(ui.params.forehead),
                 nz(ui.params.bigEye) || nz(sc.bigEyeL) || nz(sc.bigEyeR) || nz(sc.eyeHeight) ||
@@ -3156,7 +3170,7 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
                 slider("##s_teeth", "牙齿美白", &ui.params.whitenTeeth, 0.0f, 10.0f, "%.1f", false);
             }
         } else if (ui.drawer == 3 && ui.colorSubTab == 0) {
-            // ---- 滤镜 -> 风格与 LUT ----
+            // ---- 滤镜 -> 内置人像滤镜 ----
             slider("##s_tonestr", "风格强度", &ui.params.toneStrength, 0.0f, 10.0f, "%.1f",
                    ui.params.toneStyle == 0);
 
@@ -4409,9 +4423,9 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
         const float pMidY = (pMin.y + pMax.y) * 0.5f;
         const float contentW = dotSpace + pushTs.x;
         const float contentX = pMin.x + (pw - contentW) * 0.5f;
-        const ImU32 pDot = !ui.pushEnabled    ? colInkDim
-                           : ui.pushConnected ? IM_COL32(22, 163, 74, 255)
-                                              : IM_COL32(180, 83, 9, 255);
+        const ImU32 pDot = !ui.pushEnabled ? colInkDim
+                           : ui.pushConnected && pictureHealthy ? IM_COL32(22, 163, 74, 255)
+                                                               : IM_COL32(180, 83, 9, 255);
         dl->AddCircleFilled(ImVec2(contentX + 4.0f * S, pMidY), 3.8f * S, pDot);
         dl->AddText(fontBody_, pushFsz, ImVec2(contentX + dotSpace, pMidY - pushTs.y * 0.5f),
                     !ui.pushEnabled ? colInkDim : JellyU32(theme_.ink), pushLbl);
@@ -4759,25 +4773,31 @@ bool PreviewWindow::Pump(UiState& ui, const uint8_t* rgba, int imgWidth, int img
     context_->ClearRenderTargetView(renderTarget_, clearColor);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 
-    swapChain_->Present(1, 0);
-
-    // Diagnostic: how often the UI actually presents. The capture thread runs at
-    // 30 fps; if this number is lower the preview (not the camera) looks choppy.
-    {
-        static int pumpFrames = 0;
-        static double pumpStart = 0.0;
-        static double lastPumpLog = 0.0;
-        ++pumpFrames;
-        const double nowS = (double)GetTickCount64() / 1000.0;
-        if (pumpStart == 0.0) pumpStart = nowS;
-        if (nowS - pumpStart >= 5.0) {
-            Logf("[UI] pump=%.1f fps  imgui=%.1f fps", pumpFrames / (nowS - pumpStart),
-                 ImGui::GetIO().Framerate);
-            pumpFrames = 0;
-            pumpStart = nowS;
-            lastPumpLog = nowS;
-        }
-        (void)lastPumpLog;
+    const HRESULT presented = swapChain_->Present(1, 0);
+    const double now = steadyMs();
+    if (presented == DXGI_STATUS_OCCLUDED) {
+        occluded_ = true;
+        nextTestMs_ = GetTickCount64() + 100;
+        presentation_ = {};
+        pumpStartMs_ = 0;
+        pumpFrames_ = 0;
+        return true;
+    }
+    if (!ui.cameraAdded || ui.cameraReconnecting) presentation_ = {};
+    if (!pumpStartMs_) pumpStartMs_ = now;
+    ++pumpFrames_;
+    if (presented == S_OK && hasPreview) presentation_.Present(frame->picture, now);
+    const double elapsed = (now - pumpStartMs_) / 1000.0;
+    if (elapsed >= 5.0) {
+        const double age = presentation_.lastMs >= 0 ? now - presentation_.lastMs : -1;
+        Logf("[UI] pump=%.1f fps  imgui=%.1f fps previewFps=%.1f gapMaxMs=%.1f "
+             "over50=%u over100=%u ageMs=%.1f effectiveFps=%.1f source=%s",
+             pumpFrames_ / elapsed, ImGui::GetIO().Framerate, presentation_.fresh / elapsed,
+             std::max(age, presentation_.maxGapMs), presentation_.over50, presentation_.over100,
+             age, ui.fps, ui.pushConnected ? "sender" : "render");
+        presentation_.NextWindow();
+        pumpStartMs_ = now;
+        pumpFrames_ = 0;
     }
     return true;
 }

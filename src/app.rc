@@ -13,10 +13,10 @@
 1 ICON "resources/app.ico"
 
 // Version block: makes Properties -> Details readable, and lets users and
-// support tell 5.5.0 apart from earlier portable builds.
+// support tell 5.5.1 apart from earlier portable builds.
 1 VERSIONINFO
-FILEVERSION     5,5,0,0
-PRODUCTVERSION  5,5,0,0
+FILEVERSION     5,5,1,0
+PRODUCTVERSION  5,5,1,0
 FILEOS          VOS_NT_WINDOWS32
 FILETYPE        VFT_APP
 BEGIN
@@ -26,11 +26,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "清颜相机"
             VALUE "FileDescription",  "清颜相机 - 本地美颜虚拟摄像头"
-            VALUE "FileVersion",      "5.5.0.0"
+            VALUE "FileVersion",      "5.5.1.0"
             VALUE "InternalName",     "beauty_vcam"
             VALUE "OriginalFilename", "beauty_vcam.exe"
             VALUE "ProductName",      "清颜相机"
-            VALUE "ProductVersion",   "5.5.0.0"
+            VALUE "ProductVersion",   "5.5.1.0"
         END
     END
     BLOCK "VarFileInfo"

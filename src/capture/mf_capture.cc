@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <system_error>
 
 #include "log.h"
 
@@ -28,6 +29,18 @@ std::string WideToUtf8(const std::wstring& w) {
     std::string s(n, '\0');
     WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), s.data(), n, nullptr, nullptr);
     return s;
+}
+
+// At most one unresolved MF worker, even after an explicit remove/re-add.
+std::atomic<bool> workerActive{false};
+
+std::string DeviceAttribute(IMFActivate* device, REFGUID key) {
+    WCHAR* text = nullptr;
+    UINT32 len = 0;
+    if (FAILED(device->GetAllocatedString(key, &text, &len))) return {};
+    std::string out = text ? WideToUtf8(text) : std::string{};
+    CoTaskMemFree(text);
+    return out;
 }
 
 std::string HrToText(HRESULT hr) {
@@ -42,13 +55,14 @@ MfCapture::~MfCapture() {
     Stop();
 }
 
-void MfCapture::SetError(const std::string& msg) {
+void MfCapture::Session::SetError(const std::string& msg) {
     std::lock_guard<std::mutex> lock(readyMutex_);
     lastError_ = msg;
 }
 
-int MfCapture::EnumerateDevices(std::vector<std::string>& names) {
+int MfCapture::EnumerateDevices(std::vector<std::string>& names, std::vector<std::string>* paths) {
     names.clear();
+    if (paths) paths->clear();
 
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     bool needUninit = SUCCEEDED(hr);
@@ -70,15 +84,10 @@ int MfCapture::EnumerateDevices(std::vector<std::string>& names) {
         UINT32 count = 0;
         if (SUCCEEDED(MFEnumDeviceSources(attrs, &devices, &count))) {
             for (UINT32 i = 0; i < count; ++i) {
-                WCHAR* friendly = nullptr;
-                UINT32 len = 0;
-                if (SUCCEEDED(devices[i]->GetAllocatedString(
-                        MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &friendly, &len))) {
-                    names.push_back(WideToUtf8(friendly));
-                    CoTaskMemFree(friendly);
-                } else {
-                    names.push_back("<unnamed camera>");
-                }
+                auto name = DeviceAttribute(devices[i], MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME);
+                names.push_back(name.empty() ? "<unnamed camera>" : name);
+                if (paths) paths->push_back(DeviceAttribute(devices[i],
+                    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK));
                 devices[i]->Release();
             }
             CoTaskMemFree(devices);
@@ -248,14 +257,14 @@ int MfCapture::EnumerateFormatsForDevice(int deviceIndex, std::vector<NativeForm
 }
 
 int MfCapture::EnumerateFormats(std::vector<NativeFormat>& out) const {
-    return EnumerateFormatsForDevice(deviceIndex_, out);
+    return EnumerateFormatsForDevice(session_ ? session_->deviceIndex_ : -1, out);
 }
 
 CaptureConfig MfCapture::Recommend(const std::vector<NativeFormat>& formats) {
     return RecommendCaptureConfig(formats);
 }
 
-bool MfCapture::ApplyCaptureConfig(IMFSourceReader* reader, const CaptureConfig& cfg,
+bool MfCapture::Session::ApplyCaptureConfig(IMFSourceReader* reader, const CaptureConfig& cfg,
                                    bool preferUncompressed, std::string& why) {
     const DWORD stream = (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM;
 
@@ -393,8 +402,8 @@ bool MfCapture::ApplyCaptureConfig(IMFSourceReader* reader, const CaptureConfig&
     applied_ = AppliedCapture{};
     applied_.width = sel.width;
     applied_.height = sel.height;
-    applied_.fpsNum = cfg.fps;
-    applied_.fpsDen = 1;
+    applied_.fpsNum = sel.fpsNum > 0 && sel.fpsDen > 0 ? sel.fpsNum : cfg.fps;
+    applied_.fpsDen = sel.fpsNum > 0 && sel.fpsDen > 0 ? sel.fpsDen : 1;
     applied_.format = sel.format;
     applied_.fellBack = formatFallback || sel.width != cfg.width || sel.height != cfg.height ||
                         sel.fps < cfg.fps;
@@ -438,43 +447,90 @@ bool MfCapture::Start(int deviceIndex, int reqWidth, int reqHeight, int reqFps,
 }
 
 bool MfCapture::Start(int deviceIndex, const CaptureConfig& cfg, FrameCallback callback) {
-    if (running_.load()) return false;
-
-    deviceIndex_ = deviceIndex;
-    cfg_ = cfg;
-    reqWidth_ = cfg.width;
-    reqHeight_ = cfg.height;
-    reqFps_ = cfg.fps;
-    applied_ = AppliedCapture{};
-    callback_ = std::move(callback);
-
-    {
-        std::lock_guard<std::mutex> lock(readyMutex_);
-        lastError_.clear();
-        deviceName_.clear();
+    if (thread_.joinable()) return false;
+    session_ = std::make_shared<Session>();
+    auto& s = *session_;
+    s.deviceIndex_ = deviceIndex;
+    s.cfg_ = cfg;
+    s.callback_ = std::move(callback);
+    if (!workerActive.exchange(true)) {
+        try {
+            thread_ = std::thread([state = session_] {
+                state->ThreadMain();
+                {
+                    std::lock_guard<std::mutex> lock(state->readyMutex_);
+                    state->finished_.store(true);
+                    workerActive.store(false);
+                }
+                state->readyCv_.notify_all();
+            });
+            return true;
+        } catch (const std::system_error&) {
+            workerActive.store(false);
+            s.SetError("cannot start camera worker");
+        }
+    } else {
+        s.SetError("previous camera worker still closing");
     }
-    ready_.store(false);
-    streaming_.store(false);
-    openFailed_.store(false);
-    running_.store(true);
+    s.finished_.store(true);
+    return false;
+}
 
-    thread_ = std::thread(&MfCapture::ThreadMain, this);
-    return true;
+bool MfCapture::WorkerActive() { return workerActive.load(); }
+bool MfCapture::Finished() const { return !session_ || session_->finished_.load(); }
+bool MfCapture::IsStreaming() const { return session_ && session_->streaming_.load(); }
+int MfCapture::Width() const { return session_ ? session_->width_.load() : 0; }
+int MfCapture::Height() const { return session_ ? session_->height_.load() : 0; }
+const AppliedCapture& MfCapture::Applied() const {
+    static const AppliedCapture empty;
+    return session_ && session_->ready_.load() ? session_->applied_ : empty;
+}
+const std::string& MfCapture::DeviceName() const {
+    static const std::string empty;
+    return session_ && session_->ready_.load() ? session_->deviceName_ : empty;
+}
+const std::string& MfCapture::LastError() const {
+    if (session_) {
+        std::lock_guard<std::mutex> lock(session_->readyMutex_);
+        errorCopy_ = session_->lastError_;
+    }
+    return errorCopy_;
+}
+CameraProps* MfCapture::Props() {
+    return IsStreaming() ? session_->props_.get() : nullptr;
 }
 
 bool MfCapture::WaitReady(int timeoutMs) {
-    std::unique_lock<std::mutex> lock(readyMutex_);
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
-    readyCv_.wait_until(lock, deadline, [this] { return ready_.load() || openFailed_.load(); });
-    return ready_.load();
+    if (!session_) return false;
+    auto& s = *session_;
+    std::unique_lock<std::mutex> lock(s.readyMutex_);
+    s.readyCv_.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&] {
+        return s.ready_.load() || s.finished_.load();
+    });
+    return s.ready_.load() && s.streaming_.load();
 }
 
 void MfCapture::Stop() {
-    running_.store(false);
-    if (thread_.joinable()) thread_.join();
+    if (!thread_.joinable()) return;
+    auto& s = *session_;
+    s.running_.store(false);
+    {
+        // Drain only the application handoff, never hold a lock across driver calls.
+        std::lock_guard<std::mutex> lock(s.callbackMutex_);
+        s.callback_ = {};
+    }
+    s.streaming_.store(false);
+    if (WaitForSingleObject(thread_.native_handle(), 250) == WAIT_OBJECT_0) {
+        thread_.join();
+    } else {
+        // No raw this or UI references remain. The single worker owns its Session
+        // through COM teardown. Do not launch another source while it is stuck.
+        Logf("[CAM][MF] driver still closing; suppressing further opens");
+        thread_.detach();
+    }
 }
 
-void MfCapture::RefreshCurrentFormat(IMFSourceReader* reader) {
+void MfCapture::Session::RefreshCurrentFormat(IMFSourceReader* reader) {
     if (!reader) return;
     IMFMediaType* current = nullptr;
     if (SUCCEEDED(reader->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &current)) &&
@@ -496,7 +552,14 @@ void MfCapture::RefreshCurrentFormat(IMFSourceReader* reader) {
     }
 }
 
-bool MfCapture::DeliverSample(IMFSample* sample, long long timestamp) {
+template<class... Args>
+void MfCapture::Session::Trace(const char* format, Args... args) {
+    // The process logger can be gone when a hung driver finally returns.
+    std::lock_guard<std::mutex> lock(callbackMutex_);
+    if (running_.load()) Logf(format, args...);
+}
+
+bool MfCapture::Session::DeliverSample(IMFSample* sample, long long timestamp) {
     if (!sample) return false;
     IMFMediaBuffer* buffer = nullptr;
     if (FAILED(sample->ConvertToContiguousBuffer(&buffer)) || !buffer) return false;
@@ -552,8 +615,11 @@ bool MfCapture::DeliverSample(IMFSample* sample, long long timestamp) {
             frame.timestampNs = timestamp * 100;
             frame.captureTickMs = GetTickCount64();
             buffer->Unlock();
-            if (callback_) callback_(frame);
-            delivered = true;
+            std::lock_guard<std::mutex> lock(callbackMutex_);
+            if (running_.load()) {
+                if (callback_) callback_(frame);
+                delivered = true;
+            }
         } else {
             buffer->Unlock();
         }
@@ -562,19 +628,22 @@ bool MfCapture::DeliverSample(IMFSample* sample, long long timestamp) {
     return delivered;
 }
 
-void MfCapture::ThreadMain() {
+void MfCapture::Session::ThreadMain() {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     bool needUninit = SUCCEEDED(hr);
     if (hr == RPC_E_CHANGED_MODE) needUninit = false;
 
-    hr = MFStartup(MF_VERSION);
+    // Single-worker gate serializes access. Retain one process reference, not
+    // one per retry while an unplugged camera is absent for hours.
+    static bool platformStarted = false;
+    hr = platformStarted ? S_OK : MFStartup(MF_VERSION);
     if (FAILED(hr)) {
         SetError("MFStartup failed " + HrToText(hr));
-        openFailed_.store(true);
-        readyCv_.notify_all();
         if (needUninit) CoUninitialize();
         return;
     }
+
+    platformStarted = true;
 
     // Cross-PC compatibility & low-memory ladder:
     // Prefer software video processing ('mf-sw-vp-native') first: Windows' built-in
@@ -603,8 +672,9 @@ void MfCapture::ThreadMain() {
 
         if (!OpenInternal(prof)) {
             if (firstFailure.empty()) firstFailure = lastError_;
-            Logf("[CAM][MF] profile '%s' open failed: %s", prof.name, lastError_.c_str());
+            Trace("[CAM][MF] profile '%s' open failed: %s", prof.name, lastError_.c_str());
             CloseInternal();
+            if (identityMismatch_ || !running_.load()) break;
             Sleep(50);
             continue;
         }
@@ -617,10 +687,12 @@ void MfCapture::ThreadMain() {
             LONGLONG timestamp = 0;
             IMFSample* sample = nullptr;
             hr = reader_->ReadSample(streamIndex, 0, nullptr, &flags, &timestamp, &sample);
-            if (FAILED(hr)) {
+            if (!running_.load() || FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR)) {
+                if (sample) sample->Release();
+                if (!running_.load()) break;
                 SetError(std::string(prof.name) + " ReadSample failed " + HrToText(hr));
                 if (firstFailure.empty()) firstFailure = lastError_;
-                Logf("[CAM][MF] profile '%s' first-frame error: %s (flags=0x%lX)", prof.name,
+                Trace("[CAM][MF] profile '%s' first-frame error: %s (flags=0x%lX)", prof.name,
                      HrToText(hr).c_str(), (unsigned long)flags);
                 break;
             }
@@ -630,7 +702,7 @@ void MfCapture::ThreadMain() {
             if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
                 SetError(std::string(prof.name) + " end of stream on first frame");
                 if (firstFailure.empty()) firstFailure = lastError_;
-                Logf("[CAM][MF] profile '%s' EOS on first frame", prof.name);
+                Trace("[CAM][MF] profile '%s' EOS on first frame", prof.name);
                 if (sample) sample->Release();
                 break;
             }
@@ -648,14 +720,14 @@ void MfCapture::ThreadMain() {
             if (elapsedMs > 2000) {
                 SetError(std::string(prof.name) + " first frame timeout");
                 if (firstFailure.empty()) firstFailure = lastError_;
-                Logf("[CAM][MF] profile '%s' first frame timeout (%lld ms)", prof.name, elapsedMs);
+                Trace("[CAM][MF] profile '%s' first frame timeout (%lld ms)", prof.name, elapsedMs);
                 break;
             }
         }
 
         if (gotFirstFrame) {
             openedAndVerified = true;
-            Logf("[CAM][MF] streaming via '%s' %dx%d (%s)", prof.name, width_.load(),
+            Trace("[CAM][MF] streaming via '%s' %dx%d (%s)", prof.name, width_.load(),
                  height_.load(), applied_.note.c_str());
             break;
         }
@@ -664,14 +736,15 @@ void MfCapture::ThreadMain() {
         Sleep(60);
     }
 
-    if (openedAndVerified) {
-        streaming_.store(true);
-        ready_.store(true);
+    if (openedAndVerified && running_.load()) {
+        {
+            std::lock_guard<std::mutex> lock(readyMutex_);
+            streaming_.store(true);
+            ready_.store(true);
+        }
         readyCv_.notify_all();
     } else {
         if (lastError_.empty() && !firstFailure.empty()) SetError(firstFailure);
-        openFailed_.store(true);
-        readyCv_.notify_all();
         streaming_.store(false);
         CloseInternal();
         if (needUninit) CoUninitialize();
@@ -685,9 +758,11 @@ void MfCapture::ThreadMain() {
         IMFSample* sample = nullptr;
 
         hr = reader->ReadSample(streamIndex, 0, nullptr, &flags, &timestamp, &sample);
-        if (FAILED(hr)) {
+        if (!running_.load() || FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR)) {
+            if (sample) sample->Release();
+            if (!running_.load()) break;
             SetError("ReadSample failed " + HrToText(hr));
-            Logf("[CAM][MF] ReadSample stopped: %s", HrToText(hr).c_str());
+            Trace("[CAM][MF] ReadSample stopped: %s", HrToText(hr).c_str());
             break;
         }
 
@@ -697,7 +772,7 @@ void MfCapture::ThreadMain() {
 
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
             SetError("camera reported end of stream");
-            Logf("[CAM][MF] camera reported end of stream");
+            Trace("[CAM][MF] camera reported end of stream");
             if (sample) sample->Release();
             break;
         }
@@ -717,7 +792,7 @@ void MfCapture::ThreadMain() {
     if (needUninit) CoUninitialize();
 }
 
-bool MfCapture::OpenInternal(const OpenProfile& prof) {
+bool MfCapture::Session::OpenInternal(const OpenProfile& prof) {
     IMFAttributes* attrs = nullptr;
     HRESULT hr = MFCreateAttributes(&attrs, 2);
     if (FAILED(hr)) {
@@ -734,14 +809,27 @@ bool MfCapture::OpenInternal(const OpenProfile& prof) {
     attrs->Release();
 
     if (FAILED(hr) || count == 0) {
+        CoTaskMemFree(devices);
+        identityMismatch_ = true;
         SetError("no video capture device found");
         return false;
     }
 
+    // Match inside the same enumeration used for activation on *every* profile.
+    // Hotplug may have reordered this list since the UI selection or last attempt.
+    if (!cfg_.expected.name.empty()) {
+        std::vector<std::string> names, paths;
+        for (UINT32 i = 0; i < count; ++i) {
+            names.push_back(DeviceAttribute(devices[i], MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME));
+            paths.push_back(DeviceAttribute(devices[i], MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK));
+        }
+        deviceIndex_ = MatchCaptureDevice(names, cfg_.expected.name, paths, cfg_.expected.path);
+    }
     if (deviceIndex_ < 0 || static_cast<UINT32>(deviceIndex_) >= count) {
         for (UINT32 i = 0; i < count; ++i) devices[i]->Release();
         CoTaskMemFree(devices);
-        SetError("camera index out of range");
+        identityMismatch_ = true;
+        SetError("camera absent or ambiguous");
         return false;
     }
 
@@ -751,14 +839,10 @@ bool MfCapture::OpenInternal(const OpenProfile& prof) {
     for (UINT32 i = 0; i < count; ++i) devices[i]->Release();
     CoTaskMemFree(devices);
 
-    WCHAR* friendly = nullptr;
-    UINT32 len = 0;
-    if (SUCCEEDED(device->GetAllocatedString(MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &friendly, &len))) {
-        {
-            std::lock_guard<std::mutex> lock(readyMutex_);
-            deviceName_ = WideToUtf8(friendly);
-        }
-        CoTaskMemFree(friendly);
+    deviceName_ = DeviceAttribute(device, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME);
+    if (!running_.load()) {
+        device->Release();
+        return false;
     }
 
     hr = device->ActivateObject(IID_PPV_ARGS(&source_));
@@ -770,19 +854,18 @@ bool MfCapture::OpenInternal(const OpenProfile& prof) {
 
     // Hardware controls: created here (source is activated) and released in
     // CloseInternal before the source, otherwise the camera stays locked.
+    if (!running_.load()) return false;
     const bool skipProps = getenv("BEAUTY_VCAM_NO_PROPS") != nullptr;
     props_.reset(new CameraProps());
     if (skipProps) {
-        printf("[CAM][WARN] hardware props disabled by environment (diagnostic)\n");
-        fflush(stdout);
+        Trace("[CAM][WARN] hardware props disabled by environment (diagnostic)");
     } else if (!props_->Attach(source_)) {
-        printf("[CAM][WARN] no hardware control interface available\n");
-        fflush(stdout);
+        Trace("[CAM][WARN] no hardware control interface available");
     } else {
-        printf("[CAM] hardware controls: %d/%d supported\n", props_->SupportedCount(),
-               static_cast<int>(CamProp::Count));
-        fflush(stdout);
+        Trace("[CAM] hardware controls: %d/%d supported", props_->SupportedCount(),
+              static_cast<int>(CamProp::Count));
     }
+    if (!running_.load()) return false;
 
     IMFAttributes* readerAttrs = nullptr;
     MFCreateAttributes(&readerAttrs, 2);
@@ -882,11 +965,11 @@ bool MfCapture::OpenInternal(const OpenProfile& prof) {
     return true;
 }
 
-void MfCapture::CloseInternal() {
-    // release the property interfaces first (they hold references on the source)
+void MfCapture::Session::CloseInternal() {
+    // Detach releases COM references. Keep the published wrapper alive through Stop.
     if (props_) {
         props_->Detach();
-        props_.reset();
+        if (!ready_.load()) props_.reset();
     }
     if (reader_) {
         // Stop the stream explicitly: just releasing the reader leaves the UVC
