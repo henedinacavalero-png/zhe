@@ -4983,7 +4983,6 @@ int main(int argc, char** argv) {
         int outW = 0, outH = 0;
         uint64_t source = 0;
         preview::Pictures pictures;
-        uint64_t freshPictureBase = 0;
         int faceTrackState = 0;
         int segState = 0;
         bool chromaProtectActive = false;
@@ -5427,7 +5426,6 @@ int main(int argc, char** argv) {
             sharedTel.outH = outH;
             sharedTel.source = lastResetSourceEpoch;
             sharedTel.pictures = pictures;
-            sharedTel.freshPictureBase = freshPictureBase;
             sharedTel.faceTrackState = faceSt;
             sharedTel.segState = segSt;
             sharedTel.chromaProtectActive = protectAct;
@@ -6002,7 +6000,7 @@ int main(int argc, char** argv) {
                             ? stats.backgroundFresh - bgFreshBase : 0;
                         const bool abnormal = performance.Reason() != "ok" ||
                             alignment.compositeFailures > 0 || routeChanged ||
-                            alignment.longFrames > 0 || sample.outputStalled ||
+                            alignment.longFrames >= 2 || sample.outputStalled ||
                             inputFps < sample.target * 0.8 || localFps < sample.target * 0.9 ||
                             stats.repeated > freshRepeatedBase ||
                             (stats.fresh >= freshBase &&
@@ -6023,7 +6021,6 @@ int main(int argc, char** argv) {
                                  alignment.empty, alignment.cuts, sample.failures, alignment.backoff, ss,
                                  alignment.backgroundOnly, alignment.gpuFallback, alignment.followed, alignment.bridged);
                         }
-                        alignment = {};
                         if (frameNowMs >= nextResourceMs) {
                             LogResourceUsage();
                             nextResourceMs = frameNowMs + 15000.0;
@@ -6041,7 +6038,8 @@ int main(int argc, char** argv) {
                         Logf("[CADENCE] window=%.3f input=%.1f processed=%.1f fresh=%.1f "
                              "sender=%.1f bgFresh=%llu repeat=%llu streak=%llu/%llu longGaps=%llu "
                              "freshGapP95/P99=%.1f/%.1f pictureAge=%.1f pictureState=%s reason=%s "
-                             "ai=%d gpuErr=%d compat=%d cpu=%d fallback=%d upload/draw/read/chainMax=%.2f/%.2f/%.2f/%.2f",
+                             "ai=%d gpuErr=%d compat=%d cpu=%d fallback=%d longFrames=%d "
+                             "upload/draw/read/chainMax=%.2f/%.2f/%.2f/%.2f",
                              fpsWindowEnd, inputFps, localFps, freshFps,
                              stats.fresh >= freshBase ? (stats.fresh - freshBase) / elapsed : 0,
                              bgFresh, stats.repeated, stats.repeatStreak,
@@ -6049,7 +6047,9 @@ int main(int argc, char** argv) {
                              stats.freshGapP95Ms, stats.freshGapP99Ms, stats.pictureAgeMs, pstate,
                              performance.Reason(), alignment.aiFrames, alignment.gpuErrors,
                              alignment.compatible, alignment.cpu, alignment.gpuFallback,
+                             alignment.longFrames,
                              alignment.uploadMax, alignment.drawMax, alignment.readMax, alignment.chainMax);
+                        alignment = {};
                         {
                             std::lock_guard<std::mutex> lk(telMu);
                             sharedTel.deliveredAgeMs = stats.pictureAgeMs;
@@ -6873,12 +6873,10 @@ int main(int argc, char** argv) {
         if (!ui.captureAlive || ui.cameraReconnecting || (!hasLiveFrame && !telSnap.pictures.failed)) {
             pictureMeter = {};
         } else {
+            // Cumulative delivered picture count, matching Meter's running baseline.
+            // A per-window delta would look like a counter reset every second.
             const uint64_t pictureCount = output.fresh - output.backgroundFresh;
-            pictureMeter.Sample(pumpMs, telSnap.pictures, ui.pushConnected,
-                                pictureCount >= telSnap.freshPictureBase &&
-                                    pictureCount - telSnap.freshPictureBase <= telSnap.pictures.count
-                                    ? pictureCount - telSnap.freshPictureBase
-                                    : telSnap.pictures.count,
+            pictureMeter.Sample(pumpMs, telSnap.pictures, ui.pushConnected, pictureCount,
                                 output.pictureAgeMs,
                                 telSnap.targetFps > 0 ? telSnap.targetFps : 30);
         }

@@ -191,6 +191,22 @@ static bool RunClassroomRegression() {
         check(policy.Fluent() && policy.ReducePreview(), "render pressure");
         w.processed=w.fresh=30; w.chainMs=14; w.chainP95=18; run(45);
         check(!policy.Fluent() && !policy.ReducePreview(), "restore render quality");
+        w.longFrames=1;
+        policy.Observe(w);
+        check(std::string(policy.Reason())=="ok", "isolated long frame is not jitter");
+        w.longFrames=2;
+        policy.Observe(w);
+        check(std::string(policy.Reason())=="long-frame", "repeated long frames flagged");
+        policy.Reset();
+        policy.Configure(true,0,true,false);
+        w.longFrames=1;
+        w.masks=30; w.missing=w.busy=w.failures=0; w.convertMs=1;
+        w.input=30; w.processed=w.fresh=18; w.chainMs=51; w.chainP95=60;
+        for (int i=0;i<12;++i) policy.Observe(w);
+        check(policy.ReducePreview(), "render pressure reduces preview");
+        w.processed=w.fresh=30; w.chainMs=14; w.chainP95=18;
+        for (int i=0;i<45;++i) policy.Observe(w);
+        check(!policy.ReducePreview(), "isolated long frames do not block preview recovery");
         for (int i=0;i<100;++i) {
             policy.Configure(true,1,true,false);
             policy.Configure(false,1,true,false);

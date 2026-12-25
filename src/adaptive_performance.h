@@ -144,7 +144,9 @@ public:
         }
         const double supply = std::min(w.input, double(w.target));
         const double budget = 1000.0 / supply;
-        const bool jitter = w.chainP95 > 1.5*budget || w.longFrames > 0;
+        // One isolated frame past two periods is ordinary USB/OS jitter; only a
+        // repeated pattern should disturb preview pacing or the recovery streak.
+        const bool jitter = w.chainP95 > 1.5*budget || w.longFrames >= 2;
         const bool render = w.processed < .90*supply && (w.chainMs > .85*budget || jitter);
         const bool output = w.pushing && (w.outputStalled ||
                             (w.fresh < .90*w.processed && w.convertMs > .50*budget));
