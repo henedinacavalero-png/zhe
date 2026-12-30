@@ -41,12 +41,16 @@ std::shared_ptr<OrtSharedState> Acquire(std::string& err);
 //                             activation buffers return to the OS immediately.
 void ConfigureSessionOptions(const OrtSharedState& state, Ort::SessionOptions& opts,
                              bool useSharedArena, int fallbackIntraThreads = 2,
-                             bool useGlobalPool = true);
+                             bool useGlobalPool = true, bool allowPrepacking = false);
 
 // Builds RunOptions requesting ORT to shrink the CPU memory arena after Run().
 Ort::RunOptions MakeShrinkRunOptions();
 
 // Returns unused CRT heap segments back to Windows after unloading heavy models.
 void TrimHeap();
+
+// Trims CRT heap and flushes cold one-time init/shader-compiler pages from the
+// working set (call only right after heavy model load/unload, never per-frame).
+void TrimWorkingSet();
 
 }  // namespace ort_shared

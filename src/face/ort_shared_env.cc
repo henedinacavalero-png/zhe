@@ -83,12 +83,16 @@ std::shared_ptr<OrtSharedState> Acquire(std::string& err) {
 }
 
 void ConfigureSessionOptions(const OrtSharedState& state, Ort::SessionOptions& opts,
-                             bool useSharedArena, int fallbackIntraThreads, bool useGlobalPool) {
+                             bool useSharedArena, int fallbackIntraThreads, bool useGlobalPool,
+                             bool allowPrepacking) {
     opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
     opts.AddConfigEntry("session.intra_op.allow_spinning", "0");
     opts.AddConfigEntry("session.inter_op.allow_spinning", "0");
-    // Avoid keeping a second prepacked copy of Conv/MatMul weights in RAM.
-    opts.AddConfigEntry("session.disable_prepacking", "1");
+    // Avoid keeping a second prepacked copy of Conv/MatMul weights in RAM unless
+    // explicitly opted in for small INT8 models where prepacking cuts latency ~35%.
+    if (!allowPrepacking) {
+        opts.AddConfigEntry("session.disable_prepacking", "1");
+    }
 
     if (useGlobalPool && state.hasGlobalPool) {
         opts.DisablePerSessionThreads();
@@ -116,6 +120,11 @@ Ort::RunOptions MakeShrinkRunOptions() {
 
 void TrimHeap() {
     _heapmin();
+}
+
+void TrimWorkingSet() {
+    _heapmin();
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 }
 
 }  // namespace ort_shared

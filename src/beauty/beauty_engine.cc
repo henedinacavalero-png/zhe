@@ -74,12 +74,17 @@ float BeautyEngine::MapFace(float sliderValue) {
     return std::pow(t, 0.8f);
 }
 
+// Mirrors GetLipShade() in natural_makeup_filter.cc. Kept for legacy callers.
 LipColor LipstickColor(int index) {
     switch (index) {
-        case 1: return {0.93f, 0.42f, 0.36f};   // 活力珊瑚
-        case 2: return {0.95f, 0.50f, 0.42f};   // 元气橘粉
-        case 3: return {0.80f, 0.16f, 0.22f};   // 气质正红
-        default: return {0.78f, 0.34f, 0.40f};  // 自然豆沙
+        case 1: return {0.82f, 0.34f, 0.37f};  // 清透水红
+        case 2: return {0.70f, 0.31f, 0.34f};  // 玫瑰豆沙
+        case 3: return {0.82f, 0.24f, 0.29f};  // 草莓正红
+        case 4: return {0.76f, 0.15f, 0.20f};  // 丝绒正红
+        case 5: return {0.72f, 0.22f, 0.20f};  // 复古砖红
+        case 6: return {0.60f, 0.20f, 0.19f};  // 枣泥红棕
+        case 7: return {0.54f, 0.12f, 0.17f};  // 复古酒红
+        default: return {0.72f, 0.42f, 0.42f}; // 裸感豆沙
     }
 }
 

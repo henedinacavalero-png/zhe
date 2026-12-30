@@ -29,6 +29,12 @@ struct FaceLandmarks {
     uint64_t seq = 0;       // original frame sequence, unchanged through a detector miss
     double sourceMs = 0;    // original steady_clock timestamp, not inference completion
     bool held = false;      // confirmed detection miss, NOT a worker timeout
+    bool mouthCovered = false; // Stage-2 verified hand overlaps the mouth (diagnostics)
+    float handScore = 0.0f;    // Stage-1 palm confidence for diagnostics
+    static constexpr int kHandKeypoints = 21;
+    bool hasHandMask = false;  // Stage-2 verified 21-pt hand landmarks near mouth
+    float handPresence = 0.0f; // Stage-2 hand presence confidence (0..1)
+    std::array<float, kHandKeypoints * 2> handPts{};  // normalised [0..1] full-frame (x,y)
 };
 
 class FaceTracker {
@@ -45,6 +51,10 @@ public:
     // sourceMs is the capture callback's steady_clock time in milliseconds (0 = now).
     void Submit(const uint8_t* bgra, int width, int height, int stride, uint64_t seq,
                 double sourceMs = 0);
+
+    // Enables/disables two-stage hand-over-mouth occlusion detection.
+    // Disabled when lipstick & teeth whitening are off (0 CPU overhead).
+    void SetHandOcclusionEnabled(bool enabled);
 
     // On source changes, discard even same-size pending/in-flight crops and tracks.
     void ResetTemporal();

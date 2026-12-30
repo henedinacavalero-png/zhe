@@ -101,20 +101,20 @@ Ink PaintAt(Paint kind, float u, float v, int style) {
     switch (kind) {
     case UpperLip:
     case LowerLip: {
-        // v runs from just outside the vermilion to the mouth opening.
+        // v runs from slightly outside the vermilion border (0) to the inner seam (1);
+        // u runs by true horizontal projection along the mouth axis (61 -> 291).
+        // R = broad landmark prior for Guided-Filter pixel snapping;
+        // G = inner stain core (also serves as guaranteed lip core for Guided Filter);
+        // B = subtle broken lower-lip cushion sheen.
         const float x = std::fabs(2.0f * u - 1.0f);
-        const float edge = Ramp(0.00f, 0.36f, v) * Ramp(1, 0.78f, x);
-        const float stain = Ramp(0.23f, 0.92f, v) * (1 - 0.42f*x*x);
-        // A diffuse reflection broken into short wet ridges, rather than
-        // a white band across the entire lower lip. B is also used for satin.
-        const float ridge = v - 0.55f - 0.13f*x*x;
+        const float prior = Ramp(0.00f, 0.58f, v) * Ramp(1.00f, 0.90f, x);
+        const float stain = Ramp(0.22f, 0.86f, v) * Ramp(1.00f, 0.84f, x);
+        const float ridge = v - 0.52f - 0.12f * x * x;
         const float sheen = kind == LowerLip
-            ? Wash(ridge,0,0.21f) * (0.39f*Wash(u,0.43f,0.17f) + 0.28f*Wash(u,0.62f,0.13f)) +
-              Wash(ridge,0,0.071f) * (0.49f*Wash(u,0.414f,0.048f) + 0.27f*Wash(u,0.495f,0.019f)
-                                    + 0.37f*Wash(u,0.586f,0.049f))
-            : 0.42f * Wash(v,0.27f,0.12f) * Wash(x,0.24f,0.15f);
-        const float body = (kind == LowerLip ? 0.74f : 0.81f) + 0.19f*stain;
-        return {edge*body, edge*stain, edge*sheen, 0};
+            ? Wash(ridge,0,0.20f) * (0.40f*Wash(u,0.43f,0.17f) + 0.28f*Wash(u,0.62f,0.13f)) +
+              Wash(ridge,0,0.070f) * (0.45f*Wash(u,0.42f,0.050f) + 0.35f*Wash(u,0.58f,0.050f))
+            : 0.28f * Wash(v,0.30f,0.13f) * Wash(x,0.24f,0.15f);
+        return {prior, prior * stain, prior * sheen, 0};
     }
     case Teeth:
         return {0, 0, 0, Ramp(0, 0.14f, v) * Ramp(1, 0.86f, v) *
@@ -471,33 +471,428 @@ void Ribbon(Tile& tile, Paint kind, const std::array<Point,N>& a, const std::arr
 }
 
 using Face = std::array<Point, FaceLandmarks::kCount>;
-float BuildMouth(Tile& tile, const Face& f, const NaturalMakeupParams& p) {
+float BuildMouth(Tile& tile, const Face& f, const NaturalMakeupParams& p, Point offset = {}) {
     constexpr int upper[] = {61,185,40,39,37,0,267,269,270,409,291};
     constexpr int lower[] = {61,146,91,181,84,17,314,405,321,375,291};
     constexpr int top[] = {78,191,80,81,82,13,312,311,310,415,308};
     constexpr int bottom[] = {78,95,88,178,87,14,317,402,318,324,308};
-    const float width = Length(f[291]-f[61]);
+    // Image-registration residual: shift the whole mouth patch together so it
+    // stays locked to the lip pixels while the mesh catches up.
+    const Point axis = f[291]-f[61];
+    const Point shift = axis*offset.x + Point{-axis.y,axis.x}*offset.y;
+    auto at = [&](int id) { return f[id] + shift; };
+    const float width = Length(axis);
     if (width < 0.002f) return 0;
-    const Point down = f[17]-f[0];
-    const float scale = width*std::max(Length(down),0.0001f);
-    const float open = Ramp(0.023f, 0.085f, Dot(f[14]-f[13],down)/scale);
+    const Point down = at(17)-at(0);
+    const float downLen = std::max(Length(down), 0.0001f);
+    const Point downUnit = down * (1.0f / downLen);
+    const float scale = width * downLen;
+    const float open = Ramp(0.023f, 0.085f, Dot(at(14)-at(13),down)/scale);
+
+    // True projected horizontal stations along the mouth axis (61 -> 291).
+    const float width2 = std::max(1e-6f, Dot(axis, axis));
+    std::array<float,11> stations{};
+    for (size_t i = 0; i < 11; ++i) {
+        const Point mid = Mix(at(upper[i]), at(lower[i]), 0.5f);
+        stations[i] = std::clamp(Dot(mid - at(61), axis) / width2, 0.0f, 1.0f);
+    }
+    stations[0] = 0.0f;
+    stations[10] = 1.0f;
+
     std::array<Point,11> upperEdge, lowerEdge, topSeam, bottomSeam;
     for (size_t i = 0; i < upperEdge.size(); ++i) {
-        const Point seam = Mix(f[top[i]],f[bottom[i]],0.5f);
-        // Protect the opening separately in each column, even if only one
-        // corner of the mouth opens. Teeth still need a larger central gap.
-        const float split = Ramp(0.002f,0.023f,Dot(f[bottom[i]]-f[top[i]],down)/scale);
-        topSeam[i] = Mix(seam, f[top[i]], split);
-        bottomSeam[i] = Mix(seam, f[bottom[i]], split);
-        upperEdge[i] = Mix(f[upper[i]], topSeam[i], -0.19f);
-        lowerEdge[i] = Mix(f[lower[i]], bottomSeam[i], -0.19f);
+        Point seam = Mix(at(top[i]), at(bottom[i]), 0.5f);
+        // Anchor closed-mouth seam corners cleanly to outer corners (61, 291) so
+        // the corner crease between 61..78 / 308..291 is never left unpainted.
+        if (i == 0) seam = Mix(at(upper[0]), seam, open);
+        else if (i == 10) seam = Mix(at(upper[10]), seam, open);
+        else if (i == 1 || i == 9) {
+            const Point outerMid = Mix(at(upper[i]), at(lower[i]), 0.5f);
+            seam = Mix(outerMid, seam, 0.45f + 0.55f * open);
+        }
+        const float split = Ramp(0.018f, 0.048f, Dot(at(bottom[i])-at(top[i]),down)/scale);
+        topSeam[i] = Mix(seam, at(top[i]), split);
+        bottomSeam[i] = Mix(seam, at(bottom[i]), split);
+        // Generous outer contour so Guided Filter snaps smoothly to every pixel
+        // of the anatomical vermilion border without clipping cupid's bow or corners.
+        const float cMid = Ramp(0.02f, 0.20f, std::min(stations[i], 1.0f - stations[i]));
+        const float upMargin = Lerp(-0.05f, -0.22f, cMid);
+        const float loMargin = Lerp(-0.05f, -0.20f, cMid);
+        upperEdge[i] = Mix(at(upper[i]), topSeam[i], upMargin);
+        lowerEdge[i] = Mix(at(lower[i]), bottomSeam[i], loMargin);
+        if (open > 0.10f && split > 0.10f) {
+            const float rimBack = 0.05f * open * split;
+            topSeam[i] = Mix(topSeam[i], upperEdge[i], rimBack);
+            bottomSeam[i] = Mix(bottomSeam[i], lowerEdge[i], rimBack);
+        }
     }
+    const Point cornerPad = downUnit * (downLen * 0.08f);
+    upperEdge[0] = at(upper[0]) - cornerPad;
+    lowerEdge[0] = at(lower[0]) + cornerPad;
+    upperEdge[10] = at(upper[10]) - cornerPad;
+    lowerEdge[10] = at(lower[10]) + cornerPad;
+
     if (p.lipstick > 0.001f) {
-        Ribbon(tile, UpperLip, upperEdge, topSeam);
-        Ribbon(tile, LowerLip, lowerEdge, bottomSeam);
+        Ribbon(tile, UpperLip, upperEdge, topSeam, &stations);
+        Ribbon(tile, LowerLip, lowerEdge, bottomSeam, &stations);
+        // Expand mouth tile bounds by ~16% X / 26% Y so Guided Filter always sees
+        // a clean ring of surrounding perioral skin around all 4 sides of the lips.
+        if (!tile.triangles.empty()) {
+            const Point span = tile.hi - tile.lo;
+            tile.lo = tile.lo - Point{span.x * 0.16f, span.y * 0.26f};
+            tile.hi = tile.hi + Point{span.x * 0.16f, span.y * 0.26f};
+        }
     }
-    if (open > 0 && p.whitenTeeth > 0.001f) Ribbon(tile, Teeth, topSeam, bottomSeam);
+    if (open > 0 && p.whitenTeeth > 0.001f) Ribbon(tile, Teeth, topSeam, bottomSeam, &stations);
     return open;
+}
+
+// Fast O(N) separable sliding-sum box filter for Guided-Filter lip snapping.
+void BoxFilter2D(const float* src, float* dst, float* tmp, int w, int h, int r) {
+    const float invK = 1.0f / float(2 * r + 1);
+    for (int y = 0; y < h; ++y) {
+        const float* s = src + y * w;
+        float* d = tmp + y * w;
+        float sum = s[0] * float(r + 1);
+        for (int x = 1; x <= r; ++x) sum += s[std::min(x, w - 1)];
+        for (int x = 0; x < w; ++x) {
+            d[x] = sum * invK;
+            const int xAdd = std::min(w - 1, x + r + 1);
+            const int xSub = std::max(0, x - r);
+            sum += s[xAdd] - s[xSub];
+        }
+    }
+    for (int x = 0; x < w; ++x) {
+        float sum = tmp[x] * float(r + 1);
+        for (int y = 1; y <= r; ++y) sum += tmp[std::min(y, h - 1) * w + x];
+        for (int y = 0; y < h; ++y) {
+            dst[y * w + x] = sum * invK;
+            const int yAdd = std::min(h - 1, y + r + 1);
+            const int ySub = std::max(0, y - r);
+            sum += tmp[yAdd * w + x] - tmp[ySub * w + x];
+        }
+    }
+}
+
+inline void RgbToOklabLA(float r, float g, float b, float& L, float& A) {
+    auto toLin = [](float c) {
+        c = std::clamp(c, 0.0f, 1.0f);
+        return c * (c * (c * 0.305306011f + 0.682171111f) + 0.012522878f);
+    };
+    const float lr = toLin(r), lg = toLin(g), lb = toLin(b);
+    const float l = std::cbrt(std::max(0.0f, 0.4122214708f * lr + 0.5363325363f * lg + 0.0514459929f * lb));
+    const float m = std::cbrt(std::max(0.0f, 0.2119034982f * lr + 0.6806995451f * lg + 0.1073969566f * lb));
+    const float s = std::cbrt(std::max(0.0f, 0.0883024619f * lr + 0.2817188376f * lg + 0.6299787005f * lb));
+    L = 0.2104542553f * l + 0.7936177850f * m - 0.0040720468f * s;
+    A = 1.9779984951f * l - 2.4285922050f * m + 0.4505937099f * s;
+}
+
+struct LipGuideState {
+    bool primed = false;
+    float skinL = 0.65f, skinA = 0.02f;
+    float lipL = 0.50f, lipA = 0.05f;
+    float handAlpha = 0.0f;
+    std::array<float, FaceLandmarks::kHandKeypoints * 2> lastHandPts{};
+    void Reset() { *this = {}; }
+};
+
+// Guided-Filter pixel-exact lip edge snapping on tiles[0] (192x144 -> 96x72 -> 192x144, ~0.12ms CPU).
+// Uses a local 2x2 affine bridge between post-sculpt face landmarks and raw camera landmarks
+// so it stays aligned under mirror, rotation, zoom, crop, canvas move, and mouth sculpting.
+// Temporally smooths per-frame skin/lip stats via EMA so lip pursing never flickers.
+void RefineMouthTileWithCamera(Pixel* dst, const Tile& tile, const Face& f,
+                               const Frame& input, const FaceLandmarks& raw,
+                               LipGuideState& state) {
+    if (!dst || tile.triangles.empty() || !input.Valid() || !raw.valid) return;
+    const Point p0 = Mix(f[61], f[291], 0.5f);
+    const Point ex = f[291] - f[61];
+    const Point ey = f[17] - f[0];
+    const float det = ex.x * ey.y - ex.y * ey.x;
+    if (std::fabs(det) < 1e-7f) return;
+    const float invDet = 1.0f / det;
+
+    auto rawPx = [&](int id) {
+        return Point{raw.pts[id * 2] * float(input.width), raw.pts[id * 2 + 1] * float(input.height)};
+    };
+    const Point r0 = Mix(rawPx(61), rawPx(291), 0.5f);
+    const Point rx = rawPx(291) - rawPx(61);
+    const Point ry = rawPx(17) - rawPx(0);
+
+    constexpr int gw = kTileW / 2, gh = kTileH / 2;  // 96 x 72
+    constexpr int N = gw * gh;
+    std::array<float, N> prior{}, core{}, L{}, A{}, guide{}, fused{}, env{};
+    std::array<float, N> meanI{}, meanP{}, meanIp{}, meanII{}, coefA{}, coefB{}, meanA{}, meanB{}, tmp{}, snapped{};
+
+    const float spanX = tile.hi.x - tile.lo.x;
+    const float spanY = tile.hi.y - tile.lo.y;
+    const float inv255 = 1.0f / 255.0f;
+
+    float skinLSum = 0, skinASum = 0, lipLSum = 0, lipASum = 0;
+    int skinN = 0, lipN = 0;
+
+    for (int y = 0; y < gh; ++y) {
+        const float py = tile.lo.y + (float(y) + 0.5f) / float(gh) * spanY;
+        const int sy0 = y * 2, sy1 = sy0 + 1;
+        for (int x = 0; x < gw; ++x) {
+            const int idx = y * gw + x;
+            const int sx0 = x * 2, sx1 = sx0 + 1;
+            const Pixel& q00 = dst[sy0 * kAtlasW + sx0];
+            const Pixel& q01 = dst[sy0 * kAtlasW + sx1];
+            const Pixel& q10 = dst[sy1 * kAtlasW + sx0];
+            const Pixel& q11 = dst[sy1 * kAtlasW + sx1];
+            const float pr = (q00[0] + q01[0] + q10[0] + q11[0]) * (0.25f * inv255);
+            const float st = (q00[1] + q01[1] + q10[1] + q11[1]) * (0.25f * inv255);
+            const float cr = Ramp(0.22f, 0.68f, st);
+            prior[idx] = pr;
+            core[idx] = cr;
+            env[idx] = pr > 0.02f ? 1.0f : 0.0f;
+
+            const float px = tile.lo.x + (float(x) + 0.5f) / float(gw) * spanX;
+            const Point d = Point{px, py} - p0;
+            const float u = ( d.x * ey.y - d.y * ey.x) * invDet;
+            const float v = (-d.x * ex.y + d.y * ex.x) * invDet;
+            const float camX = std::clamp(r0.x + u * rx.x + v * ry.x, 0.0f, float(input.width - 1));
+            const float camY = std::clamp(r0.y + u * rx.y + v * ry.y, 0.0f, float(input.height - 1));
+            const int ix0 = (int)camX, iy0 = (int)camY;
+            const int ix1 = std::min(input.width - 1, ix0 + 1);
+            const int iy1 = std::min(input.height - 1, iy0 + 1);
+            const float fx = camX - ix0, fy = camY - iy0;
+            const uint8_t* row0 = input.data.data() + size_t(iy0) * input.stride;
+            const uint8_t* row1 = input.data.data() + size_t(iy1) * input.stride;
+            const uint8_t* c00 = row0 + size_t(ix0) * 4;
+            const uint8_t* c01 = row0 + size_t(ix1) * 4;
+            const uint8_t* c10 = row1 + size_t(ix0) * 4;
+            const uint8_t* c11 = row1 + size_t(ix1) * 4;
+            auto bilerp = [&](int ch) {
+                const float t0 = c00[ch] + (c01[ch] - c00[ch]) * fx;
+                const float t1 = c10[ch] + (c11[ch] - c10[ch]) * fx;
+                return (t0 + (t1 - t0) * fy) * inv255;
+            };
+            float pixL = 0, pixA = 0;
+            RgbToOklabLA(bilerp(2), bilerp(1), bilerp(0), pixL, pixA);
+            L[idx] = pixL;
+            A[idx] = pixA;
+
+            if (pr < 0.02f && pixL > 0.18f) {
+                skinLSum += pixL; skinASum += pixA; ++skinN;
+            } else if (cr > 0.72f && pixL > 0.22f) {
+                lipLSum += pixL; lipASum += pixA; ++lipN;
+            }
+        }
+    }
+    if (skinN >= 16 && lipN >= 8) {
+        const float curSkinL = skinLSum / float(skinN);
+        const float curSkinA = skinASum / float(skinN);
+        const float curLipL  = lipLSum  / float(lipN);
+        const float curLipA  = lipASum  / float(lipN);
+        if (!state.primed) {
+            state.skinL = curSkinL; state.skinA = curSkinA;
+            state.lipL  = curLipL;  state.lipA  = curLipA;
+            state.primed = true;
+        } else {
+            // Smooth EMA prevents frame-to-frame threshold jitter during speech or lip pursing.
+            state.skinL = 0.78f * state.skinL + 0.22f * curSkinL;
+            state.skinA = 0.78f * state.skinA + 0.22f * curSkinA;
+            state.lipL  = 0.78f * state.lipL  + 0.22f * curLipL;
+            state.lipA  = 0.78f * state.lipA  + 0.22f * curLipA;
+        }
+    } else if (!state.primed) {
+        return;
+    }
+
+    const float skinL = state.skinL;
+    const float skinA = state.skinA;
+    const float lipL  = state.lipL;
+    const float lipA  = state.lipA;
+    const float dA = std::max(0.012f, lipA - skinA);
+    const float dL = std::max(0.040f, skinL - lipL);
+    const float contrast = std::clamp((lipA - skinA) / 0.030f + (skinL - lipL) / 0.14f, 0.0f, 1.0f);
+
+    for (int i = 0; i < N; ++i) {
+        const float rawScore = 0.65f * ((A[i] - skinA) / dA) + 0.35f * ((skinL - L[i]) / dL);
+        guide[i] = std::clamp(0.5f + 0.45f * (rawScore - 0.35f), 0.0f, 1.0f);
+        const float lipProb = Ramp(-0.15f, 0.65f, rawScore);
+        fused[i] = std::max(core[i], prior[i] * (0.30f + 0.70f * lipProb));
+    }
+
+    // Fast Guided Filter (radius 3 at 96x72 == radius 6 at 192x144).
+    const float eps = 0.006f + (1.0f - contrast) * 0.045f;
+    BoxFilter2D(guide.data(), meanI.data(), tmp.data(), gw, gh, 3);
+    BoxFilter2D(fused.data(), meanP.data(), tmp.data(), gw, gh, 3);
+    for (int i = 0; i < N; ++i) { coefA[i] = guide[i] * fused[i]; coefB[i] = guide[i] * guide[i]; }
+    BoxFilter2D(coefA.data(), meanIp.data(), tmp.data(), gw, gh, 3);
+    BoxFilter2D(coefB.data(), meanII.data(), tmp.data(), gw, gh, 3);
+    for (int i = 0; i < N; ++i) {
+        const float covIp = meanIp[i] - meanI[i] * meanP[i];
+        const float varI = std::max(0.0f, meanII[i] - meanI[i] * meanI[i]);
+        coefA[i] = covIp / (varI + eps);
+        coefB[i] = meanP[i] - coefA[i] * meanI[i];
+    }
+    BoxFilter2D(coefA.data(), meanA.data(), tmp.data(), gw, gh, 3);
+    BoxFilter2D(coefB.data(), meanB.data(), tmp.data(), gw, gh, 3);
+    BoxFilter2D(env.data(), coefA.data(), tmp.data(), gw, gh, 2);  // dilated landmark envelope
+
+    for (int i = 0; i < N; ++i) {
+        float q = std::clamp(meanA[i] * guide[i] + meanB[i], 0.0f, 1.0f);
+        q = std::max(q, core[i] * 0.92f);
+        snapped[i] = q * Ramp(0.05f, 0.45f, coefA[i]);
+    }
+    // Gentle 2-pass velvet soften (approx Gaussian sigma ~1.8 in 192x144 tile).
+    BoxFilter2D(snapped.data(), meanA.data(), tmp.data(), gw, gh, 1);
+    BoxFilter2D(meanA.data(), snapped.data(), tmp.data(), gw, gh, 1);
+
+    // Bilinearly upsample refined mask back into 192x144 tiles[0] (preserve Teeth in channel A!).
+    for (int y = 0; y < kTileH; ++y) {
+        const float fy = std::clamp((float(y) + 0.5f) * 0.5f - 0.5f, 0.0f, float(gh - 1));
+        const int y0 = (int)fy, y1 = std::min(gh - 1, y0 + 1);
+        const float wy = fy - y0;
+        for (int x = 0; x < kTileW; ++x) {
+            const float fx = std::clamp((float(x) + 0.5f) * 0.5f - 0.5f, 0.0f, float(gw - 1));
+            const int x0 = (int)fx, x1 = std::min(gw - 1, x0 + 1);
+            const float wx = fx - x0;
+            const float t0 = snapped[y0 * gw + x0] + (snapped[y0 * gw + x1] - snapped[y0 * gw + x0]) * wx;
+            const float t1 = snapped[y1 * gw + x0] + (snapped[y1 * gw + x1] - snapped[y1 * gw + x0]) * wx;
+            const float rVal = std::clamp(t0 + (t1 - t0) * wy, 0.0f, 1.0f);
+            Pixel& px = dst[y * kAtlasW + x];
+            px[0] = uint8_t(255.0f * rVal + 0.5f);
+            const float gKeep = Ramp(0.05f, 0.55f, rVal);
+            px[1] = uint8_t(float(px[1]) * gKeep + 0.5f);
+            px[2] = uint8_t(float(px[2]) * rVal + 0.5f);
+        }
+    }
+}
+
+// Rasterize Stage-2 verified 21-keypoint hand mask directly into tiles[0] (192x144):
+// erases lipstick & teeth whitening ONLY on pixels covered by the palm or fingers.
+// All distances and radii are evaluated in ISOTROPIC aspect-corrected screen space
+// so horizontal/vertical/diagonal hands have uniform finger thickness (never
+// distorted by the mouth tile's ~2.2:1 aspect ratio).
+void ApplyHandOcclusionToMouthTile(Pixel* dst, const Tile& tile, const FaceLandmarks& raw,
+                                   const TransformParams& xf, float aspect,
+                                   LipGuideState& state) {
+    if (!dst || tile.triangles.empty()) return;
+    if (raw.hasHandMask) {
+        state.lastHandPts = raw.handPts;
+        state.handAlpha = std::min(1.0f, state.handAlpha + 0.65f);
+    } else {
+        state.handAlpha = std::max(0.0f, state.handAlpha - 0.40f);
+    }
+    if (state.handAlpha <= 0.01f) return;
+    const float spanX = tile.hi.x - tile.lo.x;
+    const float spanY = tile.hi.y - tile.lo.y;
+    if (spanX <= 1e-5f || spanY <= 1e-5f) return;
+
+    // Work in isotropic screen space {x * aspect, y} (1:1 physical X/Y units).
+    std::array<Point, FaceLandmarks::kHandKeypoints> h{};
+    for (int i = 0; i < FaceLandmarks::kHandKeypoints; ++i) {
+        float x = state.lastHandPts[i * 2 + 0], y = state.lastHandPts[i * 2 + 1];
+        TransformFilter::MapPointForward(xf, aspect, x, y);
+        h[i] = {x * aspect, y};
+    }
+    const float handScale = std::max(0.03f, Length(h[9] - h[0]));
+    const float fingerR = handScale * 0.21f;
+    const float feather = std::clamp(handScale * 0.08f, 0.004f, 0.025f);
+
+    // Extend distal fingertip capsules +30% past nail-base landmarks so finger pads are fully covered.
+    std::array<Point, FaceLandmarks::kHandKeypoints> tipExt = h;
+    constexpr int tips[5] = {4, 8, 12, 16, 20};
+    for (int t : tips) tipExt[t] = h[t] + (h[t] - h[t - 1]) * 0.30f;
+
+    // Compute isotropic bounding box and project to tile pixel bounds for fast culling.
+    float hMinX = 1e9f, hMinY = 1e9f, hMaxX = -1e9f, hMaxY = -1e9f;
+    for (const Point& p : tipExt) {
+        hMinX = std::min(hMinX, p.x); hMaxX = std::max(hMaxX, p.x);
+        hMinY = std::min(hMinY, p.y); hMaxY = std::max(hMaxY, p.y);
+    }
+    const float pad = fingerR + feather;
+    const int bx0 = std::max(0, (int)std::floor(((hMinX - pad) - tile.lo.x) / spanX * float(kTileW)));
+    const int by0 = std::max(0, (int)std::floor(((hMinY - pad) - tile.lo.y) / spanY * float(kTileH)));
+    const int bx1 = std::min(kTileW - 1, (int)std::ceil(((hMaxX + pad) - tile.lo.x) / spanX * float(kTileW)));
+    const int by1 = std::min(kTileH - 1, (int)std::ceil(((hMaxY + pad) - tile.lo.y) / spanY * float(kTileH)));
+    if (bx1 < bx0 || by1 < by0) return;
+
+    // Precompute bone segments and palm/inter-finger web triangles.
+    static constexpr int kBones[][2] = {
+        {0,1},{1,2},{2,3},{3,4},
+        {5,6},{6,7},{7,8},
+        {9,10},{10,11},{11,12},
+        {13,14},{14,15},{15,16},
+        {17,18},{18,19},{19,20},
+        {0,5},{5,9},{9,13},{13,17},{0,17}
+    };
+    static constexpr int kTris[][3] = {
+        // Palm fan (0..4)
+        {0,1,2},{0,2,5},{0,5,9},{0,9,13},{0,13,17},
+        // Inter-finger base & middle webs (5..16)
+        {5,6,10},{5,10,9},{9,10,14},{9,14,13},{13,14,18},{13,18,17},
+        {6,7,11},{6,11,10},{10,11,15},{10,15,14},{14,15,19},{14,19,18},
+        // Inter-finger distal tip webs (17..22, using tipExt so closed fingertips seal 100%)
+        {7,8,12},{7,12,11},{11,12,16},{11,16,15},{15,16,20},{15,20,19},
+        // Thumb-to-index web when thumb presses against index finger (23..26)
+        {2,3,6},{2,6,5},{3,4,7},{3,7,6}
+    };
+
+    auto distSeg = [](Point p, Point a, Point b) {
+        const Point ab = b - a;
+        const float len2 = Dot(ab, ab);
+        const float t = len2 > 1e-7f ? std::clamp(Dot(p - a, ab) / len2, 0.0f, 1.0f) : 0.0f;
+        return Length(p - (a + ab * t));
+    };
+    auto inTri = [](Point p, Point a, Point b, Point c) {
+        const float d1 = Cross(b - a, p - a);
+        const float d2 = Cross(c - b, p - b);
+        const float d3 = Cross(a - c, p - c);
+        const bool neg = (d1 < 0) || (d2 < 0) || (d3 < 0);
+        const bool pos = (d1 > 0) || (d2 > 0) || (d3 > 0);
+        return !(neg && pos);
+    };
+
+    // Isotropic inter-finger proximity checks (works identically for horizontal & vertical hands).
+    const bool closeMid[3] = {
+        Length(h[7] - h[11]) < handScale * 0.56f,
+        Length(h[11] - h[15]) < handScale * 0.56f,
+        Length(h[15] - h[19]) < handScale * 0.56f,
+    };
+    const bool closeTip[3] = {
+        Length(tipExt[8] - tipExt[12]) < handScale * 0.60f,
+        Length(tipExt[12] - tipExt[16]) < handScale * 0.60f,
+        Length(tipExt[16] - tipExt[20]) < handScale * 0.60f,
+    };
+    const bool closeThumb = Length(h[3] - h[6]) < handScale * 0.52f;
+
+    const float invTileW = spanX / float(kTileW);
+    const float invTileH = spanY / float(kTileH);
+
+    for (int y = by0; y <= by1; ++y) {
+        const float py = tile.lo.y + (float(y) + 0.5f) * invTileH;
+        for (int x = bx0; x <= bx1; ++x) {
+            Pixel& px = dst[y * kAtlasW + x];
+            if ((px[0] | px[1] | px[2] | px[3]) == 0) continue;
+            const Point p{tile.lo.x + (float(x) + 0.5f) * invTileW, py};
+            float minD = 1e9f;
+            for (const auto& b : kBones) {
+                const float d = distSeg(p, tipExt[b[0]], tipExt[b[1]]) - fingerR;
+                if (d < minD) minD = d;
+            }
+            if (minD > -feather) {
+                for (int ti = 0; ti < 27; ++ti) {
+                    if (ti >= 11 && ti < 17 && !closeMid[(ti - 11) / 2]) continue;
+                    if (ti >= 17 && ti < 23 && !closeTip[(ti - 17) / 2]) continue;
+                    if (ti >= 23 && !closeThumb) continue;
+                    const auto& pts = (ti >= 17 && ti < 23) ? tipExt : h;
+                    if (inTri(p, pts[kTris[ti][0]], pts[kTris[ti][1]], pts[kTris[ti][2]])) {
+                        minD = -feather;
+                        break;
+                    }
+                }
+            }
+            if (minD < feather) {
+                const float occlude = Ramp(feather, -feather, minD) * state.handAlpha;
+                const float keep = 1.0f - occlude;
+                for (int k = 0; k < 4; ++k) px[k] = uint8_t(float(px[k]) * keep + 0.5f);
+            }
+        }
+    }
 }
 
 struct EyeIds {

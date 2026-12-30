@@ -34,9 +34,6 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 
 namespace {
 
-// Lipstick shades, index order must match LipstickColor() in beauty_engine.cc.
-const char* const kLipNames[4] = {"豆沙", "珊瑚", "橘粉", "正红"};
-
 constexpr UINT kTrayMessage = WM_APP + 1;
 constexpr UINT kTrayIconId = 1;
 constexpr int kCmdShow = 40001;

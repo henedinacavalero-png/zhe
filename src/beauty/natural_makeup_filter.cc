@@ -14,16 +14,20 @@
 #include <initializer_list>
 #include <vector>
 
+#include "log.h"
+
 const LipShade& GetLipShade(int index) {
+    // 8 curated red & rose-red shades (strictly zero purple, zero orange):
+    // from daily nude bean-red to iconic crimson, brick-red, jujube, and oxblood.
     static const LipShade kShades[kLipShadeCount] = {
-        {"豆沙裸粉", 0.75f, 0.37f, 0.43f},
-        {"烂番茄红", 0.84f, 0.28f, 0.24f},
-        {"蜜桃乌龙", 0.88f, 0.47f, 0.44f},
-        {"丝绒正红", 0.74f, 0.14f, 0.20f},
-        {"焦糖奶茶", 0.74f, 0.44f, 0.36f},
-        {"显白莓果", 0.66f, 0.18f, 0.36f},
-        {"水嫩西柚", 0.92f, 0.44f, 0.38f},
-        {"干枯玫瑰", 0.70f, 0.32f, 0.40f},
+        {"裸感豆沙", 0.72f, 0.42f, 0.42f},
+        {"清透水红", 0.82f, 0.34f, 0.37f},
+        {"玫瑰豆沙", 0.70f, 0.31f, 0.34f},
+        {"草莓正红", 0.82f, 0.24f, 0.29f},
+        {"丝绒正红", 0.76f, 0.15f, 0.20f},
+        {"复古砖红", 0.72f, 0.22f, 0.20f},
+        {"枣泥红棕", 0.60f, 0.20f, 0.19f},
+        {"复古酒红", 0.54f, 0.12f, 0.17f},
     };
     if (index < 0 || index >= kLipShadeCount) return kShades[0];
     return kShades[index];
@@ -90,9 +94,10 @@ constexpr char kMakeupShader[] = R"(
     uniform float aspect;
     uniform vec2 pixelStep;
     uniform vec4 mouthRect, cheekRect, leftRect, rightRect;
-    uniform vec4 lip, blush, shadow, brow;
+    uniform vec4 lip, lipOklab, blush, shadow, brow;
     uniform int lipFinish;
     uniform float teeth, contour, noseFlush, brightEye, brownLiner, inkScale;
+    uniform float mouthVis;
     uniform vec4 eyeL, eyeR;
     uniform float darkCircle, nasolabial;
     uniform vec4 dcL, dcR, nlL, nlR;
@@ -100,6 +105,32 @@ constexpr char kMakeupShader[] = R"(
 
     float lum(vec3 x) { return dot(x, vec3(0.299,0.587,0.114)); }
     vec3 chroma(vec3 x) { return x - vec3(lum(x)); }
+    vec3 rgbToOklab(vec3 c) {
+        vec3 s = clamp(c, 0.0, 1.0);
+        vec3 lin = s * (s * (s * 0.305306011 + 0.682171111) + 0.012522878);
+        vec3 lms = vec3(
+            0.4122214708*lin.r + 0.5363325363*lin.g + 0.0514459929*lin.b,
+            0.2119034982*lin.r + 0.6806995451*lin.g + 0.1073969566*lin.b,
+            0.0883024619*lin.r + 0.2817188376*lin.g + 0.6299787005*lin.b);
+        vec3 cr = pow(max(lms, vec3(0.0)), vec3(0.33333333));
+        return vec3(
+            0.2104542553*cr.x + 0.7936177850*cr.y - 0.0040720468*cr.z,
+            1.9779984951*cr.x - 2.4285922050*cr.y + 0.4505937099*cr.z,
+            0.0259040371*cr.x + 0.7827717662*cr.y - 0.8086757660*cr.z);
+    }
+    vec3 oklabToRgb(vec3 lab) {
+        vec3 cr = vec3(
+            lab.x + 0.3963377774*lab.y + 0.2158037573*lab.z,
+            lab.x - 0.1055613458*lab.y - 0.0638541728*lab.z,
+            lab.x - 0.0894841775*lab.y - 1.2914855480*lab.z);
+        vec3 lms = cr * cr * cr;
+        vec3 lin = clamp(vec3(
+            +4.0767416621*lms.x - 3.3077115913*lms.y + 0.2309699292*lms.z,
+            -1.2684380046*lms.x + 2.6097574011*lms.y - 0.3413193965*lms.z,
+            -0.0041960863*lms.x - 0.7034186147*lms.y + 1.7076147010*lms.z), 0.0, 1.0);
+        vec3 s1 = sqrt(lin), s2 = sqrt(s1), s3 = sqrt(s2);
+        return clamp(0.585122381*s1 + 0.783140355*s2 - 0.368262736*s3, 0.0, 1.0);
+    }
     vec2 localUV(vec4 rect) { return (textureCoordinate1 - rect.xy) * rect.zw; }
     bool inside(vec2 q) {
         // Stay half a texel inside each padded 192x144 tile: interpolating
@@ -191,31 +222,65 @@ constexpr char kMakeupShader[] = R"(
             rgb += vec3(0.24,0.20,0.16) * (m*gate*nasolabial*weight*0.32) * (1.0-rgb*0.40);
         }
 
-        if (lipMask.r > 0.001 && lip.a > 0.001) {
+        float vis = clamp(mouthVis, 0.0, 1.0);
+        float lipCover = lip.a * vis;
+        if (lipMask.r > 0.001 && lipCover > 0.001) {
+            // Perceptual Oklab 3-zone lipstick engine (calibrated to YY reference):
+            // Guided-Filter pixel-snapped lipMask.r handles exact vermilion edges
+            // and 21-pt hand occlusion; Oklab preserves 3D upper/lower shading
+            // without RGB saturation clipping or sticker look.
             float detail = relief(y);
-            float gleam = smoothstep(0.49,0.84,y+detail) * (1.0-smoothstep(0.07,0.24,warmth));
-            float pigment = lipFinish == 2 ? 0.16*lipMask.r + 0.94*lipMask.g : lipMask.r;
-            // Keep natural creases, the dark seam and white catchlights. A
-            // little original lip colour remains even at maximum coverage.
-            float gate = smoothstep(0.055,0.24,y) * (1.0-0.91*gleam);
-            float k = weight * lip.a * gate * min(pigment,1.0);
-            float depth = 0.021 + 0.19*(0.60-lum(lip.rgb)) + 0.045*lipMask.g;
-            float light = min(y,1.0-y) * 2.0;
-            vec3 dye = chroma(lip.rgb)*(0.53+0.39*light+0.13*lipMask.g);
-            float grain = lipFinish == 0 ? 0.17 : 0.34;
-            vec3 tint = rgb + 0.68*(dye-chroma(rgb)) - vec3(y*depth) + vec3(grain*detail);
-            rgb = mix(rgb,clamp(tint,0.0,1.0),k);
-            float reflection = smoothstep(0.28,0.77,y+detail*2.7);
-            float spec = lipFinish == 1 ? 0.09+0.39*reflection : 0.044*reflection;
-            rgb += (1.0-rgb)*vec3(1.0,0.91,0.89)*(spec*lipMask.b*weight*lip.a*gate);
+            vec3 lab = rgbToOklab(rgb);
+            float L = lab.x, A = lab.y, B = lab.z;
+            float chromaMag = length(lab.yz);
+            float toothGuard = smoothstep(0.62, 0.82, L) *
+                               (1.0 - smoothstep(0.018, 0.042, chromaMag)) *
+                               smoothstep(0.55, 0.88, lipMask.g);
+            float cavityGuard = smoothstep(0.08, 0.22, L);
+            float gate = cavityGuard * (1.0 - 0.85 * toothGuard);
+            float coverage = lipFinish == 2 ? (0.16 * lipMask.r + 0.86 * lipMask.g) : lipMask.r;
+            float inner = 0.86 + 0.14 * lipMask.g;
+            // Responsive full-range lipstick curve: soft daily tint at 40-60%,
+            // unmistakable full cosmetic saturation at 90-100%.
+            float alpha = clamp(lipCover * 0.94, 0.0, 0.94) * inner * gate *
+                          min(coverage, 1.0) * weight;
+
+            // 1) Lightness: center on each shade's true cosmetic Oklab lightness (lipOklab.x)
+            //    while preserving 80% of the user's real 3D lip relief (L - 0.53) and
+            //    protecting deep inner-crease shadows so MilkTea stays creamy & Cherry stays deep.
+            float Ltarget = clamp(lipOklab.x + (L - 0.53) * 0.80 +
+                                  detail * (lipFinish == 0 ? 0.20 : 0.14), 0.14, 0.86);
+            float shadowKeep = smoothstep(0.22, 0.44, L);
+            Ltarget = mix(L, Ltarget, shadowKeep);
+
+            // 2) Chroma: 3-zone envelope (natural airy shadow, full true midtone, subtle highlight).
+            float shadowEnv = 0.62 + 0.38 * smoothstep(0.20, 0.42, L);
+            float hiEnv = 1.0 - 0.14 * smoothstep(0.68, 0.90, L);
+            float zoneEnv = shadowEnv * hiEnv;
+            float cBlend = clamp(alpha * 1.08, 0.0, 0.95);
+            float lBlend = clamp(alpha * 0.88, 0.0, 0.86);
+            vec3 outLab = vec3(
+                mix(L, Ltarget, lBlend),
+                mix(A, lipOklab.z * zoneEnv, cBlend),
+                mix(B, lipOklab.w * zoneEnv, cBlend));
+            rgb = oklabToRgb(outLab);
+
+            // 3) Finish sheen: velvet matte stays airbrushed; gloss adds a delicate
+            //    broken catchlight along the lower-lip cushion.
+            float refl = smoothstep(0.45, 0.78, L + detail * 2.2);
+            float spec = lipFinish == 1 ? (0.04 + 0.14 * refl)
+                       : (lipFinish == 0 ? 0.012 * refl : 0.018 * refl);
+            float wet = lipFinish == 1 ? min(lipMask.b, 0.85) : lipMask.b;
+            float gloss = min(spec * wet, lipFinish == 1 ? 0.12 : 0.014) * alpha;
+            rgb += (1.0 - rgb) * vec3(1.0, 0.94, 0.91) * gloss;
         }
-        if (lipMask.a > 0.001 && teeth > 0.001) {
+        if (lipMask.a > 0.001 && teeth > 0.001 && vis > 0.001) {
             float sat = max(src.r,max(src.g,src.b)) - min(src.r,min(src.g,src.b));
             float tooth = smoothstep(0.32,0.58,y) * (1.0-smoothstep(0.18,0.40,sat)) *
                           smoothstep(-0.02,0.08,warmth);
             vec3 bright = mix(rgb, vec3(y*1.06+0.05), 0.55);
             bright.b += 0.045;
-            rgb = mix(rgb,clamp(bright,0.0,1.0),lipMask.a*tooth*teeth*weight*0.72);
+            rgb = mix(rgb,clamp(bright,0.0,1.0),lipMask.a*tooth*teeth*weight*vis*0.72);
         }
 
         if (eyeArea) {
@@ -432,6 +497,157 @@ struct EyeMotion {
     }
 };
 
+// Register the mouth region against the previous frame like EyeMotion does for
+// the lids. The landmark mesh lags a frame behind head motion; this residual
+// offset keeps the lip patch locked to the real pixels instead of sliding and
+// strobing along the lip line.
+struct MouthMotion {
+    static constexpr int cols = 25, rows = 11;
+    std::array<float,cols*rows> patch{};
+    Point centre{}, offset{}, baseline{};
+    float width = 0, exposure = 0, lastOpen = 0;
+    uint64_t seq = 0;
+
+    void Reset() { width = 0; offset = {}; lastOpen = 0; }
+
+    Point Follow(const Frame& frame, const FaceLandmarks& lm) {
+        auto raw = [&](int i) { return Point{lm.pts[2*i]*frame.width, lm.pts[2*i+1]*frame.height}; };
+        const Point a = raw(61), b = raw(291);
+        const Point dir = b-a, head = raw(263)-raw(33);
+        const float w = Length(dir), span = Length(head);
+        const Point c = (a+b)*0.5f;
+        if (!(w >= 18 && w <= frame.width*0.6f && span > 1.1f*w && c.x > w && c.y > w &&
+              c.x+w < frame.width-1 && c.y+w < frame.height-1)) {
+            Reset();
+            return {};
+        }
+        const float openRatio = Length(raw(14) - raw(13)) / std::max(1.0f, w);
+        const bool jawMoved = width > 0 && std::fabs(openRatio - lastOpen) > 0.035f;
+        lastOpen = openRatio;
+        const Point right = dir*(1.0f/w);
+        const Point normal{-right.y,right.x};
+        const float sign = Dot(normal,raw(17)-raw(0)) < 0 ? -1.0f : 1.0f;
+        auto luma = [&](Point p) {
+            const int x = int(p.x), y = int(p.y);
+            const float dx = p.x-x, dy = p.y-y;
+            const uint8_t* row = frame.data.data()+size_t(y)*frame.stride+4*x;
+            auto read = [](const uint8_t* px) { return (px[0]+2*px[1]+px[2])*0.25f; };
+            const float top = read(row)*(1-dx)+read(row+4)*dx;
+            row += frame.stride;
+            return top*(1-dy)+(read(row)*(1-dx)+read(row+4)*dx)*dy;
+        };
+        const bool continuous = width > 0 && lm.seq >= seq && lm.seq-seq <= 3 &&
+            Length(c-centre) < 0.55f*w && Dot(head,baseline) > 0;
+        const float radius = std::min(14.0f,w*0.16f);
+        const float size = continuous ? width*span/Length(baseline) : w;
+        const float step = std::clamp(size,0.90f*w,1.10f*w)*0.052f;
+        const Point dx = head*(step/span), dy{-dx.y,dx.x};
+        auto sample = [&](int x, int y, Point delta) {
+            return luma(c+dx*float(x-cols/2)+dy*float(y-rows/2)+delta);
+        };
+        float light = 0;
+        for (int x = 0; x < cols; ++x)
+            light += sample(x,0,{})+sample(x,rows-1,{});
+        light /= 2*cols;
+        centre = c;
+        seq = lm.seq;
+        if (continuous && !jawMoved) {
+            const float bias = std::clamp(light-exposure,-28.0f,28.0f);
+            auto cost = [&](Point shift) {
+                float err = 0;
+                for (int y = 0; y < rows; ++y) for (int x = 0; x < cols; ++x) {
+                    const float d = sample(x,y,shift)-patch[y*cols+x]-bias;
+                    err += std::min(d*d,625.0f);
+                }
+                return err/(cols*rows);
+            };
+            Point best{};
+            float score = cost(best);
+            offset = offset*std::min(1.0f,radius/std::max(0.001f,Length(offset)));
+            const float prior = cost(offset);
+            if (prior < score) { best = offset; score = prior; }
+            for (float s = radius*0.5f; s >= 0.10f && score > 0.01f; s *= 0.5f) {
+                const Point origin = best;
+                for (int i = -1; i <= 1; ++i) for (int j = -1; j <= 1; ++j) {
+                    if (!i && !j) continue;
+                    const Point test = origin+Point{i*s,j*s};
+                    if (Dot(test,test) > radius*radius) continue;
+                    const float error = cost(test);
+                    if (error < score) { score = error; best = test; }
+                }
+            }
+            if (score < 105.0f && std::fabs(size-w) < 0.17f*w) {
+                const float trust = Ramp(105,22,score);
+                offset = Mix(offset,best,0.24f+0.76f*trust);
+                return {Dot(offset,right)/w,sign*Dot(offset,normal)/w};
+            }
+        }
+        exposure = light;
+        baseline = head;
+        width = step/0.052f;
+        offset = continuous ? offset*0.45f : Point{};
+        for (int y = 0; y < rows; ++y) for (int x = 0; x < cols; ++x)
+            patch[y*cols+x] = sample(x,y,offset);
+        return {Dot(offset,right)/w,sign*Dot(offset,normal)/w};
+    }
+};
+
+// Smooth out-of-frame mouth guard. Hand occlusion is applied per-pixel inside
+// tiles[0] by ApplyHandOcclusionToMouthTile() from Stage-2 21-pt hand landmarks,
+// so there is never a binary whole-mouth flicker.
+struct MouthOcclusionTracker {
+    float visibility = 1.0f;
+    uint64_t lastSeq = 0;
+
+    void Reset() { *this = {}; visibility = 1.0f; }
+
+    static bool MouthInsideFrame(const FaceLandmarks& raw) {
+        if (!raw.valid) return false;
+        static constexpr int ids[] = {61, 291, 13, 14, 0, 17};
+        for (int id : ids) {
+            const float x = raw.pts[id * 2], y = raw.pts[id * 2 + 1];
+            if (!(x > 0.0f && x < 1.0f && y > 0.0f && y < 1.0f)) return false;
+        }
+        const float dx = raw.pts[291 * 2] - raw.pts[61 * 2];
+        const float dy = raw.pts[291 * 2 + 1] - raw.pts[61 * 2 + 1];
+        return dx * dx + dy * dy > 0.002f * 0.002f;
+    }
+
+    float Evaluate(const FaceLandmarks& raw, bool active) {
+        if (!active) return visibility;
+        if (raw.seq == lastSeq) return visibility;
+        lastSeq = raw.seq;
+        const bool ok = MouthInsideFrame(raw);
+        if (!ok) {
+            visibility = std::max(0.0f, visibility - 0.35f);
+        } else if (visibility < 1.0f) {
+            visibility = std::min(1.0f, visibility + 0.35f);
+        }
+        return visibility;
+    }
+};
+
+struct LipOklabSpec {
+    float targetL, reserved, targetA, targetB;
+};
+
+LipOklabSpec GetLipOklab(int index) {
+    // 8 distinct red / rose-red / brick-red / oxblood shades strictly inside
+    // Oklab hue [15deg, 24deg] — zero purple cast, zero orange cast.
+    static constexpr LipOklabSpec kSpecs[kLipShadeCount] = {
+        {0.555f, 0.0f, 0.105f, 0.032f},  // 0 裸感豆沙 (daily soft bean-red)
+        {0.550f, 0.0f, 0.142f, 0.044f},  // 1 清透水红 (fresh water-red)
+        {0.505f, 0.0f, 0.132f, 0.036f},  // 2 玫瑰豆沙 (warm rose-red, zero purple)
+        {0.515f, 0.0f, 0.162f, 0.052f},  // 3 草莓正红 (lively strawberry red)
+        {0.470f, 0.0f, 0.180f, 0.058f},  // 4 丝绒正红 (iconic Dior #999 crimson)
+        {0.475f, 0.0f, 0.155f, 0.068f},  // 5 复古砖红 (warm brick-red, zero orange)
+        {0.430f, 0.0f, 0.138f, 0.056f},  // 6 枣泥红棕 (rich jujube red-brown)
+        {0.385f, 0.0f, 0.146f, 0.042f},  // 7 复古酒红 (deep oxblood wine-red, zero purple)
+    };
+    if (index < 0 || index >= kLipShadeCount) return kSpecs[0];
+    return kSpecs[index];
+}
+
 }  // namespace
 
 struct NaturalMakeupFilter::Materials {
@@ -442,11 +658,22 @@ struct NaturalMakeupFilter::Materials {
     bool useTexture = false;
     bool pendingSubUpload = false;
     EyeMotion motion[2];
+    MouthMotion mouthMotion;
+    MouthOcclusionTracker mouth;
+    LipGuideState lipGuide;
 
     bool Prepare(const Face& f, const NaturalMakeupParams& p, float& open,
-                 const Frame& input, const FaceLandmarks& raw) {
+                 const Frame& input, const FaceLandmarks& raw,
+                 const TransformParams& xf, float aspect) {
         for (Tile& t : tiles) t.Clear();
-        if (p.lipstick > 0.001f || p.whitenTeeth > 0.001f) open = BuildMouth(tiles[0],f,p);
+        if (p.lipstick > 0.001f || p.whitenTeeth > 0.001f) {
+            Point offset{};
+            if (raw.valid && raw.yawFactor > 0.65f) offset = mouthMotion.Follow(input,raw);
+            else mouthMotion.Reset();
+            open = BuildMouth(tiles[0],f,p,offset);
+        } else {
+            mouthMotion.Reset();
+        }
         if (p.blusher > 0.001f || p.contour > 0.001f) BuildCheeks(tiles[1],f,p);
         for (int i = 0; i < 2; ++i) {
             Point offset{};
@@ -463,6 +690,12 @@ struct NaturalMakeupFilter::Materials {
         for (int i = 0; i < 4; ++i) {
             const int offset = (i%2)*kTileW + (i/2)*kTileH*kAtlasW;
             tiles[i].Bake(useTexture ? pixels.data()+offset : nullptr, i>=2, maps);
+        }
+        if (useTexture && !tiles[0].triangles.empty()) {
+            if (p.lipstick > 0.001f) {
+                RefineMouthTileWithCamera(pixels.data(), tiles[0], f, input, raw, lipGuide);
+            }
+            ApplyHandOcclusionToMouthTile(pixels.data(), tiles[0], raw, xf, aspect, lipGuide);
         }
         if (!useTexture) return true;
         static_assert(sizeof(Pixel) == 4, "RGBA upload must be packed");
@@ -517,7 +750,14 @@ void NaturalMakeupFilter::RenderMaterialInput() {
 
 void NaturalMakeupFilter::SetImageSize(int width, int height) {
     if (width > 0 && height > 0) {
-        if (width != width_ || height != height_) ResetEyeMotion();
+        if (width != width_ || height != height_) {
+            ResetEyeMotion();
+            if (materials_) {
+                materials_->mouthMotion.Reset();
+                materials_->mouth.Reset();
+                materials_->lipGuide.Reset();
+            }
+        }
         width_ = width;
         height_ = height;
     }
@@ -529,6 +769,11 @@ void NaturalMakeupFilter::ResetEyeMotion() {
         materials_->motion[i].Reset();
         materials_->tiles[2+i].ResetBlink();
     }
+    // Mouth motion and occlusion are NOT eye motion: this runs every frame
+    // whenever eye makeup is off, and resetting them here would wipe the
+    // lip-lock registration and the hide/reveal debounce, making the lipstick
+    // flicker on head motion and on any single missed palm frame. They are
+    // reset by Prepare when lipstick turns off and by SetImageSize.
 }
 
 void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams& xf,
@@ -553,8 +798,14 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
             }
             face[i] = {x*aspect,y};
         }
-        if (on) on = materials_->Prepare(face,p,open,input,raw);
+        if (on) on = materials_->Prepare(face,p,open,input,raw,xf,aspect);
     }
+    const bool mouthOn = on && (p.lipstick > 0.001f || p.whitenTeeth > 0.001f);
+    if (!bypass && !mouthOn) {
+        materials_->mouth.Reset();
+        materials_->lipGuide.Reset();
+    }
+    const float mouthVis = materials_->mouth.Evaluate(raw, mouthOn && !bypass);
     // Split preview renders a second bypass pass for the same camera frame.
     if (!bypass && (!on || p.eyeMakeup <= 0.001f)) ResetEyeMotion();
     if (!on && !wasActive_) return;
@@ -588,11 +839,14 @@ void NaturalMakeupFilter::Update(const FaceLandmarks& lm, const TransformParams&
         };
         const int style = p.blushStyle >= 0 && p.blushStyle < kBlushStyleCount ? p.blushStyle : 0;
         pigment("lip",GetLipShade(p.lipShade),p.lipstick);
+        const LipOklabSpec lo = GetLipOklab(p.lipShade);
+        prog->SetUniformValue("lipOklab", lo.targetL, lo.reserved, lo.targetA, lo.targetB);
         pigment("blush",blushes[style],p.blusher);
         pigment("brow",GetBrowColor(p.browColor),p.eyebrow);
         // Coverage already carries the staged strength of every eye layer.
         pigment("shadow",GetEyeStyle(p.eyeStyle),p.eyeMakeup > 0.001f ? 1.0f : 0.0f);
         prog->SetUniformValue("lipFinish",p.lipFinish);
+        prog->SetUniformValue("mouthVis",mouthVis);
         prog->SetUniformValue("teeth",p.whitenTeeth*open);
         prog->SetUniformValue("contour",p.contour);
         prog->SetUniformValue("noseFlush",style == 1 ? 1.0f : 0.0f);

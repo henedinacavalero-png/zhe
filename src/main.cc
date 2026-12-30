@@ -2779,6 +2779,18 @@ int RunBeautyProbe(const std::string& root) {
                        rvmPm.height, rst.avgMs, rst.avgFgRatio * 100.0, rvmOk ? "OK" : "FAIL");
                 segModelOk = segModelOk && rvmOk;
             }
+            if (seg.HasRvm50DmlModel()) {
+                seg.SetEngine(MatteEngine::Rvm50DmlBal);
+                seg.Submit(in.data.data(), in.width, in.height, in.stride, 3, idXf);
+                seg.WaitIdle();
+                const PortraitMask dmlPm = seg.Latest();
+                const auto dst = seg.TakeStats();
+                const bool dmlOk = dmlPm.valid && dmlPm.width == 448 && dmlPm.height == 252 &&
+                                   dst.frames >= 1;
+                printf("ai seg RVM50 DML : %dx%d avg=%.2fms fg=%.1f%% -> %s\n", dmlPm.width,
+                       dmlPm.height, dst.avgMs, dst.avgFgRatio * 100.0, dmlOk ? "OK" : "FAIL");
+                segModelOk = segModelOk && dmlOk;
+            }
             seg.Shutdown();
         } else {
             printf("ai seg model     : FAIL (%s)\n", serr.c_str());
@@ -3402,7 +3414,7 @@ static bool ProbeAlignedPortrait(const std::string& scene, const Frame& sample,
             if (soakSeconds && begin && now >= switchAt) {
                 const int preferences[] = {2,3,1};
                 if (switchPending) return false;
-                performance.Configure(true,preferences[requestedSwitches++ % 3],true,false);
+                performance.Configure(true,preferences[requestedSwitches++ % 3],seg.HasRvmModel(),false,seg.HasRvm50DmlModel());
                 switchPending = true;
                 switchAt = now + 5000;
             }
@@ -3519,10 +3531,17 @@ int RunMatteImageProbe(const std::string& root, const std::string& imagePath,
                     (size_t)w * 4);
     }
     if (soakSeconds) {
-        if (!seg.HasRvmModel()) return 4;
-        seg.PreloadRvm();
-        seg.WaitIdle();
-        seg.SetEngine(MatteEngine::RvmHairHd);
+        if (seg.HasRvm50DmlModel()) {
+            seg.PreloadRvm50Dml(MatteEngine::Rvm50DmlBal);
+            seg.WaitIdle();
+            seg.SetEngine(MatteEngine::Rvm50DmlBal);
+        } else if (seg.HasRvmModel()) {
+            seg.PreloadRvm();
+            seg.WaitIdle();
+            seg.SetEngine(MatteEngine::RvmHairHd);
+        } else {
+            return 4;
+        }
         const bool ok = ProbeAlignedPortrait(scene, f, seg, engine, 0, soakSeconds);
         engine.Shutdown();
         seg.Shutdown();
@@ -3611,11 +3630,46 @@ int RunMatteImageProbe(const std::string& root, const std::string& imagePath,
         printf("[matte-probe] RVM Balanced %dx%d  balAvg=%.2fms  fg=%.1f%% -> %s\n", balPm.width,
                balPm.height, bst.avgMs, bst.avgFgRatio * 100.0, okBal ? "OK" : "FAIL");
     }
-    printf("[matte-probe] RESULT -> %s\n", (ok1 && ok2 && ok3 && okRvm) ? "PASS" : "FAIL");
+    bool okDml = true;
+    if (seg.HasRvm50DmlModel()) {
+        seg.SetEngine(MatteEngine::Rvm50DmlBal);
+        for (int i = 30; i <= 35; ++i) {
+            seg.Submit(f.data.data(), f.width, f.height, f.stride, (uint64_t)i, tp);
+            seg.WaitIdle();
+        }
+        const PortraitMask dBalPm = seg.Latest();
+        const auto dbst = seg.TakeStats();
+        PreparePortraitMaskForRender(dBalPm, tp, maskH, warped);
+        engine.SetPortraitMask(warped);
+        p.chromaBgMode = 0;
+        p.chromaSolidIndex = 4;
+        bool d1 = warped.valid && dBalPm.engine == MatteEngine::Rvm50DmlBal &&
+                  dBalPm.width == 448 && dBalPm.height == 252 && engine.Process(f, p);
+        if (d1) d1 = SaveSnapshotBmp((root + "\\logs\\matte_rvm50_bal_solid.bmp").c_str(), engine.Output(), w, h);
+        printf("[matte-probe] RVM50 DML Bal %dx%d  dmlBalAvg=%.2fms  fg=%.1f%% -> %s\n",
+               dBalPm.width, dBalPm.height, dbst.avgMs, dbst.avgFgRatio * 100.0, d1 ? "OK" : "FAIL");
+
+        seg.SetEngine(MatteEngine::Rvm50DmlHd);
+        for (int i = 40; i <= 45; ++i) {
+            seg.Submit(f.data.data(), f.width, f.height, f.stride, (uint64_t)i, tp);
+            seg.WaitIdle();
+        }
+        const PortraitMask dHdPm = seg.Latest();
+        const auto dhst = seg.TakeStats();
+        PreparePortraitMaskForRender(dHdPm, tp, maskH, warped);
+        engine.SetPortraitMask(warped);
+        bool d2 = warped.valid && dHdPm.engine == MatteEngine::Rvm50DmlHd &&
+                  dHdPm.width == 448 && dHdPm.height == 252 && engine.Process(f, p);
+        if (d2) d2 = SaveSnapshotBmp((root + "\\logs\\matte_rvm50_hd_solid.bmp").c_str(), engine.Output(), w, h);
+        printf("[matte-probe] RVM50 DML HD  %dx%d  dmlHdAvg=%.2fms  fg=%.1f%% -> %s\n",
+               dHdPm.width, dHdPm.height, dhst.avgMs, dhst.avgFgRatio * 100.0, d2 ? "OK" : "FAIL");
+        okDml = d1 && d2;
+    }
+    printf("[matte-probe] RESULT -> %s\n", (ok1 && ok2 && ok3 && okRvm && okDml) ? "PASS" : "FAIL");
     fflush(stdout);
     engine.Shutdown();
     seg.Shutdown();
-    return (ok1 && ok2 && ok3 && okRvm) ? 0 : 4;
+    return (ok1 && ok2 && ok3 && okRvm && okDml) ? 0 : 4;
 }
 
 // ------------------------------------------------------------------
@@ -5577,7 +5631,13 @@ int main(int argc, char** argv) {
                         });
                     }
                     if (warm && !preloadIssued && segState.load() == 2 && ctrl.aiMatteQuality != 3) {
-                        personSegmenter.PreloadRvm();
+                        if (personSegmenter.HasRvm50DmlModel()) {
+                            personSegmenter.PreloadRvm50Dml(
+                                ctrl.aiMatteQuality == 2 ? MatteEngine::Rvm50DmlBal
+                                                         : MatteEngine::Rvm50DmlHd);
+                        } else {
+                            personSegmenter.PreloadRvm();
+                        }
                         preloadIssued = true;
                     }
                 }
@@ -5672,8 +5732,9 @@ int main(int argc, char** argv) {
                 }
                 const int ss = segState.load();
                 const bool rvmAvail = (ss == 2) && personSegmenter.HasRvmModel();
+                const bool dml50Avail = (ss == 2) && personSegmenter.HasRvm50DmlModel();
                 if (ss == 2) initRetries = 0;
-                performance.Configure(ai, ctrl.aiMatteQuality, rvmAvail, ctrl.fluentMode);
+                performance.Configure(ai, ctrl.aiMatteQuality, rvmAvail, ctrl.fluentMode, dml50Avail);
                 const bool segReady = needSeg && ss == 2;
                 const bool protectThrottled = protect && segReady && performance.Fluent();
                 // A quality transition applies to the next submission, not to an
@@ -5743,6 +5804,9 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (faceReady) {
+                    const bool needMouthOcclusion = !bp0.bypass && !bp0.muteMakeup &&
+                        (bp0.lipstick > 0.01f || bp0.whitenTeeth > 0.01f);
+                    faceTracker.SetHandOcclusionEnabled(needMouthOcclusion);
                     faceTracker.Submit(work.data.data(), work.width, work.height, work.stride,
                                        workSeq, workMs);
                 }

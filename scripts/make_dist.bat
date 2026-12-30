@@ -45,6 +45,8 @@ rem ONNX Runtime DLL + the two face models are REQUIRED (delay-loaded, so a
 rem missing file only shows up as "no face tracking" at run time, never as a
 rem load error - easy to ship broken).
 copy /y "%APP%\onnxruntime.dll" "%DIST%\onnxruntime.dll" >nul || goto :failcopy
+copy /y "%APP%\DirectML.dll" "%DIST%\DirectML.dll" >nul || goto :failcopy
+copy /y "%APP%\onnxruntime_providers_shared.dll" "%DIST%\onnxruntime_providers_shared.dll" >nul || goto :failcopy
 if not exist "%DIST%\models" md "%DIST%\models"
 rem Copy the two models by name, never by wildcard: a stale *.hf.bak of the
 rem broken HF weight (4.9 MB) used to get swept in and shipped.
@@ -52,6 +54,10 @@ copy /y "%APP%\models\face_detection_yunet_2023mar.onnx"     "%DIST%\models\" >n
 copy /y "%APP%\models\face_landmark_468.onnx"               "%DIST%\models\" >nul || goto :failcopy
 copy /y "%APP%\models\selfie_segmentation_landscape.onnx"   "%DIST%\models\" >nul || goto :failcopy
 copy /y "%APP%\models\rvm_mobilenetv3_fp32.onnx"            "%DIST%\models\" >nul || goto :failcopy
+copy /y "%APP%\models\rvm_resnet50_fp16.onnx"               "%DIST%\models\" >nul || goto :failcopy
+copy /y "%APP%\models\palm_detection_mediapipe_2023feb.onnx" "%DIST%\models\" >nul || goto :failcopy
+copy /y "%APP%\models\handpose_estimation_mediapipe_2023feb.onnx" "%DIST%\models\" >nul || goto :failcopy
+copy /y "%APP%\models\palm_detection_NOTICE.txt"             "%DIST%\models\" >nul || goto :failcopy
 for %%F in (skin_retouch_160.onnx ModelScope-NOTICE.txt Apache-2.0.txt) do (
     copy /y "%APP%\models\%%F" "%DIST%\models\" >nul || goto :failcopy
 )

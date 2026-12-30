@@ -138,6 +138,12 @@ add_custom_command(TARGET beauty_vcam POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
           "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/bin/onnxruntime.dll"
           "$<TARGET_FILE_DIR:beauty_vcam>/onnxruntime.dll"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/bin/DirectML.dll"
+          "$<TARGET_FILE_DIR:beauty_vcam>/DirectML.dll"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          "${CMAKE_SOURCE_DIR}/third_party/onnxruntime/bin/onnxruntime_providers_shared.dll"
+          "$<TARGET_FILE_DIR:beauty_vcam>/onnxruntime_providers_shared.dll"
   COMMAND ${CMAKE_COMMAND} -E copy_directory
           "${CMAKE_SOURCE_DIR}/models" "$<TARGET_FILE_DIR:beauty_vcam>/models"
   COMMAND ${CMAKE_COMMAND} -E copy_directory

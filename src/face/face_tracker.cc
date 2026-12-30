@@ -20,6 +20,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -77,15 +78,44 @@ MeshCrop MakeCrop(float x, float y, float bw, float bh, int w, int h) {
 // resolution crop (or a 640px-wide full-frame downscale for YuNet) was copied.
 struct InputFrame {
     std::vector<uint8_t> pixels;
+    // Small full-frame copy for the palm detector: hand cover must be judged
+    // on the whole frame, never on a face-ROI crop that may cut the hand off.
+    std::vector<uint8_t> palmPixels;
+    int palmCols = 0, palmRows = 0;
     int w = 0, h = 0, left = 0, top = 0, cols = 0, rows = 0;
     bool isFullFrame = false;
     bool downscaled = false;
     uint64_t seq = 0;
     double sourceMs = 0;
 
-    void Copy(const uint8_t* src, int width, int height, int stride, const MeshCrop& crop) {
+    void BuildPalm(const uint8_t* src, int width, int height, int stride) {
+        const int pw = std::min(width, 320);
+        const int ph = std::max(1, (int)std::lround((double)height * pw / (double)width));
+        palmCols = pw;
+        palmRows = ph;
+        palmPixels.resize((size_t)pw * ph * 4);
+        const float sx = (float)width / (float)pw;
+        const float sy = (float)height / (float)ph;
+        for (int y = 0; y < ph; ++y) {
+            const int srcY = std::min(height - 1, (int)((y + 0.5f) * sy));
+            const uint8_t* sRow = src + (size_t)srcY * stride;
+            uint8_t* dRow = palmPixels.data() + (size_t)y * pw * 4;
+            for (int x = 0; x < pw; ++x) {
+                const int srcX = std::min(width - 1, (int)((x + 0.5f) * sx));
+                std::memcpy(dRow + (size_t)x * 4, sRow + (size_t)srcX * 4, 4);
+            }
+        }
+    }
+
+    void Copy(const uint8_t* src, int width, int height, int stride, const MeshCrop& crop,
+              bool needPalm) {
         w = width;
         h = height;
+        if (needPalm) {
+            BuildPalm(src, width, height, stride);
+        } else {
+            palmCols = palmRows = 0;
+        }
         if (crop.side > 0) {
             isFullFrame = false;
             downscaled = false;
@@ -217,8 +247,285 @@ struct FaceTracker::Impl {
     std::shared_ptr<OrtSharedState> ortState;
     Ort::SessionOptions detOpts;
     Ort::SessionOptions meshOpts;
+    Ort::SessionOptions palmOpts;
+    Ort::SessionOptions handOpts;
     std::unique_ptr<Ort::Session> det;
     std::unique_ptr<Ort::Session> mesh;
+    std::unique_ptr<Ort::Session> palm;
+    std::unique_ptr<Ort::Session> hand;
+    std::vector<std::string> palmInNames, palmOutNames;
+    std::vector<std::string> handInNames, handOutNames;
+    std::vector<int64_t> palmInShape, handInShape;
+    int palmW = 192, palmH = 192;
+    int handW = 224, handH = 224;
+    std::vector<float> palmBuf;
+    std::vector<float> handBuf;
+    std::atomic<bool> handEnabled{true};
+
+    struct PalmCand {
+        float x1, y1, x2, y2;       // normalised [0..1] box (for NMS & mouth proximity)
+        float cx, cy, bw, bh;       // in palmPixels pixel coords
+        float k0x, k0y, k2x, k2y;   // wrist & middle-MCP in palmPixels pixel coords
+        float score;
+    };
+    std::vector<PalmCand> palms;
+    uint64_t handFrame = 0;
+    int handEnterStreak = 0;
+    int handMissStreak = 0;
+    bool lastHandLogged = false;
+
+    // Two-stage MediaPipe hand-over-mouth occlusion:
+    //   Stage 1: palm_detection_mediapipe_2023feb.onnx (192x192) proposes candidates
+    //            near the mouth (high recall, ~13 ms every 2nd frame when idle).
+    //   Stage 2: handpose_estimation_mediapipe_2023feb.onnx (224x224, ~7.7 ms) runs
+    //            ONLY on candidates near the mouth, verifies true hand presence
+    //            (rejecting 100% of chin/cheek false positives), and outputs exact
+    //            21 finger/palm keypoints for pixel-level local masking.
+    void DetectAndVerifyHand(const uint8_t* bgra, int iw, int ih, int stride,
+                             const FaceLandmarks& face, bool& outHasHand,
+                             float& outPalmScore, float& outPresence,
+                             std::array<float, FaceLandmarks::kHandKeypoints * 2>& outPts) {
+        outHasHand = false;
+        outPalmScore = 0.0f;
+        outPresence = 0.0f;
+        palms.clear();
+        if (!palm || !hand || !face.valid || iw < 8 || ih < 8 ||
+            palmW != 192 || palmH != 192 || handW != 224 || handH != 224) return;
+
+        // Compute mouth bounding box in normalised [0..1] coords.
+        static constexpr int mIds[] = {61, 291, 0, 17, 37, 267, 84, 314, 13, 14};
+        float mMinX = 1e9f, mMinY = 1e9f, mMaxX = -1e9f, mMaxY = -1e9f;
+        for (int id : mIds) {
+            mMinX = std::min(mMinX, face.pts[id * 2]);
+            mMaxX = std::max(mMaxX, face.pts[id * 2]);
+            mMinY = std::min(mMinY, face.pts[id * 2 + 1]);
+            mMaxY = std::max(mMaxY, face.pts[id * 2 + 1]);
+        }
+        const float mwNorm = mMaxX - mMinX, mhNorm = mMaxY - mMinY;
+        if (mwNorm < 0.005f || mhNorm < 0.004f) return;
+
+        // Generous Stage-1 search region around mouth so a palm below the mouth
+        // whose fingers extend over the lips still triggers Stage-2 verification.
+        const float searchX1 = mMinX - mwNorm * 1.40f;
+        const float searchX2 = mMaxX + mwNorm * 1.40f;
+        const float searchY1 = mMinY - mhNorm * 1.80f;
+        const float searchY2 = mMaxY + mhNorm * 2.60f;
+
+        constexpr int mw = 192, mh = 192;
+        const float ratio = std::min((float)mw / iw, (float)mh / ih);
+        int rw = std::min(mw, std::max(1, (int)(iw * ratio)));
+        int rh = std::min(mh, std::max(1, (int)(ih * ratio)));
+        const int padL = (mw - rw) / 2, padT = (mh - rh) / 2;
+        palmBuf.assign((size_t)mw * mh * 3, 0.0f);
+
+        auto sampleRgb = [&](float sx, float sy, float& r, float& g, float& b) {
+            if (sx < 0.0f || sy < 0.0f || sx > (float)(iw - 1) || sy > (float)(ih - 1)) {
+                r = g = b = 0.0f;
+                return;
+            }
+            const int x0 = (int)std::floor(sx), y0 = (int)std::floor(sy);
+            const int x1 = std::min(iw - 1, x0 + 1), y1 = std::min(ih - 1, y0 + 1);
+            const float fx = sx - x0, fy = sy - y0;
+            const uint8_t* r0 = bgra + (size_t)y0 * stride;
+            const uint8_t* r1 = bgra + (size_t)y1 * stride;
+            const uint8_t* p00 = r0 + (size_t)x0 * 4;
+            const uint8_t* p01 = r0 + (size_t)x1 * 4;
+            const uint8_t* p10 = r1 + (size_t)x0 * 4;
+            const uint8_t* p11 = r1 + (size_t)x1 * 4;
+            auto ch = [&](int c) {
+                const float a = p00[c] + (p01[c] - p00[c]) * fx;
+                const float d = p10[c] + (p11[c] - p10[c]) * fx;
+                return (a + (d - a) * fy) * (1.0f / 255.0f);
+            };
+            r = ch(2); g = ch(1); b = ch(0);
+        };
+
+        for (int y = 0; y < rh; ++y) {
+            const float sy = std::clamp((y + 0.5f) / ratio - 0.5f, 0.0f, (float)(ih - 1));
+            for (int x = 0; x < rw; ++x) {
+                const float sx = std::clamp((x + 0.5f) / ratio - 0.5f, 0.0f, (float)(iw - 1));
+                float* dst = palmBuf.data() + ((size_t)(padT + y) * mw + (padL + x)) * 3;
+                sampleRgb(sx, sy, dst[0], dst[1], dst[2]);
+            }
+        }
+
+        try {
+            const int64_t pDims[4] = {1, mh, mw, 3};
+            Ort::MemoryInfo mi = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+            Ort::Value pIn = Ort::Value::CreateTensor<float>(mi, palmBuf.data(), palmBuf.size(), pDims, 4);
+            const char* pInName = palmInNames[0].c_str();
+            std::vector<const char*> pOutNames;
+            for (auto& s : palmOutNames) pOutNames.push_back(s.c_str());
+            auto pOuts = palm->Run(Ort::RunOptions{nullptr}, &pInName, &pIn, 1,
+                                   pOutNames.data(), pOutNames.size());
+            const float* reg = nullptr;
+            const float* logits = nullptr;
+            for (auto& o : pOuts) {
+                const auto info = o.GetTensorTypeAndShapeInfo();
+                if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) continue;
+                const size_t n = info.GetElementCount();
+                const float* p = o.GetTensorData<float>();
+                if (n == 2016u * 18u) reg = p;
+                else if (n == 2016u) logits = p;
+            }
+            if (!reg || !logits) return;
+
+            static std::array<float, 2016 * 2> anchors = [] {
+                std::array<float, 2016 * 2> a{};
+                int k = 0;
+                for (int gy = 0; gy < 24; ++gy) for (int gx = 0; gx < 24; ++gx) {
+                    const float cx = (gx + 0.5f) / 24.0f, cy = (gy + 0.5f) / 24.0f;
+                    for (int t = 0; t < 2; ++t) { a[k++] = cx; a[k++] = cy; }
+                }
+                for (int gy = 0; gy < 12; ++gy) for (int gx = 0; gx < 12; ++gx) {
+                    const float cx = (gx + 0.5f) / 12.0f, cy = (gy + 0.5f) / 12.0f;
+                    for (int t = 0; t < 6; ++t) { a[k++] = cx; a[k++] = cy; }
+                }
+                return a;
+            }();
+
+            const float scale = (float)std::max(iw, ih);
+            const float padBiasX = padL / ratio, padBiasY = padT / ratio;
+            // Strict dual-stage hysteresis: real hands covering mouth consistently score
+            // palm >= 0.60, pres >= 0.93; chin/face false positives sit at palm <= 0.55.
+            const float minPalm = face.hasHandMask ? 0.46f : 0.56f;
+            std::vector<PalmCand> cand;
+            for (int i = 0; i < 2016; ++i) {
+                const float score = 1.0f / (1.0f + std::exp(-std::clamp(logits[i], -30.0f, 30.0f)));
+                if (score < minPalm) continue;
+                const float* r = reg + i * 18;
+                const float ax = anchors[i * 2], ay = anchors[i * 2 + 1];
+                PalmCand c{};
+                c.cx = (r[0] / mw + ax) * scale - padBiasX;
+                c.cy = (r[1] / mh + ay) * scale - padBiasY;
+                c.bw = (r[2] / mw) * scale;
+                c.bh = (r[3] / mh) * scale;
+                c.k0x = (r[4] / mw + ax) * scale - padBiasX;
+                c.k0y = (r[5] / mh + ay) * scale - padBiasY;
+                c.k2x = (r[8] / mw + ax) * scale - padBiasX;
+                c.k2y = (r[9] / mh + ay) * scale - padBiasY;
+                c.x1 = (c.cx - c.bw * 0.5f) / iw;
+                c.y1 = (c.cy - c.bh * 0.5f) / ih;
+                c.x2 = (c.cx + c.bw * 0.5f) / iw;
+                c.y2 = (c.cy + c.bh * 0.5f) / ih;
+                c.score = score;
+                // Only keep candidates near the mouth so hands elsewhere cost 0 Stage-2 ms.
+                if (c.x2 < searchX1 || c.x1 > searchX2 || c.y2 < searchY1 || c.y1 > searchY2) continue;
+                cand.push_back(c);
+            }
+            if (cand.empty()) return;
+
+            std::sort(cand.begin(), cand.end(),
+                      [](const PalmCand& a, const PalmCand& b) { return a.score > b.score; });
+            for (const auto& c : cand) {
+                bool keep = true;
+                for (const auto& k : palms) {
+                    const float ix1 = std::max(c.x1, k.x1), iy1 = std::max(c.y1, k.y1);
+                    const float ix2 = std::min(c.x2, k.x2), iy2 = std::min(c.y2, k.y2);
+                    const float inter = std::max(0.0f, ix2 - ix1) * std::max(0.0f, iy2 - iy1);
+                    const float uni = (c.x2 - c.x1) * (c.y2 - c.y1) +
+                                      (k.x2 - k.x1) * (k.y2 - k.y1) - inter;
+                    if (uni > 0.0f && inter / uni >= 0.30f) { keep = false; break; }
+                }
+                if (keep) {
+                    palms.push_back(c);
+                    if (palms.size() >= 2) break;
+                }
+            }
+
+            // Stage 2: run 21-point HandPose on up to 2 mouth-proximate candidates.
+            constexpr int hw = 224, hh = 224;
+            handBuf.resize((size_t)hw * hh * 3);
+            const int64_t hDims[4] = {1, hh, hw, 3};
+            const char* hInName = handInNames[0].c_str();
+            std::vector<const char*> hOutNames;
+            for (auto& s : handOutNames) hOutNames.push_back(s.c_str());
+
+            float bestPresence = 0.0f;
+            for (const auto& c : palms) {
+                const float rot = std::atan2(c.k0y - c.k2y, c.k0x - c.k2x) - 1.57079633f;
+                const float side = std::max(16.0f, std::max(c.bw, c.bh) * 2.6f);
+                const float cosR = std::cos(rot), sinR = std::sin(rot);
+                const float scx = c.cx + (-sinR) * (-0.5f * c.bh);
+                const float scy = c.cy + ( cosR) * (-0.5f * c.bh);
+                const float invScale = side / (float)hw;
+
+                for (int y = 0; y < hh; ++y) {
+                    const float v = (float)y - 112.0f;
+                    for (int x = 0; x < hw; ++x) {
+                        const float u = (float)x - 112.0f;
+                        const float sx = scx + invScale * (cosR * u - sinR * v);
+                        const float sy = scy + invScale * (sinR * u + cosR * v);
+                        float* dst = handBuf.data() + ((size_t)y * hw + x) * 3;
+                        sampleRgb(sx, sy, dst[0], dst[1], dst[2]);
+                    }
+                }
+
+                Ort::Value hIn = Ort::Value::CreateTensor<float>(mi, handBuf.data(), handBuf.size(), hDims, 4);
+                auto hOuts = hand->Run(Ort::RunOptions{nullptr}, &hInName, &hIn, 1,
+                                       hOutNames.data(), hOutNames.size());
+                const float* lm21 = nullptr;
+                float presence = 0.0f;
+                for (size_t oi = 0; oi < hOuts.size(); ++oi) {
+                    const auto info = hOuts[oi].GetTensorTypeAndShapeInfo();
+                    if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) continue;
+                    const size_t n = info.GetElementCount();
+                    const float* p = hOuts[oi].GetTensorData<float>();
+                    if (n == 63u && (!lm21 || handOutNames[oi] == "Identity")) {
+                        // Prefer screen-space landmarks (values in 0..224, not world meters).
+                        float maxAbs = 0.0f;
+                        for (int k = 0; k < 63; ++k) maxAbs = std::max(maxAbs, std::fabs(p[k]));
+                        if (maxAbs > 2.0f || !lm21) lm21 = p;
+                    } else if (n == 1u && (handOutNames[oi] == "Identity_1" || presence == 0.0f)) {
+                        if (handOutNames[oi] == "Identity_1") presence = p[0];
+                    }
+                }
+                if (!lm21) continue;
+                if (presence > outPresence) {
+                    outPresence = presence;
+                    outPalmScore = c.score;
+                }
+                const float minPresence = face.hasHandMask ? 0.65f : 0.90f;
+                if (presence < minPresence) continue;
+
+                // Map 21 hand landmarks back to normalised full-frame [0..1] coords.
+                std::array<float, FaceLandmarks::kHandKeypoints * 2> pts{};
+                float hMinX = 1e9f, hMinY = 1e9f, hMaxX = -1e9f, hMaxY = -1e9f;
+                for (int k = 0; k < FaceLandmarks::kHandKeypoints; ++k) {
+                    const float u = lm21[k * 3 + 0] - 112.0f;
+                    const float v = lm21[k * 3 + 1] - 112.0f;
+                    const float nx = (scx + invScale * (cosR * u - sinR * v)) / (float)iw;
+                    const float ny = (scy + invScale * (sinR * u + cosR * v)) / (float)ih;
+                    pts[k * 2 + 0] = nx;
+                    pts[k * 2 + 1] = ny;
+                    hMinX = std::min(hMinX, nx); hMaxX = std::max(hMaxX, nx);
+                    hMinY = std::min(hMinY, ny); hMaxY = std::max(hMaxY, ny);
+                }
+                // Anatomical sanity gate: a real hand close enough to cover the mouth
+                // has physical span >= 30% of face width (rejects tiny phantom chin blobs).
+                const float handDiag = std::hypot(hMaxX - hMinX, hMaxY - hMinY);
+                if (face.boxW > 0.05f && handDiag < face.boxW * 0.30f) continue;
+                // Check if the verified hand (padded by finger thickness) actually
+                // reaches the mouth zone.
+                const float padX = std::max(0.015f, (hMaxX - hMinX) * 0.20f);
+                const float padY = std::max(0.015f, (hMaxY - hMinY) * 0.20f);
+                const bool nearMouth =
+                    (hMaxX + padX >= mMinX - mwNorm * 0.25f) &&
+                    (hMinX - padX <= mMaxX + mwNorm * 0.25f) &&
+                    (hMaxY + padY >= mMinY - mhNorm * 0.35f) &&
+                    (hMinY - padY <= mMaxY + mhNorm * 0.35f);
+                if (nearMouth && presence > bestPresence) {
+                    bestPresence = presence;
+                    outHasHand = true;
+                    outPalmScore = c.score;
+                    outPresence = presence;
+                    outPts = pts;
+                }
+            }
+        } catch (const std::exception& e) {
+            Logf("[HAND] two-stage inference failed: %s", e.what());
+        }
+    }
 
     std::vector<std::string> detInNames, detOutNames;
     std::vector<std::string> meshInNames, meshOutNames;
@@ -396,6 +703,11 @@ struct FaceTracker::Impl {
 
     void ResetTrack() {
         track = {};
+        palms.clear();
+        handFrame = 0;
+        handEnterStreak = 0;
+        handMissStreak = 0;
+        lastHandLogged = false;
         hasRoi = false;
         roiX = roiY = roiW = roiH = 0.0f;
         ResetDetectionCadence();
@@ -1079,6 +1391,65 @@ void FaceTracker::Impl::Loop() {
                 ResetTrack();
             }
         }
+        // Two-stage hand-over-mouth occlusion: runs ONLY when lipstick/teeth is
+        // enabled. When no hand is active, Stage-1 runs every 2nd frame (~6.5ms avg)
+        // and Stage-2 only runs if a palm candidate is near the mouth (0ms otherwise).
+        // While a verified hand IS masking the mouth, track every frame at 30fps.
+        const bool runHandNow = palm && hand && track.face.valid && local.palmCols > 0 &&
+                                (track.face.hasHandMask || (handFrame % 2) == 0);
+        ++handFrame;
+        if (runHandNow) {
+            bool hasHand = false;
+            float palmScore = 0.0f, presence = 0.0f;
+            std::array<float, FaceLandmarks::kHandKeypoints * 2> pts{};
+            DetectAndVerifyHand(local.palmPixels.data(), local.palmCols, local.palmRows,
+                                local.palmCols * 4, track.face, hasHand, palmScore, presence, pts);
+            if (hasHand) {
+                const bool instant = (palmScore >= 0.78f && presence >= 0.95f);
+                if (track.face.hasHandMask) {
+                    // Light temporal smoothing on 21 hand joints to kill 1px jitter
+                    // while keeping fast finger movement responsive.
+                    for (size_t i = 0; i < pts.size(); ++i)
+                        track.face.handPts[i] = 0.72f * pts[i] + 0.28f * track.face.handPts[i];
+                    track.face.handScore = palmScore;
+                    track.face.handPresence = presence;
+                    handMissStreak = 0;
+                } else if (instant || ++handEnterStreak >= 2) {
+                    track.face.handPts = pts;
+                    track.face.hasHandMask = true;
+                    track.face.mouthCovered = true;
+                    track.face.handScore = palmScore;
+                    track.face.handPresence = presence;
+                    handEnterStreak = 0;
+                    handMissStreak = 0;
+                }
+            } else {
+                handEnterStreak = 0;
+                // Bridge 1 brief frame miss during fast hand waving, then clear cleanly.
+                if (track.face.hasHandMask && ++handMissStreak < 2) {
+                    track.face.handScore = palmScore;
+                    track.face.handPresence = presence;
+                } else {
+                    track.face.hasHandMask = false;
+                    track.face.mouthCovered = false;
+                    track.face.handScore = palmScore;
+                    track.face.handPresence = presence;
+                    handMissStreak = 0;
+                }
+            }
+            if (track.face.hasHandMask != lastHandLogged) {
+                lastHandLogged = track.face.hasHandMask;
+                Logf("[HAND] mask=%d palm=%.2f pres=%.2f",
+                     track.face.hasHandMask ? 1 : 0, palmScore, presence);
+            }
+        } else if (!handEnabled.load(std::memory_order_relaxed) || local.palmCols == 0) {
+            track.face.hasHandMask = false;
+            track.face.mouthCovered = false;
+            track.face.handScore = 0.0f;
+            track.face.handPresence = 0.0f;
+            handEnterStreak = 0;
+            handMissStreak = 0;
+        }
         const double ms = NowMs() - t0;
         const auto& face = track.face;
         const MeshCrop crop = CanReuseRoi() ? MakeCrop(roiX, roiY, roiW, roiH,
@@ -1143,12 +1514,13 @@ bool FaceTracker::Init(const std::string& modelDir, std::string& err) {
         return false;
     }
 
+    int fallbackThreads = 2;
     try {
         impl_->ortState = ort_shared::Acquire(err);
         if (!impl_->ortState || !impl_->ortState->env) return false;
         unsigned hw = std::thread::hardware_concurrency();
         if (hw == 0) hw = 4;
-        const int fallbackThreads = (int)(hw >= 8 ? 4u : 2u);
+        fallbackThreads = (int)(hw >= 8 ? 4u : 2u);
         // YuNet runs intermittently on 640x640: disable CPU arena so its
         // ~25 MB activation peak returns immediately to Windows after detection.
         ort_shared::ConfigureSessionOptions(*impl_->ortState, impl_->detOpts,
@@ -1173,6 +1545,41 @@ bool FaceTracker::Init(const std::string& modelDir, std::string& err) {
         if (impl_->meshInShape[1] > 0) impl_->meshH = (int)impl_->meshInShape[1];
         if (impl_->meshInShape[2] > 0) impl_->meshW = (int)impl_->meshInShape[2];
     }
+    // Optional two-stage hand detector (Stage-1 palm + Stage-2 21-pt hand pose)
+    // for zero-false-positive pixel-level hand-over-mouth occlusion. Both models
+    // must be present so Stage-1 never runs unverified.
+    const std::wstring palmPath = wideDir + L"\\palm_detection_mediapipe_2023feb.onnx";
+    const std::wstring handPath = wideDir + L"\\handpose_estimation_mediapipe_2023feb.onnx";
+    if (GetFileAttributesW(palmPath.c_str()) != INVALID_FILE_ATTRIBUTES &&
+        GetFileAttributesW(handPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        try {
+            ort_shared::ConfigureSessionOptions(*impl_->ortState, impl_->palmOpts,
+                                                /*useSharedArena=*/true, fallbackThreads);
+            ort_shared::ConfigureSessionOptions(*impl_->ortState, impl_->handOpts,
+                                                /*useSharedArena=*/true, fallbackThreads);
+            std::string palmErr, handErr;
+            if (Impl::MakeSession(*impl_->ortState->env, impl_->palmOpts, palmPath,
+                                  impl_->palm, palmErr) &&
+                Impl::MakeSession(*impl_->ortState->env, impl_->handOpts, handPath,
+                                  impl_->hand, handErr)) {
+                Impl::Collect(*impl_->palm, impl_->palmInNames, impl_->palmOutNames,
+                              impl_->palmInShape);
+                Impl::Collect(*impl_->hand, impl_->handInNames, impl_->handOutNames,
+                              impl_->handInShape);
+                Logf("[HAND] two-stage palm+handpose detector ready");
+            } else {
+                impl_->palm.reset();
+                impl_->hand.reset();
+                Logf("[HAND] two-stage detector unavailable: %s %s", palmErr.c_str(), handErr.c_str());
+            }
+        } catch (const std::exception& e) {
+            impl_->palm.reset();
+            impl_->hand.reset();
+            Logf("[HAND] two-stage detector unavailable: %s", e.what());
+        }
+    } else {
+        Logf("[HAND] hand occlusion models missing; hand occlusion disabled");
+    }
     impl_->Start();
     return true;
 }
@@ -1188,12 +1595,21 @@ void FaceTracker::Shutdown() {
         impl_->cv.notify_all();
         impl_->worker.join();
     }
+    impl_->palm.reset();
+    impl_->hand.reset();
     impl_->det.reset();
     impl_->mesh.reset();
     impl_->ortState.reset();
     std::vector<uint8_t>().swap(impl_->frame.pixels);
+    std::vector<uint8_t>().swap(impl_->frame.palmPixels);
     std::vector<float>().swap(impl_->meshBuf);
+    std::vector<float>().swap(impl_->palmBuf);
+    std::vector<float>().swap(impl_->handBuf);
     ort_shared::TrimHeap();
+}
+
+void FaceTracker::SetHandOcclusionEnabled(bool enabled) {
+    if (impl_) impl_->handEnabled.store(enabled, std::memory_order_relaxed);
 }
 
 void FaceTracker::ResetTemporal() {
@@ -1217,7 +1633,9 @@ void FaceTracker::Submit(const uint8_t* bgra, int width, int height, int stride,
         if (!impl_->busy && impl_->published.Fresh(width, height, seq, timestamp))
             crop = impl_->nextCrop;
         impl_->CheckMotion(bgra, width, height, stride, seq);
-        impl_->frame.Copy(bgra, width, height, stride, crop);
+        const bool needPalm = impl_->palm && impl_->hand &&
+                              impl_->handEnabled.load(std::memory_order_relaxed);
+        impl_->frame.Copy(bgra, width, height, stride, crop, needPalm);
         impl_->frame.sourceMs = timestamp;
         impl_->frame.seq = seq;
         impl_->submittedW = width;

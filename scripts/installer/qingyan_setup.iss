@@ -14,7 +14,7 @@
 ; =============================================================================
 
 #ifndef AppVersion
-  #define AppVersion "5.5.2"
+  #define AppVersion "5.6.0"
 #endif
 
 #ifndef DistDir
@@ -26,7 +26,7 @@
 #endif
 
 #ifndef OutBaseName
-  #define OutBaseName "清颜相机_v5.5.2_Win64_Setup"
+  #define OutBaseName "清颜相机_v5.6.0_Win64_Setup"
 #endif
 
 #define AppName "清颜相机"

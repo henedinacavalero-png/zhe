@@ -403,7 +403,7 @@ void ApplyMakeupPreset(int index, BeautyParams& p) {
     p.whitenTeeth = 0.0f;
     switch (index) {
         case 1:  // 清透伪素颜: soft nude gloss + light brow + gentle aegyo-sal + bright eye
-            p.lipstick = 3.2f; p.lipstickColor = 0; p.lipFinish = 1;
+            p.lipstick = 3.0f; p.lipstickColor = 0; p.lipFinish = 1;
             p.blusher = 2.4f;  p.blusherStyle = 0;
             p.contour = 2.0f;
             p.eyeMakeup = 2.5f; p.eyeStyle = 0;
@@ -412,8 +412,8 @@ void ApplyMakeupPreset(int index, BeautyParams& p) {
             p.brightEye = 3.0f;
             p.whitenTeeth = 2.5f;
             break;
-        case 2:  // 纯欲蜜桃妆: juicy peach bite lip + drunk blush + peach shadow + prominent aegyo-sal
-            p.lipstick = 5.0f; p.lipstickColor = 2; p.lipFinish = 2;
+        case 2:  // 纯欲蜜桃妆: sheer water-red bite lip + drunk blush + peach shadow + prominent aegyo-sal
+            p.lipstick = 4.5f; p.lipstickColor = 1; p.lipFinish = 2;
             p.blusher = 4.6f;  p.blusherStyle = 1;
             p.contour = 2.5f;
             p.eyeMakeup = 4.5f; p.eyeStyle = 5;
@@ -422,8 +422,8 @@ void ApplyMakeupPreset(int index, BeautyParams& p) {
             p.brightEye = 4.0f;
             p.whitenTeeth = 3.0f;
             break;
-        case 3:  // 元气直播妆: grapefruit gloss + apple blush + rose-gold lid + 3D nose contour
-            p.lipstick = 4.8f; p.lipstickColor = 6; p.lipFinish = 1;
+        case 3:  // 元气直播妆: strawberry red gloss + apple blush + rose-gold lid + 3D nose contour
+            p.lipstick = 4.5f; p.lipstickColor = 3; p.lipFinish = 1;
             p.blusher = 3.8f;  p.blusherStyle = 0;
             p.contour = 4.0f;
             p.eyeMakeup = 4.5f; p.eyeStyle = 3;
@@ -433,7 +433,7 @@ void ApplyMakeupPreset(int index, BeautyParams& p) {
             p.whitenTeeth = 3.5f;
             break;
         case 4:  // 复古港风妆: velvet crimson red + sculpted blush + strong 3D contour + dark brows
-            p.lipstick = 6.2f; p.lipstickColor = 3; p.lipFinish = 0;
+            p.lipstick = 5.5f; p.lipstickColor = 4; p.lipFinish = 0;
             p.blusher = 3.5f;  p.blusherStyle = 3;
             p.contour = 5.2f;
             p.eyeMakeup = 5.5f; p.eyeStyle = 2;
@@ -442,8 +442,8 @@ void ApplyMakeupPreset(int index, BeautyParams& p) {
             p.brightEye = 3.8f;
             p.whitenTeeth = 4.0f;
             break;
-        case 5:  // 温柔奶杏妆: caramel milk-tea gloss + apricot blush + sunset brown lid + soft brown brow
-            p.lipstick = 4.4f; p.lipstickColor = 4; p.lipFinish = 1;
+        case 5:  // 温柔奶杏妆: rose-bean gloss + apricot blush + sunset brown lid + soft brown brow
+            p.lipstick = 4.2f; p.lipstickColor = 2; p.lipFinish = 1;
             p.blusher = 4.0f;  p.blusherStyle = 2;
             p.contour = 3.4f;
             p.eyeMakeup = 5.0f; p.eyeStyle = 0;
@@ -452,8 +452,8 @@ void ApplyMakeupPreset(int index, BeautyParams& p) {
             p.brightEye = 3.5f;
             p.whitenTeeth = 2.8f;
             break;
-        case 6:  // 清冷轻欧美: dry-rose matte + sculpted contour + light smoky shadow
-            p.lipstick = 5.2f; p.lipstickColor = 7; p.lipFinish = 0;
+        case 6:  // 清冷轻欧美: jujube red-brown matte + sculpted contour + light smoky shadow
+            p.lipstick = 4.8f; p.lipstickColor = 6; p.lipFinish = 0;
             p.blusher = 3.2f;  p.blusherStyle = 3;
             p.contour = 5.8f;
             p.eyeMakeup = 5.5f; p.eyeStyle = 4;

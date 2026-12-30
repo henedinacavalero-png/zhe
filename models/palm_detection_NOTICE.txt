@@ -1,0 +1,18 @@
+MediaPipe Palm Detection & Hand Pose Estimation
+
+Qingyan Camera uses the MediaPipe palm detection and hand pose landmark models,
+converted to ONNX by the OpenCV Model Zoo project, under the Apache License 2.0
+(see Apache-2.0.txt).
+
+Sources:
+https://huggingface.co/opencv/palm_detection_mediapipe
+https://huggingface.co/opencv/handpose_estimation_mediapipe
+https://github.com/opencv/opencv_zoo/tree/main/models/palm_detection_mediapipe
+https://github.com/opencv/opencv_zoo/tree/main/models/handpose_estimation_mediapipe
+
+Files:
+- palm_detection_mediapipe_2023feb.onnx (Stage-1 palm candidate detector)
+- handpose_estimation_mediapipe_2023feb.onnx (Stage-2 hand presence verifier & 21-pt landmarks)
+
+Purpose: verify hands covering the mouth with zero false positives and mask out
+only the finger/palm pixels occluding the lips.

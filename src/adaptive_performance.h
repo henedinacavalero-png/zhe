@@ -107,18 +107,34 @@ public:
 
     // Quality preference is a ceiling. Manual HD keeps HD through ordinary
     // lateness; a failed or persistently unusable model can still fall back.
-    void Configure(bool ai, int preference, bool rvm, bool manualFluent) {
-        if (ai == ai_ && preference == preference_ && rvm == rvm_ && manualFluent == manual_) return;
+    void Configure(bool ai, int preference, bool rvm, bool manualFluent, bool dml50 = false) {
+        if (ai == ai_ && preference == preference_ && rvm == rvm_ && dml50 == dml50_ &&
+            manualFluent == manual_) return;
         ai_ = ai;
         preference_ = preference;
         rvm_ = rvm;
+        dml50_ = dml50;
         manual_ = manualFluent;
         // Fluent controls retouch and screen protection; it must not pin Auto
         // to Fast forever on a machine with ample headroom.
-        const bool fast = !ai || !rvm || preference == 3;
-        ceiling_ = fast ? MatteEngine::FastMediaPipe : preference == 2 ? MatteEngine::RvmBalanced
-                                                                        : MatteEngine::RvmHairHd;
-        current_ = !fast && preference == 0 ? MatteEngine::RvmBalanced : ceiling_;
+        const bool hasHeavy = dml50_ || rvm_;
+        const bool fast = !ai || !hasHeavy || preference == 3;
+        if (fast) {
+            ceiling_ = MatteEngine::FastMediaPipe;
+            current_ = MatteEngine::FastMediaPipe;
+        } else if (dml50_) {
+            ceiling_ = (preference == 2) ? MatteEngine::Rvm50DmlBal : MatteEngine::Rvm50DmlHd;
+            // On DirectML GPU, ds=0.50 (224x126 encoder) costs only ~0.5-1ms more
+            // than ds=0.40 (179x100) while preserving +17% more light-gray shoulder
+            // coverage on close-ups. Start Auto directly at Rvm50DmlHd and step down
+            // to Rvm50DmlBal only if a weak GPU actually exceeds 35ms.
+            current_ = ceiling_;
+        } else {
+            ceiling_ = (preference == 2) ? MatteEngine::RvmBalanced : MatteEngine::RvmHairHd;
+            // On CPU-only machines start Auto at RvmHairHd (448x252, ~16ms) rather
+            // than RvmBalanced (320x180) which loses light-gray shoulders.
+            current_ = (preference == 0) ? MatteEngine::RvmHairHd : ceiling_;
+        }
         cooldown_ = 0;
         retrySeconds_ = 25;
         ResetWindow();
@@ -194,28 +210,70 @@ public:
         const bool pressure = automatic ? (matte || (stall && emergency_)) : severe;
         slow_ = pressure ? slow_+1 : 0;
         // Empty windows, under-supplied cameras and startup spikes cannot trigger promotion.
+        // Rvm50DmlBal -> Rvm50DmlHd only adds ~2ms (27ms -> 29ms on 780M), so allow
+        // promotion when headroom is below 78% of budget (< 26.0ms for 30fps).
+        double promoRatio = automatic ? .52 : .85;
+        if (current_ == MatteEngine::Rvm50DmlBal) {
+            promoRatio = automatic ? .78 : .88;
+        } else if (current_ == MatteEngine::RvmHairHd && dml50_) {
+            promoRatio = automatic ? .60 : .85;
+        }
         const bool canTry = spare && !matte && w.input >= .85*w.target && w.inferenceMs > 0 &&
-                            w.inferenceMs < (automatic ? .52 : .85)*budget && w.masks > 0;
+                            w.inferenceMs < promoRatio*budget && w.masks > 0;
         healthy_ = canTry ? healthy_+1 : 0;
         if (current_ != MatteEngine::FastMediaPipe && (failed || slow_ >= (automatic ? 3 : 5))) {
             StepDown(failed);
         } else if (current_ != ceiling_ && cooldown_ == 0 && healthy_ >= 25) {
-            current_ = current_ == MatteEngine::FastMediaPipe ? MatteEngine::RvmBalanced
-                                                              : MatteEngine::RvmHairHd;
+            current_ = NextHigher(current_);
             slow_ = healthy_ = 0;
         }
     }
 
 private:
+    MatteEngine NextHigher(MatteEngine e) const {
+        switch (e) {
+            case MatteEngine::FastMediaPipe:
+                return rvm_ ? MatteEngine::RvmBalanced
+                            : (dml50_ ? MatteEngine::Rvm50DmlBal : MatteEngine::FastMediaPipe);
+            case MatteEngine::RvmBalanced:
+                return MatteEngine::RvmHairHd;
+            case MatteEngine::RvmHairHd:
+                return dml50_ ? MatteEngine::Rvm50DmlBal : MatteEngine::RvmHairHd;
+            case MatteEngine::Rvm50DmlBal:
+                return MatteEngine::Rvm50DmlHd;
+            case MatteEngine::Rvm50DmlHd:
+                return MatteEngine::Rvm50DmlHd;
+        }
+        return ceiling_;
+    }
+
     void StepDown(bool emergency) {
-        current_ = emergency || current_ == MatteEngine::RvmBalanced ? MatteEngine::FastMediaPipe
-                                                                    : MatteEngine::RvmBalanced;
+        if (emergency) {
+            current_ = MatteEngine::FastMediaPipe;
+        } else {
+            switch (current_) {
+                case MatteEngine::Rvm50DmlHd:
+                    current_ = MatteEngine::Rvm50DmlBal;
+                    break;
+                case MatteEngine::Rvm50DmlBal:
+                    current_ = rvm_ ? MatteEngine::RvmHairHd : MatteEngine::FastMediaPipe;
+                    break;
+                case MatteEngine::RvmHairHd:
+                    current_ = MatteEngine::RvmBalanced;
+                    break;
+                case MatteEngine::RvmBalanced:
+                case MatteEngine::FastMediaPipe:
+                    current_ = MatteEngine::FastMediaPipe;
+                    break;
+            }
+        }
         cooldown_ = retrySeconds_;
         retrySeconds_ = std::min(300, 2*retrySeconds_);
         slow_ = healthy_ = 0;
     }
     AutoFluentGuard guard_;
-    bool ai_ = false, manual_ = false, rvm_ = false, fluent_ = false, reducePreview_ = false;
+    bool ai_ = false, manual_ = false, rvm_ = false, dml50_ = false;
+    bool fluent_ = false, reducePreview_ = false;
     int preference_ = -1, slow_ = 0, healthy_ = 0, cooldown_ = 0, retrySeconds_ = 25;
     bool emergency_ = false;
     int renderSlow_ = 0, renderHealthy_ = 0, stalled_ = 0;

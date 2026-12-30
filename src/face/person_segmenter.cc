@@ -34,14 +34,25 @@ constexpr int kRvmBalWidth = 320;
 constexpr int kRvmBalHeight = 180;
 constexpr float kRvmDownsampleRatio = 0.5f;
 
+constexpr int kDml50Width = 448;
+constexpr int kDml50Height = 252;
+constexpr float kDml50HdDs = 0.50f;
+constexpr float kDml50BalDs = 0.40f;
+
 inline bool IsRvmEngine(MatteEngine e) {
     return e == MatteEngine::RvmHairHd || e == MatteEngine::RvmBalanced;
+}
+inline bool IsDmlEngine(MatteEngine e) {
+    return e == MatteEngine::Rvm50DmlHd || e == MatteEngine::Rvm50DmlBal;
 }
 inline int RvmWidthFor(MatteEngine e) {
     return (e == MatteEngine::RvmBalanced) ? kRvmBalWidth : kRvmWidth;
 }
 inline int RvmHeightFor(MatteEngine e) {
     return (e == MatteEngine::RvmBalanced) ? kRvmBalHeight : kRvmHeight;
+}
+inline float DmlDsFor(MatteEngine e) {
+    return (e == MatteEngine::Rvm50DmlBal) ? kDml50BalDs : kDml50HdDs;
 }
 
 std::wstring NarrowPathToWide(const std::string& s) {
@@ -366,7 +377,10 @@ void WarpPortraitMaskToCanvas(const PortraitMask& raw, const TransformParams& xf
 }
 
 bool CanUseNativePortraitMask(const PortraitMask& raw, const TransformParams& xf) {
-    return raw.valid && raw.rawSpace && raw.engine == MatteEngine::RvmHairHd &&
+    const bool native448 = raw.engine == MatteEngine::RvmHairHd ||
+                           raw.engine == MatteEngine::Rvm50DmlHd ||
+                           raw.engine == MatteEngine::Rvm50DmlBal;
+    return raw.valid && raw.rawSpace && native448 &&
            raw.width == kRvmWidth && raw.height == kRvmHeight &&
            raw.rgba.size() == (size_t)kRvmWidth * kRvmHeight * 4 &&
            raw.fitX0 == 0.0f && raw.fitY0 == 0.0f && raw.fitW == 1.0f && raw.fitH == 1.0f &&
@@ -409,15 +423,23 @@ struct PersonSegmenter::Impl {
     // Session construction/destruction must not stall Fast inference. The loader
     // never touches recurrence, frame buffers or the active generation.
     std::shared_ptr<Ort::Session> rvmSess;
+    std::shared_ptr<Ort::Session> dmlSess;
     std::thread loader;
-    bool wantRvm = false, loading = false;
+    bool wantRvm = false, wantDml = false, loading = false;
+    float wantDmlDs = kDml50BalDs;
+    float dmlLoadedDs = 0.0f;
     double loadRetryMs = 0;
     bool rvmAvailableOnDisk = false;
+    bool dmlAvailableOnDisk = false;
+    std::atomic<bool> dmlRuntimeFailed{false};
     std::vector<float> rvmRec[4];
     std::vector<int64_t> rvmRecShape[4];
+    std::vector<Ort::Float16_t> dmlRec[4];
+    std::vector<int64_t> dmlRecShape[4];
     int lastRvmW = 0, lastRvmH = 0;
+    float lastDmlDs = 0.0f;
 
-    std::atomic<int> requestedEngine{0};  // 0 = FastMediaPipe, 1 = RvmHairHd, 2 = RvmBalanced
+    std::atomic<int> requestedEngine{0};  // MatteEngine enum value
     std::atomic<float> recentMs{0.0f};
     std::atomic<int> consecutiveFailures{0};  // writes serialized by mu
     std::atomic<int> probeMinimumMs{0};
@@ -482,13 +504,25 @@ struct PersonSegmenter::Impl {
         }
     }
 
+    void ResetDmlRecurrent(bool releaseMemory = false) {
+        for (int i = 0; i < 4; ++i) {
+            if (releaseMemory) {
+                std::vector<Ort::Float16_t>().swap(dmlRec[i]);
+            }
+            dmlRec[i].assign(1, Ort::Float16_t(0.0f));
+            dmlRecShape[i] = {1, 1, 1, 1};
+        }
+    }
+
     std::shared_ptr<Ort::Session> LoadRvm() {
         const auto path = NarrowPathToWide(modelDir + "\\rvm_mobilenetv3_fp32.onnx");
         unsigned hw = std::thread::hardware_concurrency();
         if (hw == 0) hw = 4;
         const int rvmThreads = (hw >= 12) ? 4 : ((hw >= 8) ? 3 : 2);
         Ort::SessionOptions opt;
-        ort_shared::ConfigureSessionOptions(*ortState, opt, /*useSharedArena=*/true, rvmThreads);
+        // Dedicated intra-op pool for CPU RVM so FaceMesh + HandPose never stall matting.
+        ort_shared::ConfigureSessionOptions(*ortState, opt, /*useSharedArena=*/true, rvmThreads,
+                                            /*useGlobalPool=*/false);
         auto session = std::make_shared<Ort::Session>(*ortState->env, path.c_str(), opt);
         // ONNX also performs lazy setup on first Run. Warm with synthetic zeros
         // before publishing the session. No worker history or live pixels here.
@@ -504,34 +538,132 @@ struct PersonSegmenter::Impl {
         for (float& z : zero) tensors.emplace_back(Ort::Value::CreateTensor<float>(mem,&z,1,unit,4));
         tensors.emplace_back(Ort::Value::CreateTensor<float>(mem,&ratio,1,unit,1));
         session->Run(Ort::RunOptions{nullptr},inputs,tensors.data(),6,outputs,6);
-        Logf("[SEG] RVM model ready (downsample=%.2f, global_threads=%d)",
-             kRvmDownsampleRatio,
-             ortState->hasGlobalPool ? ortState->globalThreads : rvmThreads);
+        Logf("[SEG] RVM-MNv3 CPU ready (downsample=%.2f, dedicated_threads=%d)",
+             kRvmDownsampleRatio, rvmThreads);
         return session;
+    }
+
+    std::shared_ptr<Ort::Session> LoadRvm50Dml(float ds) {
+        const auto path = NarrowPathToWide(modelDir + "\\rvm_resnet50_fp16.onnx");
+        Ort::SessionOptions opt;
+        opt.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+        opt.DisableMemPattern();
+        opt.DisableCpuMemArena();
+        opt.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+        opt.AddConfigEntry("session.disable_prepacking", "1");
+        opt.AddConfigEntry("session.use_device_allocator_for_initializers", "1");
+        opt.AddConfigEntry("session.intra_op.allow_spinning", "0");
+        opt.AddConfigEntry("session.inter_op.allow_spinning", "0");
+        if (ortState->hasGlobalPool) {
+            opt.DisablePerSessionThreads();
+        } else {
+            opt.SetIntraOpNumThreads(1);
+            opt.SetInterOpNumThreads(1);
+        }
+        opt.AddFreeDimensionOverrideByName("batch_size", 1);
+        opt.AppendExecutionProvider("DML", {{"device_id", "0"}});
+        auto session = std::make_shared<Ort::Session>(*ortState->env, path.c_str(), opt);
+
+        // Warm 3 synthetic FP16 passes at exact (448x252, ds) so DX12 metacommands
+        // compile before publishing the session (zero first-frame stutter).
+        // Request only the 5 outputs we use (skip unused 3-channel fgr).
+        const auto mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+        const char* inputs[] = {"src", "r1i", "r2i", "r3i", "r4i", "downsample_ratio"};
+        const char* outputs[] = {"pha", "r1o", "r2o", "r3o", "r4o"};
+        const int64_t frameDims[] = {1, 3, kDml50Height, kDml50Width};
+        const int64_t dsDims[] = {1};
+        std::vector<Ort::Float16_t> pixels((size_t)3 * kDml50Width * kDml50Height,
+                                           Ort::Float16_t(0.0f));
+        std::vector<Ort::Float16_t> rec[4];
+        std::vector<int64_t> recShape[4];
+        for (int r = 0; r < 4; ++r) {
+            rec[r].assign(1, Ort::Float16_t(0.0f));
+            recShape[r] = {1, 1, 1, 1};
+        }
+        float ratio = ds;
+        for (int pass = 0; pass < 3; ++pass) {
+            std::vector<Ort::Value> tensors;
+            tensors.reserve(6);
+            tensors.emplace_back(Ort::Value::CreateTensor<Ort::Float16_t>(
+                mem, pixels.data(), pixels.size(), frameDims, 4));
+            for (int r = 0; r < 4; ++r) {
+                tensors.emplace_back(Ort::Value::CreateTensor<Ort::Float16_t>(
+                    mem, rec[r].data(), rec[r].size(), recShape[r].data(), recShape[r].size()));
+            }
+            tensors.emplace_back(Ort::Value::CreateTensor<float>(mem, &ratio, 1, dsDims, 1));
+            auto outs = session->Run(Ort::RunOptions{nullptr}, inputs, tensors.data(), 6, outputs, 5);
+            for (int r = 0; r < 4; ++r) {
+                const auto& info = outs[1 + r].GetTensorTypeAndShapeInfo();
+                recShape[r] = info.GetShape();
+                const auto* ptr = outs[1 + r].GetTensorData<Ort::Float16_t>();
+                rec[r].assign(ptr, ptr + info.GetElementCount());
+            }
+        }
+        // Flush cold one-time protobuf parser & DX12 shader-compiler pages right after warmup.
+        ort_shared::TrimWorkingSet();
+        Logf("[SEG] RVM-ResNet50 FP16 DirectML ready (%dx%d ds=%.2f)", kDml50Width, kDml50Height,
+             ds);
+        return session;
+    }
+
+    bool DmlSessionMatchesLocked() const {
+        if (!wantDml) return !bool(dmlSess);
+        return bool(dmlSess) && std::fabs(dmlLoadedDs - wantDmlDs) < 0.01f;
     }
 
     void LoadLoop() {
         std::unique_lock<std::mutex> lk(mu);
         while (!stop) {
-            cv.wait(lk, [&] { return stop || wantRvm != bool(rvmSess); });
+            cv.wait(lk, [&] {
+                return stop || wantRvm != bool(rvmSess) || !DmlSessionMatchesLocked();
+            });
             if (stop) break;
             loading = true;
-            auto session = std::move(rvmSess);
-            const bool opening = wantRvm;
-            lk.unlock();
-            if (opening) {
-                try { session = LoadRvm(); }
-                catch (const std::exception& e) { Logf("[SEG] preload failed: %s", e.what()); }
-            } else {
-                session.reset();
-                Logf("[SEG] RVM model released");
+            if (!DmlSessionMatchesLocked()) {
+                auto oldSession = std::move(dmlSess);
+                dmlLoadedDs = 0.0f;
+                const bool opening = wantDml && !dmlRuntimeFailed.load();
+                const float targetDs = wantDmlDs;
+                lk.unlock();
+                oldSession.reset();  // release old DX12 session before creating new fixed-ds one
+                std::shared_ptr<Ort::Session> session;
+                if (opening) {
+                    try {
+                        session = LoadRvm50Dml(targetDs);
+                    } catch (const std::exception& e) {
+                        Logf("[SEG] DirectML RVM-ResNet50 unavailable, falling back to CPU: %s",
+                             e.what());
+                        dmlRuntimeFailed.store(true);
+                    }
+                } else {
+                    ort_shared::TrimWorkingSet();
+                    Logf("[SEG] DirectML RVM-ResNet50 released");
+                }
+                lk.lock();
+                if (opening && !session) {
+                    wantDml = false;
+                } else if (opening && session) {
+                    dmlLoadedDs = targetDs;
+                }
+                dmlSess = std::move(session);
+            } else if (wantRvm != bool(rvmSess)) {
+                auto session = std::move(rvmSess);
+                const bool opening = wantRvm;
+                lk.unlock();
+                if (opening) {
+                    try { session = LoadRvm(); }
+                    catch (const std::exception& e) { Logf("[SEG] preload failed: %s", e.what()); }
+                } else {
+                    session.reset();
+                    Logf("[SEG] RVM model released");
+                }
+                lk.lock();
+                if (opening && !session) {
+                    loadRetryMs = NowMs() + 4000;
+                    wantRvm = false;
+                }
+                rvmSess = std::move(session);
             }
-            lk.lock();
-            if (opening && !session) {
-                loadRetryMs = NowMs() + 4000;
-                wantRvm = false;
-            }
-            rvmSess = std::move(session);
             loading = false;
             cv.notify_all();
         }
@@ -542,6 +674,7 @@ struct PersonSegmenter::Impl {
         Ort::RunOptions normalRunOpts{nullptr};
         Ort::RunOptions shrinkRunOpts = ort_shared::MakeShrinkRunOptions();
         std::vector<float> localIn;
+        std::vector<Ort::Float16_t> dmlInFp16;
         std::vector<float> rawMask;
         std::vector<float> nhwcScratch;
         std::vector<uint8_t> rgbaOut;
@@ -555,6 +688,7 @@ struct PersonSegmenter::Impl {
 
         const char* rvmInNames[6] = {"src", "r1i", "r2i", "r3i", "r4i", "downsample_ratio"};
         const char* rvmOutNames[6] = {"fgr", "pha", "r1o", "r2o", "r3o", "r4o"};
+        const char* dmlOutNames[5] = {"pha", "r1o", "r2o", "r3o", "r4o"};
         float dsVal = kRvmDownsampleRatio;
         const int64_t dsDims[1] = {1};
 
@@ -597,19 +731,21 @@ struct PersonSegmenter::Impl {
             }
 
             if (doUnloadRvm && !haveJob) {
-                const bool hadRvm = lastRvmW != 0;
+                const bool hadHeavy = (lastRvmW != 0) || (lastDmlDs > 0.0f);
                 ResetRvmRecurrent(true);
+                ResetDmlRecurrent(true);
                 lastRvmW = lastRvmH = 0;
+                lastDmlDs = 0.0f;
                 std::vector<float>().swap(localIn);
+                std::vector<Ort::Float16_t>().swap(dmlInFp16);
                 std::vector<float>().swap(rawMask);
                 std::vector<float>().swap(nhwcScratch);
                 std::vector<uint8_t>().swap(rgbaOut);
                 std::vector<float>().swap(emaAlpha);
                 emaPrimed = false;
-                if (hadRvm && fastSess) {
+                if (hadHeavy && fastSess) {
                     // Run one lightweight 256x144 pass (~1.5 ms) with arena shrinkage
-                    // so RVM's ~30-50 MB activation chunks in the shared CPU arena
-                    // return immediately to Windows instead of waiting for next matting use.
+                    // so heavy activation chunks in the shared CPU arena return to Windows.
                     try {
                         std::vector<float> zeroIn((size_t)fastW * fastH * 3, 0.0f);
                         const auto& dims = fastInputNchw ? fastNchwDims : fastNhwcDims;
@@ -620,7 +756,7 @@ struct PersonSegmenter::Impl {
                 }
                 {
                     std::lock_guard<std::mutex> lk(mu);
-                    shrinkArenaPending = !hadRvm;
+                    shrinkArenaPending = !hadHeavy;
                     busy = false;
                 }
                 ort_shared::TrimHeap();
@@ -635,13 +771,19 @@ struct PersonSegmenter::Impl {
             }
 
             const bool wantsRvm = IsRvmEngine(engine);
+            const bool wantsDml = IsDmlEngine(engine);
             if (!wantsRvm && lastRvmW) {
                 ResetRvmRecurrent(true);
                 lastRvmW = lastRvmH = 0;
                 doShrink = true;
             }
-            const int w = wantsRvm ? RvmWidthFor(engine) : fastW;
-            const int h = wantsRvm ? RvmHeightFor(engine) : fastH;
+            if (!wantsDml && lastDmlDs > 0.0f) {
+                ResetDmlRecurrent(true);
+                lastDmlDs = 0.0f;
+                doShrink = true;
+            }
+            const int w = wantsDml ? kDml50Width : (wantsRvm ? RvmWidthFor(engine) : fastW);
+            const int h = wantsDml ? kDml50Height : (wantsRvm ? RvmHeightFor(engine) : fastH);
             const bool downsize = wantsRvm && (w < lastRvmW || h < lastRvmH);
             if (downsize) doShrink = true;
             ++runCounter;
@@ -655,7 +797,94 @@ struct PersonSegmenter::Impl {
             const char* stage = "inference";
             try {
                 if (epoch != historyGeneration) emaPrimed = false;
-                if (wantsRvm) {
+                if (wantsDml) {
+                    stage = "load";
+                    const float targetDs = DmlDsFor(engine);
+                    std::shared_ptr<Ort::Session> session;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        if (wantDml && std::fabs(wantDmlDs - targetDs) >= 0.01f) {
+                            wantDmlDs = targetDs;
+                            cv.notify_all();
+                        }
+                        cv.wait(lk, [&] {
+                            return stop || epoch != generation || !wantDml ||
+                                   (dmlSess && std::fabs(dmlLoadedDs - targetDs) < 0.01f);
+                        });
+                        if (stop || epoch != generation) {
+                            busy = false;
+                            cv.notify_all();
+                            continue;
+                        }
+                        session = dmlSess;
+                    }
+                    if (!session) throw std::runtime_error("DirectML RVM-ResNet50 unavailable");
+                    stage = "inference";
+                    const bool dsChanged = std::fabs(lastDmlDs - targetDs) >= 0.01f;
+                    if (epoch != historyGeneration || dsChanged) ResetDmlRecurrent(dsChanged);
+                    lastDmlDs = targetDs;
+                    t0 = NowMs();  // exclude DX12 compilation from auto-tier timings
+                    const size_t pixCount = (size_t)w * h;
+                    if (localIn.size() != pixCount * 3)
+                        throw std::runtime_error("DirectML RVM input size mismatch");
+                    dmlInFp16.resize(localIn.size());
+                    for (size_t i = 0; i < localIn.size(); ++i) {
+                        dmlInFp16[i] = Ort::Float16_t(localIn[i]);
+                    }
+                    float dmlDsVal = targetDs;
+                    const std::vector<int64_t> srcDims = {1, 3, h, w};
+                    std::vector<Ort::Value> ins;
+                    ins.reserve(6);
+                    ins.push_back(Ort::Value::CreateTensor<Ort::Float16_t>(
+                        mem, dmlInFp16.data(), dmlInFp16.size(), srcDims.data(), srcDims.size()));
+                    for (int r = 0; r < 4; ++r) {
+                        ins.push_back(Ort::Value::CreateTensor<Ort::Float16_t>(
+                            mem, dmlRec[r].data(), dmlRec[r].size(), dmlRecShape[r].data(),
+                            dmlRecShape[r].size()));
+                    }
+                    ins.push_back(Ort::Value::CreateTensor<float>(mem, &dmlDsVal, 1, dsDims, 1));
+
+                    auto outs = session->Run(normalRunOpts, rvmInNames, ins.data(), 6, dmlOutNames, 5);
+                    if (outs.size() != 5) throw std::runtime_error("missing DirectML RVM output");
+
+                    for (int r = 0; r < 4; ++r) {
+                        const auto& rInfo = outs[1 + r].GetTensorTypeAndShapeInfo();
+                        dmlRecShape[r] = rInfo.GetShape();
+                        const size_t cnt = rInfo.GetElementCount();
+                        if (rInfo.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 ||
+                            dmlRecShape[r].size() != 4 || dmlRecShape[r][0] != 1 || !cnt)
+                            throw std::runtime_error("invalid DirectML RVM recurrence");
+                        const auto* rPtr = outs[1 + r].GetTensorData<Ort::Float16_t>();
+                        if (!rPtr) throw std::runtime_error("empty DirectML RVM recurrence");
+                        for (size_t i = 0; i < cnt; ++i) {
+                            if (rPtr[i].IsNaN() || rPtr[i].IsInfinity())
+                                throw std::runtime_error("nonfinite DirectML RVM recurrence");
+                        }
+                        dmlRec[r].assign(rPtr, rPtr + cnt);
+                    }
+
+                    const auto& phaInfo = outs[0].GetTensorTypeAndShapeInfo();
+                    const auto shape = phaInfo.GetShape();
+                    if (phaInfo.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 ||
+                        shape.size() != 4 || shape[0] != 1 || shape[1] != 1 ||
+                        shape[2] != h || shape[3] != w)
+                        throw std::runtime_error("invalid DirectML RVM alpha tensor");
+                    const auto* pha = outs[0].GetTensorData<Ort::Float16_t>();
+                    if (!pha) throw std::runtime_error("empty DirectML RVM alpha");
+                    rawMask.resize(pixCount);
+                    double fgAccum = 0.0;
+                    for (size_t i = 0; i < pixCount; ++i) {
+                        if (pha[i].IsNaN() || pha[i].IsInfinity())
+                            throw std::runtime_error("nonfinite DirectML RVM alpha");
+                        float a = pha[i].ToFloat();
+                        if (a < 0.0f) a = 0.0f;
+                        if (a > 1.0f) a = 1.0f;
+                        rawMask[i] = a;
+                        fgAccum += a;
+                    }
+                    fgRatio = fgAccum / (double)pixCount;
+                    ok = true;
+                } else if (wantsRvm) {
                     stage = "load";
                     std::shared_ptr<Ort::Session> session;
                     {
@@ -881,6 +1110,8 @@ bool PersonSegmenter::Init(const std::string& modelDir, std::string& err) {
     impl->modelDir = modelDir;
     const std::wstring wRvmPath = NarrowPathToWide(modelDir + "\\rvm_mobilenetv3_fp32.onnx");
     impl->rvmAvailableOnDisk = (GetFileAttributesW(wRvmPath.c_str()) != INVALID_FILE_ATTRIBUTES);
+    const std::wstring wDmlPath = NarrowPathToWide(modelDir + "\\rvm_resnet50_fp16.onnx");
+    impl->dmlAvailableOnDisk = (GetFileAttributesW(wDmlPath.c_str()) != INVALID_FILE_ATTRIBUTES);
 
     try {
         impl->ortState = ort_shared::Acquire(err);
@@ -916,7 +1147,7 @@ bool PersonSegmenter::Init(const std::string& modelDir, std::string& err) {
 
     impl_ = std::move(impl);
     try {
-        if (impl_->rvmAvailableOnDisk)
+        if (impl_->rvmAvailableOnDisk || impl_->dmlAvailableOnDisk)
             impl_->loader = std::thread([p = impl_.get()] { p->LoadLoop(); });
         impl_->worker = std::thread([p = impl_.get()] { p->RunLoop(); });
     } catch (const std::exception& e) {
@@ -925,8 +1156,9 @@ bool PersonSegmenter::Init(const std::string& modelDir, std::string& err) {
         return false;
     }
     impl_->ready.store(true);
-    Logf("[SEG] ready (%s %dx%d %s, rvm_hd=%s)", impl_->fastInName.c_str(), impl_->fastW,
-         impl_->fastH, impl_->fastInputNchw ? "NCHW" : "NHWC",
+    Logf("[SEG] ready (%s %dx%d %s, rvm50_dml=%s, rvm_cpu=%s)", impl_->fastInName.c_str(),
+         impl_->fastW, impl_->fastH, impl_->fastInputNchw ? "NCHW" : "NHWC",
+         impl_->dmlAvailableOnDisk ? "available" : "missing",
          impl_->rvmAvailableOnDisk ? "available" : "missing");
     return true;
 }
@@ -941,6 +1173,7 @@ void PersonSegmenter::Shutdown() {
     }
     if (impl_->worker.joinable()) impl_->worker.join();
     if (impl_->loader.joinable()) impl_->loader.join();
+    impl_->dmlSess.reset();
     impl_->rvmSess.reset();
     impl_->fastSess.reset();
     impl_->ortState.reset();
@@ -956,6 +1189,10 @@ bool PersonSegmenter::HasRvmModel() const {
     return impl_ && impl_->rvmAvailableOnDisk;
 }
 
+bool PersonSegmenter::HasRvm50DmlModel() const {
+    return impl_ && impl_->dmlAvailableOnDisk && !impl_->dmlRuntimeFailed.load();
+}
+
 bool PersonSegmenter::PreloadRvm() {
     if (!HasRvmModel()) return false;
     std::lock_guard<std::mutex> lk(impl_->mu);
@@ -967,18 +1204,52 @@ bool PersonSegmenter::PreloadRvm() {
     return bool(impl_->rvmSess);
 }
 
+bool PersonSegmenter::PreloadRvm50Dml(MatteEngine target) {
+    if (!HasRvm50DmlModel()) return false;
+    const float ds = DmlDsFor(target);
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (impl_->stop || impl_->dmlRuntimeFailed.load()) return false;
+    if (!impl_->wantDml || std::fabs(impl_->wantDmlDs - ds) >= 0.01f) {
+        impl_->wantDml = true;
+        impl_->wantDmlDs = ds;
+        impl_->cv.notify_all();
+    }
+    return bool(impl_->dmlSess) && std::fabs(impl_->dmlLoadedDs - ds) < 0.01f;
+}
+
 MatteEngine PersonSegmenter::LiveTarget(MatteEngine desired) {
+    if (IsDmlEngine(desired)) {
+        if (!PreloadRvm50Dml(desired)) {
+            if (HasRvmModel() && PreloadRvm()) return MatteEngine::RvmHairHd;
+            return MatteEngine::FastMediaPipe;
+        }
+        const auto current = Engine();
+        if (impl_ && !IsRvmEngine(current)) {
+            std::lock_guard<std::mutex> lk(impl_->mu);
+            if (impl_->wantRvm) {
+                impl_->wantRvm = false;
+                impl_->cv.notify_all();
+            }
+        }
+        return current != desired && IsBusy() ? current : desired;
+    }
     if (IsRvmEngine(desired)) {
         if (!PreloadRvm()) return MatteEngine::FastMediaPipe;
-        // Don't throw away a nearly finished result to move between quality
-        // levels. Emergency fallback to Fast never waits for this boundary.
         const auto current = Engine();
+        if (impl_ && !IsDmlEngine(current)) {
+            std::lock_guard<std::mutex> lk(impl_->mu);
+            if (impl_->wantDml) {
+                impl_->wantDml = false;
+                impl_->cv.notify_all();
+            }
+        }
         return current != desired && IsBusy() ? current : desired;
     }
     if (impl_ && Engine() == MatteEngine::FastMediaPipe) {
         std::lock_guard<std::mutex> lk(impl_->mu);
-        if (impl_->wantRvm) {
+        if (impl_->wantRvm || impl_->wantDml) {
             impl_->wantRvm = false;
+            impl_->wantDml = false;
             impl_->cv.notify_all();
         }
     }
@@ -989,7 +1260,11 @@ void PersonSegmenter::SetEngine(MatteEngine engine) {
     if (!impl_) return;
     std::lock_guard<std::mutex> lk(impl_->mu);
     if (impl_->requestedEngine.exchange((int)engine) != (int)engine) {
-        impl_->wantRvm = IsRvmEngine(engine) && impl_->rvmAvailableOnDisk && NowMs() >= impl_->loadRetryMs;
+        impl_->wantRvm = IsRvmEngine(engine) && impl_->rvmAvailableOnDisk &&
+                         NowMs() >= impl_->loadRetryMs;
+        impl_->wantDml = IsDmlEngine(engine) && impl_->dmlAvailableOnDisk &&
+                         !impl_->dmlRuntimeFailed.load();
+        if (impl_->wantDml) impl_->wantDmlDs = DmlDsFor(engine);
         impl_->ResetLocked();
     }
 }
@@ -1001,6 +1276,7 @@ void PersonSegmenter::ReleaseHeavyResources() {
     std::vector<float>().swap(impl_->submitScratch);
     impl_->ResetLocked();
     impl_->wantRvm = false;
+    impl_->wantDml = false;
     impl_->unloadRvmRequested = true;
     impl_->cv.notify_all();
 }
@@ -1037,7 +1313,7 @@ bool PersonSegmenter::Submit(const uint8_t* bgra, int width, int height, int str
     if (!std::isfinite(sourceMs)) return false;
     uint64_t epoch;
     MatteEngine eng;
-    bool rvm;
+    bool rvm, dml;
     std::vector<float> scratch;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
@@ -1050,16 +1326,23 @@ bool PersonSegmenter::Submit(const uint8_t* bgra, int width, int height, int str
         epoch = impl_->generation;
         eng = Engine();
         rvm = IsRvmEngine(eng);
+        dml = IsDmlEngine(eng);
         if (rvm && !impl_->rvmAvailableOnDisk) return false;
+        if (dml && (!impl_->dmlAvailableOnDisk || impl_->dmlRuntimeFailed.load())) return false;
         if (rvm && !impl_->wantRvm && NowMs() >= impl_->loadRetryMs) {
             impl_->wantRvm = true;
+            impl_->cv.notify_all();
+        }
+        if (dml && (!impl_->wantDml || std::fabs(impl_->wantDmlDs - DmlDsFor(eng)) >= 0.01f)) {
+            impl_->wantDml = true;
+            impl_->wantDmlDs = DmlDsFor(eng);
             impl_->cv.notify_all();
         }
         // Own the buffer while scaling; ReleaseHeavyResources may reset concurrently.
         scratch.swap(impl_->submitScratch);
     }
-    const int dstW = rvm ? RvmWidthFor(eng) : impl_->fastW;
-    const int dstH = rvm ? RvmHeightFor(eng) : impl_->fastH;
+    const int dstW = dml ? kDml50Width : (rvm ? RvmWidthFor(eng) : impl_->fastW);
+    const int dstH = dml ? kDml50Height : (rvm ? RvmHeightFor(eng) : impl_->fastH);
 
     const FrameFit fit = ComputeFit(width, height, dstW, dstH);
     SampleRawPlanarRgb(bgra, width, height, stride, fit, dstW, dstH, scratch);
@@ -1116,6 +1399,7 @@ void PersonSegmenter::WaitIdle() {
     std::unique_lock<std::mutex> lk(impl_->mu);
     impl_->cv.wait(lk, [&] { return !impl_->hasPending && !impl_->busy &&
                                     !impl_->loading && impl_->wantRvm == bool(impl_->rvmSess) &&
+                                    impl_->DmlSessionMatchesLocked() &&
                                     !impl_->unloadRvmRequested; });
 }
 

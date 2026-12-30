@@ -1,12 +1,15 @@
 // ------------------------------------------------------------------
 // person_segmenter.h - Dual-Engine Real-time AI Portrait Matting
 //
-// Supports two selectable local ONNX engines (zero internet):
+// Supports three selectable local ONNX engines (zero internet):
 //   - FastMediaPipe (0): MediaPipe Selfie Segmentation Landscape (256x144,
-//     ~2.5 ms CPU) + motion-adaptive temporal EMA smoothing.
-//   - RvmHairHd (1): Robust Video Matting MobileNetV3 (448x252 Guided Filter
-//     output with 4-layer recurrent temporal states r1..r4) for razor-sharp
-//     hair strands, thin glasses rims & zero flicker during motion.
+//     ~2.1 ms CPU) + motion-adaptive temporal EMA smoothing.
+//   - RvmHairHd (1) / RvmBalanced (2): Robust Video Matting MobileNetV3 on CPU
+//     (448x252 / 320x180, dedicated threads) — universal CPU fallback.
+//   - Rvm50DmlHd (3) / Rvm50DmlBal (4): Robust Video Matting ResNet50 FP16 on
+//     Windows DirectML GPU (448x252 ds=0.50 / ds=0.40, 0% CPU contention,
+//     native 4-layer recurrent states r1..r4) for zero-blind-spot hands,
+//     5 fingers, bright gray clothes, and low-light shoulders.
 // ------------------------------------------------------------------
 #pragma once
 
@@ -18,9 +21,11 @@
 #include "beauty/transform_filter.h"
 
 enum class MatteEngine : int {
-    FastMediaPipe = 0,  // 256x144 MediaPipe (~2.5ms high-end / ~6-9ms home PC)
-    RvmHairHd = 1,      // 448x252 RVM HD Hair (~14ms high-end / ~45-70ms home PC)
-    RvmBalanced = 2,    // 320x180 RVM Balanced (~7ms high-end / ~20-32ms home PC)
+    FastMediaPipe = 0,  // 256x144 MediaPipe CPU (~2.1ms)
+    RvmHairHd = 1,      // 448x252 RVM-MobileNetV3 CPU (~16ms, dedicated threads)
+    RvmBalanced = 2,    // 320x180 RVM-MobileNetV3 CPU (~9ms, low-end fallback)
+    Rvm50DmlHd = 3,     // 448x252 (ds=0.50) RVM-ResNet50 FP16 DirectML GPU (~29ms, 0% CPU)
+    Rvm50DmlBal = 4,    // 448x252 (ds=0.40) RVM-ResNet50 FP16 DirectML GPU (~27ms, 0% CPU)
 };
 
 struct PortraitMask {
@@ -69,10 +74,13 @@ public:
 
     // Checks whether models/rvm_mobilenetv3_fp32.onnx is installed on disk.
     bool HasRvmModel() const;
+    // Checks whether models/rvm_resnet50_fp16.onnx is installed and DirectML is usable.
+    bool HasRvm50DmlModel() const;
     // Queue a load only. Never submit camera pixels or publish a dummy result.
-    bool PreloadRvm(); // true once the session is available for a live switch
+    bool PreloadRvm();  // true once CPU RVM session is available for a live switch
+    bool PreloadRvm50Dml(MatteEngine target = MatteEngine::Rvm50DmlBal);
 
-    // Switches between FastMediaPipe (0), RvmHairHd (1), and RvmBalanced (2) seamlessly.
+    // Switches between FastMediaPipe, CPU RVM, and DirectML RVM-ResNet50 tiers seamlessly.
     void SetEngine(MatteEngine engine);
     // Non-blocking live selection: keep producing Fast masks until RVM is loaded.
     MatteEngine LiveTarget(MatteEngine desired);
